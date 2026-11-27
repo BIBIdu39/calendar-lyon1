@@ -11,6 +11,7 @@ import {
 import { calculateSemester, calculateCompetencies } from '../src/lib/notes/gradeCalculator.ts';
 import { IUT_DEPARTMENTS } from '../src/lib/notes/iutDepartments.ts';
 import { validateLyon1FeedUrl, isLyon1Host } from '../src/lib/domain-policy.ts';
+import { encodeProfileToQR, decodeQRToProfile } from '../src/lib/notes/qrShareService.ts';
 
 test('Domain policy allows only HTTPS *.univ-lyon1.fr hosts', () => {
   assert.equal(isLyon1Host('edt.univ-lyon1.fr'), true);
@@ -160,4 +161,28 @@ test('gradeCalculator computes BUT semester & APC competencies accurately', () =
   });
   const c1 = compRes.competencies.find((c) => c.competencyId === 'c1');
   assert.ok(c1 && c1.average !== null && c1.average > 12);
+});
+
+test('qrShareService round-trips coefficient profile and rejects invalid payloads', () => {
+  const encoded = encodeProfileToQR({
+    id: 'prof_1',
+    name: 'Mon Groupe TD Élite',
+    departmentId: 'info',
+    semesterId: 'S2',
+    parcours: 'A',
+    customOverrides: { 'R2.01': 5.5, 'c1:S2.01': 42 },
+    createdAt: 1,
+    updatedAt: 1
+  });
+  assert.ok(encoded.startsWith('TOMUSS_COEFS:1:'));
+
+  const decoded = decodeQRToProfile(encoded);
+  assert.ok(decoded !== null);
+  assert.equal(decoded.name, 'Mon Groupe TD Élite');
+  assert.equal(decoded.departmentId, 'info');
+  assert.equal(decoded.semesterId, 'S2');
+  assert.equal(decoded.parcours, 'A');
+  assert.equal(decoded.customOverrides?.['R2.01'], 5.5);
+
+  assert.equal(decodeQRToProfile('not-valid-base64!!!'), null);
 });

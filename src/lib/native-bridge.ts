@@ -27,8 +27,11 @@ export interface NativeActionResult {
   error?: string;
   cancelled?: boolean;
   hasAde?: boolean;
+  adeEventsCount?: number;
   hasTomussRss?: boolean;
   hasTomussSnapshot?: boolean;
+  mailConnected?: boolean;
+  mailError?: string;
   adeUpdated?: boolean;
   tomussUpdated?: boolean;
   mailUpdated?: boolean;
@@ -46,7 +49,7 @@ export interface GithubCheckNativeResult {
 
 interface LaDouappAndroidInterface {
   getBootstrapState(): string;
-  startCasSetup(reqId: string): void;
+  startCasSetup(reqId: string, enableMail: boolean): void;
   saveManualConfig(reqId: string, adeUrl: string, tomussRssUrl: string): void;
   syncAll(reqId: string, force: boolean): void;
   syncService(reqId: string, service: string): void;
@@ -172,14 +175,14 @@ export const nativeBridge = {
     };
   },
 
-  async startCasSetup(): Promise<NativeActionResult> {
+  async startCasSetup(enableMail = true): Promise<NativeActionResult> {
     if (!getNative()) {
       return {
         ok: false,
         error: "La WebView CAS jetable s'exécute uniquement dans l'application Android LaDouapp."
       };
     }
-    return callNativeAsync<NativeActionResult>((n, id) => n.startCasSetup(id));
+    return callNativeAsync<NativeActionResult>((n, id) => n.startCasSetup(id, enableMail));
   },
 
   async saveManualConfig(adeUrl: string, tomussRssUrl: string): Promise<NativeActionResult> {

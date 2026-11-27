@@ -6,13 +6,17 @@ import {
 } from './iutDepartments';
 import { calculateCompetencies, calculateSemester } from './gradeCalculator';
 import { mergeRssIntoSemesters, parseTomussHtml, parseTomussRss } from './tomussParser';
+import { decodeQRToProfile, encodeProfileToQR } from './qrShareService';
 import type {
   CoefficientProfile,
   CompetencyCalculationResult,
   Semester,
   SemesterCalculationResult,
-  SimulatedGrade
+  SimulatedGrade,
+  UE
 } from './types';
+
+export type SubjectSortOption = 'default' | 'highest' | 'lowest' | 'alpha' | 'recent';
 
 interface PersistedNotesState {
   selectedDeptId: string;
@@ -21,6 +25,9 @@ interface PersistedNotesState {
   profiles: CoefficientProfile[];
   activeProfileByDept: Record<string, string>;
   simulationsMap: Record<string, SimulatedGrade[]>;
+  hiddenUeIds: string[];
+  subjectSortOption: SubjectSortOption;
+  hidePendingInAverages: boolean;
   cachedSemesters?: Semester[];
 }
 
@@ -37,6 +44,10 @@ function defaultProfile(deptId: string): CoefficientProfile {
   };
 }
 
+function generateProfileId(prefix = 'prof'): string {
+  return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+}
+
 export function createNotesStore() {
   let semesters = $state<Semester[]>([]);
   let activeSemesterIndex = $state(0);
@@ -46,6 +57,9 @@ export function createNotesStore() {
   let profiles = $state<CoefficientProfile[]>([defaultProfile('info')]);
   let activeProfileByDept = $state<Record<string, string>>({ info: 'default_official_info' });
   let simulationsMap = $state<Record<string, SimulatedGrade[]>>({});
+  let hiddenUeIds = $state<string[]>([]);
+  let subjectSortOption = $state<SubjectSortOption>('default');
+  let hidePendingInAverages = $state(false);
   let hasTomussSource = $state(false);
   let tomussExpired = $state(false);
   let lastSyncMs = $state(0);
@@ -54,6 +68,34 @@ export function createNotesStore() {
   let searchQuery = $state('');
 
   let currentSemester = $derived(semesters[activeSemesterIndex] || semesters[0] || null);
+
+  let rawUes = $derived<UE[]>(currentSemester?.ues || []);
+
+  let visibleUes = $derived.by<UE[]>(() => {
+    if (!hiddenUeIds || hiddenUeIds.length === 0) return rawUes;
+    return rawUes.filter((u) => !hiddenUeIds.includes(u.id));
+  });
+
+  let hiddenUes = $derived.by<UE[]>(() => {
+    if (!hiddenUeIds || hiddenUeIds.length === 0) return [];
+    return rawUes.filter((u) => hiddenUeIds.includes(u.id));
+  });
+
+  let stats = $derived.by(() => {
+    let scoredCount = 0;
+    let waitingCount = 0;
+    for (const ue of visibleUes) {
+      for (const g of ue.grades || []) {
+        const num = parseFloat(g.value);
+        if (g.value === 'En attente' || isNaN(num)) {
+          waitingCount++;
+        } else if (g.denominator > 0) {
+          scoredCount++;
+        }
+      }
+    }
+    return { scoredCount, waitingCount };
+  });
 
   let selectedDepartment = $derived<DepartmentConfig>(
     IUT_DEPARTMENTS.find((d) => d.id === selectedDeptId) || IUT_DEPARTMENTS[0]
@@ -70,9 +112,8 @@ export function createNotesStore() {
   });
 
   let semesterCalculation = $derived.by<SemesterCalculationResult>(() => {
-    const ues = currentSemester?.ues || [];
     return calculateSemester(
-      ues,
+      visibleUes,
       selectedDepartment,
       activeProfile.customOverrides || {},
       simulationsMap,
@@ -82,9 +123,8 @@ export function createNotesStore() {
 
   let competencyCalculation = $derived.by<CompetencyCalculationResult | null>(() => {
     if (selectedDeptId !== 'info') return null;
-    const ues = currentSemester?.ues || [];
     return calculateCompetencies(
-      ues,
+      visibleUes,
       selectedSemesterId,
       selectedParcours,
       activeProfile.customOverrides || {},
@@ -100,6 +140,9 @@ export function createNotesStore() {
       profiles,
       activeProfileByDept,
       simulationsMap,
+      hiddenUeIds,
+      subjectSortOption,
+      hidePendingInAverages,
       cachedSemesters: semesters
     };
     nativeBridge.saveNotesState(payload);
@@ -128,6 +171,15 @@ export function createNotesStore() {
     if (savedState.simulationsMap && typeof savedState.simulationsMap === 'object') {
       simulationsMap = savedState.simulationsMap;
     }
+    if (Array.isArray(savedState.hiddenUeIds)) {
+      hiddenUeIds = savedState.hiddenUeIds;
+    }
+    if (savedState.subjectSortOption) {
+      subjectSortOption = savedState.subjectSortOption;
+    }
+    if (typeof savedState.hidePendingInAverages === 'boolean') {
+      hidePendingInAverages = savedState.hidePendingInAverages;
+    }
     if (savedState.selectedDeptId) selectedDeptId = savedState.selectedDeptId;
     if (savedState.selectedSemesterId) selectedSemesterId = savedState.selectedSemesterId;
     if (savedState.selectedParcours) selectedParcours = savedState.selectedParcours;
@@ -143,7 +195,7 @@ export function createNotesStore() {
           builtSemesters = htmlSemesters;
         }
       } catch {
-        // Keep existing cached semesters on partial/expired HTML
+        // Keep existing cached semesters
       }
     }
 
@@ -207,12 +259,55 @@ export function createNotesStore() {
     persistNotesState();
   }
 
+  function setSortOption(sort: SubjectSortOption) {
+    subjectSortOption = sort;
+    persistNotesState();
+  }
+
+  function setHidePendingInAverages(val: boolean) {
+    hidePendingInAverages = val;
+    persistNotesState();
+  }
+
+  function hideUe(ueId: string) {
+    if (!hiddenUeIds.includes(ueId)) {
+      hiddenUeIds = [...hiddenUeIds, ueId];
+      persistNotesState();
+    }
+  }
+
+  function unhideUe(ueId: string) {
+    hiddenUeIds = hiddenUeIds.filter((id) => id !== ueId);
+    persistNotesState();
+  }
+
+  function restoreAllHiddenUes() {
+    hiddenUeIds = [];
+    persistNotesState();
+  }
+
   function setCustomCoefficient(key: string, coef: number) {
     const safeCoef = Math.max(0, Math.min(100, Number(coef) || 0));
     const current = activeProfile;
     const updated: CoefficientProfile = {
       ...current,
       customOverrides: { ...current.customOverrides, [key]: safeCoef },
+      updatedAt: Date.now()
+    };
+    profiles = profiles.map((p) => (p.id === current.id ? updated : p));
+    persistNotesState();
+  }
+
+  function setAllCoefficientsToOne() {
+    const current = activeProfile;
+    const overrides: Record<string, number> = { ...current.customOverrides };
+    for (const u of visibleUes) {
+      if (u.code) overrides[u.code.toUpperCase()] = 1.0;
+      overrides[u.id] = 1.0;
+    }
+    const updated: CoefficientProfile = {
+      ...current,
+      customOverrides: overrides,
       updatedAt: Date.now()
     };
     profiles = profiles.map((p) => (p.id === current.id ? updated : p));
@@ -228,6 +323,96 @@ export function createNotesStore() {
     };
     profiles = profiles.map((p) => (p.id === current.id ? updated : p));
     persistNotesState();
+  }
+
+  function setActiveProfile(profileId: string) {
+    const found = profiles.find((p) => p.id === profileId && p.departmentId === selectedDeptId);
+    if (!found) return;
+    activeProfileByDept = { ...activeProfileByDept, [selectedDeptId]: found.id };
+    if (found.parcours) selectedParcours = found.parcours;
+    persistNotesState();
+  }
+
+  function createProfile(name: string, baseProfileId?: string): CoefficientProfile {
+    const base = baseProfileId ? profiles.find((p) => p.id === baseProfileId) : activeProfile;
+    const prof: CoefficientProfile = {
+      id: generateProfileId('prof'),
+      name: name.trim() || 'Mon profil',
+      departmentId: selectedDeptId,
+      semesterId: selectedSemesterId,
+      parcours: selectedParcours,
+      isDefault: false,
+      customOverrides: base ? { ...base.customOverrides } : {},
+      createdAt: Date.now(),
+      updatedAt: Date.now()
+    };
+    profiles = [...profiles, prof];
+    activeProfileByDept = { ...activeProfileByDept, [selectedDeptId]: prof.id };
+    persistNotesState();
+    return prof;
+  }
+
+  function duplicateProfile(profileId: string): CoefficientProfile | null {
+    const src = profiles.find((p) => p.id === profileId);
+    if (!src) return null;
+    return createProfile(`${src.name} (Copie)`, src.id);
+  }
+
+  function renameProfile(profileId: string, newName: string) {
+    const clean = newName.trim();
+    if (!clean) return;
+    profiles = profiles.map((p) =>
+      p.id === profileId ? { ...p, name: clean, updatedAt: Date.now() } : p
+    );
+    persistNotesState();
+  }
+
+  function deleteProfile(profileId: string): boolean {
+    const target = profiles.find((p) => p.id === profileId);
+    if (!target || target.isDefault) return false;
+    profiles = profiles.filter((p) => p.id !== profileId);
+    if (activeProfileByDept[target.departmentId] === profileId) {
+      const fallback = profiles.find((p) => p.departmentId === target.departmentId);
+      if (fallback) {
+        activeProfileByDept = { ...activeProfileByDept, [target.departmentId]: fallback.id };
+      }
+    }
+    persistNotesState();
+    return true;
+  }
+
+  function exportActiveProfileCode(): string {
+    return encodeProfileToQR({
+      ...activeProfile,
+      semesterId: selectedSemesterId,
+      parcours: selectedParcours
+    });
+  }
+
+  function importProfileFromCode(rawCode: string): { ok: boolean; profileName?: string; error?: string } {
+    const decoded = decodeQRToProfile(rawCode);
+    if (!decoded) {
+      return { ok: false, error: 'Code de profil invalide (format TOMUSS_COEFS:1:... attendu).' };
+    }
+    const deptId = decoded.departmentId || selectedDeptId;
+    const newProf: CoefficientProfile = {
+      id: generateProfileId('import'),
+      name: decoded.name || 'Profil importé',
+      departmentId: deptId,
+      semesterId: decoded.semesterId || selectedSemesterId,
+      parcours: decoded.parcours,
+      isDefault: false,
+      customOverrides: decoded.customOverrides || {},
+      createdAt: Date.now(),
+      updatedAt: Date.now()
+    };
+    profiles = [...profiles, newProf];
+    selectedDeptId = deptId;
+    if (newProf.semesterId) selectedSemesterId = newProf.semesterId;
+    if (newProf.parcours) selectedParcours = newProf.parcours;
+    activeProfileByDept = { ...activeProfileByDept, [deptId]: newProf.id };
+    persistNotesState();
+    return { ok: true, profileName: newProf.name };
   }
 
   function addSimulation(ueId: string, title: string, score: number, denominator = 20) {
@@ -256,6 +441,7 @@ export function createNotesStore() {
   function clearAllLocal() {
     semesters = [];
     simulationsMap = {};
+    hiddenUeIds = [];
     hasTomussSource = false;
     tomussExpired = false;
     lastSyncMs = 0;
@@ -274,6 +460,24 @@ export function createNotesStore() {
     },
     get currentSemester() {
       return currentSemester;
+    },
+    get rawUes() {
+      return rawUes;
+    },
+    get visibleUes() {
+      return visibleUes;
+    },
+    get hiddenUes() {
+      return hiddenUes;
+    },
+    get stats() {
+      return stats;
+    },
+    get subjectSortOption() {
+      return subjectSortOption;
+    },
+    get hidePendingInAverages() {
+      return hidePendingInAverages;
     },
     get selectedDeptId() {
       return selectedDeptId;
@@ -331,8 +535,21 @@ export function createNotesStore() {
     setDepartment,
     setSemesterId,
     setParcours,
+    setSortOption,
+    setHidePendingInAverages,
+    hideUe,
+    unhideUe,
+    restoreAllHiddenUes,
     setCustomCoefficient,
+    setAllCoefficientsToOne,
     resetActiveCoefficients,
+    setActiveProfile,
+    createProfile,
+    duplicateProfile,
+    renameProfile,
+    deleteProfile,
+    exportActiveProfileCode,
+    importProfileFromCode,
     addSimulation,
     removeSimulation,
     clearAllLocal

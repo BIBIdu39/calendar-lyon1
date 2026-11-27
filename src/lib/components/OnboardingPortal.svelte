@@ -12,7 +12,8 @@
     Link2,
     Sparkles,
     X,
-    FileUp
+    FileUp,
+    Mail
   } from 'lucide-svelte';
 
   let {
@@ -24,29 +25,38 @@
   } = $props();
 
   let mode = $state<'choose' | 'cas_loading' | 'manual' | 'success'>('choose');
+  let enableMailInCas = $state(true);
   let manualStep = $state<1 | 2 | 3>(1);
   let adeUrlInput = $state('');
   let tomussRssInput = $state('');
   let errorMsg = $state<string | null>(null);
-  let statusMessage = $state('');
+  let statusSummary = $state<{
+    hasAde: boolean;
+    adeEventsCount: number;
+    hasTomuss: boolean;
+    mailConnected: boolean;
+    mailError?: string;
+    message: string;
+  } | null>(null);
 
   async function launchOneClickCas() {
     errorMsg = null;
     mode = 'cas_loading';
-    const res = await calendarStore.setupViaDisposableCas();
+    const res = await calendarStore.setupViaDisposableCas(enableMailInCas);
     if (!res.ok) {
       mode = 'choose';
       errorMsg = res.error || 'Configuration annulée ou incomplète.';
       return;
     }
 
-    if (res.hasAde && (res.hasTomussRss || res.hasTomussSnapshot)) {
-      statusMessage = 'Emploi du temps ADE et notes Tomuss récupérés. Cookies CAS supprimés.';
-    } else if (res.hasTomussRss || res.hasTomussSnapshot) {
-      statusMessage = 'Tomuss récupéré ! Tu peux compléter le lien ADE en mode manuel si besoin.';
-    } else {
-      statusMessage = 'Emploi du temps ADE récupéré ! Cookies CAS supprimés.';
-    }
+    statusSummary = {
+      hasAde: Boolean(res.hasAde),
+      adeEventsCount: res.adeEventsCount || 0,
+      hasTomuss: Boolean(res.hasTomussRss || res.hasTomussSnapshot),
+      mailConnected: Boolean(res.mailConnected),
+      mailError: res.mailError,
+      message: 'Cookies CAS supprimés immédiatement après récupération.'
+    };
     mode = 'success';
   }
 
@@ -92,7 +102,13 @@
       errorMsg = res.error || 'Erreur lors de la synchronisation initiale.';
       return;
     }
-    statusMessage = 'Liens enregistrés dans le coffre-fort chiffré Android Keystore.';
+    statusSummary = {
+      hasAde: Boolean(adeUrlInput.trim()),
+      adeEventsCount: calendarStore.events.length,
+      hasTomuss: Boolean(tomussRssInput.trim()),
+      mailConnected: false,
+      message: 'Liens enregistrés dans le coffre-fort chiffré Android Keystore.'
+    };
     mode = 'success';
   }
 
@@ -104,7 +120,13 @@
     reader.onload = () => {
       const content = String(reader.result || '');
       if (calendarStore.importICSContent(content)) {
-        statusMessage = 'Fichier .ics importé localement.';
+        statusSummary = {
+          hasAde: true,
+          adeEventsCount: calendarStore.events.length,
+          hasTomuss: false,
+          mailConnected: false,
+          message: 'Fichier .ics importé localement.'
+        };
         mode = 'success';
       } else {
         errorMsg = calendarStore.error || 'Fichier .ics invalide.';
@@ -127,7 +149,6 @@
       </button>
     {/if}
 
-    <!-- Independent LaDouapp Brand Header (no official university logo) -->
     <div class="text-center space-y-2.5 pt-2">
       <div class="w-14 h-14 rounded-[22px] bg-primary text-primary-fg mx-auto flex items-center justify-center shadow-lg">
         <Sparkles size={26} />
@@ -164,9 +185,27 @@
           <div>
             <h2 class="text-sm font-bold">Configuration automatique CAS</h2>
             <p class="text-xs text-text-muted mt-1 leading-relaxed">
-              Connecte-toi une seule fois sur la page officielle <span class="font-mono">cas.univ-lyon1.fr</span>. L’appli récupère tes liens ADE + Tomuss puis <strong>supprime immédiatement tous les cookies CAS</strong>.
+              Connecte-toi une seule fois sur <span class="font-mono">cas.univ-lyon1.fr</span> : l’appli récupère ton agenda ADE et tes notes Tomuss, puis <strong>supprime immédiatement tous les cookies CAS</strong>.
             </p>
           </div>
+
+          <label class="flex items-start gap-2.5 p-3 rounded-2xl bg-surface-elevated border border-border cursor-pointer">
+            <input
+              type="checkbox"
+              bind:checked={enableMailInCas}
+              class="mt-0.5 accent-black dark:accent-white"
+            />
+            <div class="min-w-0">
+              <div class="text-xs font-bold flex items-center gap-1.5">
+                <Mail size={12} class="text-text-muted shrink-0" />
+                <span>Connecter aussi la messagerie Lyon 1</span>
+              </div>
+              <p class="text-[10px] text-text-muted mt-0.5 leading-snug">
+                Utilise tes mêmes identifiants SESAME sur <span class="font-mono">accesbv.univ-lyon1.fr</span> (chiffrés dans Android Keystore).
+              </p>
+            </div>
+          </label>
+
           <button
             type="button"
             onclick={launchOneClickCas}
@@ -237,7 +276,7 @@
           <div class="space-y-3">
             <h2 class="text-sm font-bold">1. Lien iCal ADE (Emploi du temps)</h2>
             <p class="text-xs text-text-muted leading-relaxed">
-              Sur <strong>ADE Lyon 1</strong>, clique sur l’icône <em>Exporter / URL iCal</em> de ton groupe et colle l’adresse <span class="font-mono">https://edt.univ-lyon1.fr/...</span> ci-dessous (facultatif si tu veux seulement Tomuss).
+              Sur <strong>ADE Lyon 1</strong>, clique sur l’icône <em>Exporter / URL iCal</em> de ton groupe et colle l’adresse <span class="font-mono">https://edt.univ-lyon1.fr/...</span> ci-dessous (facultatif).
             </p>
             <input
               type="url"
@@ -266,7 +305,7 @@
           <div class="space-y-3">
             <h2 class="text-sm font-bold">2. Lien RSS Tomuss (Notes)</h2>
             <p class="text-xs text-text-muted leading-relaxed">
-              Sur <strong>tomuss.univ-lyon1.fr</strong>, copie ton lien <em>Flux RSS</em> personnel (en haut de la page ou dans tes préférences) et colle-le ci-dessous (facultatif).
+              Sur <strong>tomuss.univ-lyon1.fr</strong>, copie ton lien <em>Flux RSS</em> personnel et colle-le ci-dessous (facultatif).
             </p>
             <input
               type="url"
@@ -303,9 +342,6 @@
                 </span>
               </div>
             </div>
-            <p class="text-[11px] text-text-muted leading-relaxed">
-              Tes liens contenant tes jetons privés seront chiffrés dans Android Keystore (<span class="font-mono">EncryptedSharedPreferences</span>).
-            </p>
             <button
               type="button"
               onclick={submitManualConfig}
@@ -318,7 +354,7 @@
         {/if}
       </div>
 
-    {:else}
+    {:else if statusSummary}
       <div class="bg-surface border border-border rounded-[28px] p-5 space-y-4 shadow-sm">
         <div class="flex items-center gap-3">
           <div class="w-10 h-10 rounded-full bg-emerald-500/15 text-emerald-500 flex items-center justify-center shrink-0">
@@ -326,9 +362,34 @@
           </div>
           <div class="min-w-0">
             <div class="text-sm font-bold">LaDouapp est prête !</div>
-            <div class="text-xs text-text-muted">{statusMessage}</div>
+            <div class="text-xs text-text-muted">{statusSummary.message}</div>
           </div>
         </div>
+
+        <div class="p-3 rounded-2xl bg-surface-elevated border border-border text-xs space-y-1.5">
+          <div class="flex items-center justify-between">
+            <span class="text-text-muted">Agenda ADE</span>
+            <span class="font-bold {statusSummary.hasAde ? 'text-emerald-500' : 'text-amber-500'}">
+              {statusSummary.hasAde ? `${statusSummary.adeEventsCount} cours` : 'Non détecté (compléter en manuel)'}
+            </span>
+          </div>
+          <div class="flex items-center justify-between">
+            <span class="text-text-muted">Notes Tomuss</span>
+            <span class="font-bold {statusSummary.hasTomuss ? 'text-emerald-500' : 'text-text-faint'}">
+              {statusSummary.hasTomuss ? 'Synchronisé' : 'Non détecté'}
+            </span>
+          </div>
+          <div class="flex items-center justify-between">
+            <span class="text-text-muted">Messagerie Lyon 1</span>
+            <span class="font-bold {statusSummary.mailConnected ? 'text-emerald-500' : 'text-text-muted'}">
+              {statusSummary.mailConnected ? 'Connectée (IMAP/TLS)' : 'Optionnelle'}
+            </span>
+          </div>
+          {#if statusSummary.mailError}
+            <p class="text-[10px] text-amber-500 pt-1">{statusSummary.mailError}</p>
+          {/if}
+        </div>
+
         <button
           type="button"
           onclick={() => onDone?.()}
@@ -340,7 +401,6 @@
       </div>
     {/if}
 
-    <!-- Mandatory Legal / Open-Source Notices -->
     <div class="px-2 space-y-1 text-center text-[10px] text-text-faint leading-relaxed">
       <p>Application étudiante non officielle, non affiliée à l’Université Lyon 1.</p>
       <p>100 % locale et open-source : vos données ne quittent jamais votre téléphone.</p>

@@ -191,9 +191,12 @@ class MainActivity : AppCompatActivity() {
             mime == "image/svg+xml"
     }
 
-    fun launchCasSetup(onComplete: (String) -> Unit) {
+    fun launchCasSetup(enableMail: Boolean, onComplete: (String) -> Unit) {
         pendingCasCallback = onComplete
-        casLauncher.launch(Intent(this, CasSetupActivity::class.java))
+        val intent = Intent(this, CasSetupActivity::class.java).apply {
+            putExtra(CasSetupActivity.EXTRA_ENABLE_MAIL, enableMail)
+        }
+        casLauncher.launch(intent)
     }
 
     fun requestPostNotificationsIfNeeded() {

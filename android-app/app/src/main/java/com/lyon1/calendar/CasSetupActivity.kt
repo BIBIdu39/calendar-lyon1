@@ -8,6 +8,7 @@ import android.os.Bundle
 import android.view.Gravity
 import android.view.ViewGroup
 import android.webkit.CookieManager
+import android.webkit.JavascriptInterface
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebStorage
@@ -19,6 +20,8 @@ import android.widget.TextView
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.WindowCompat
+import com.lyon1.calendar.mail.ImapMailClient
+import com.lyon1.calendar.net.AdeGwtExtractor
 import com.lyon1.calendar.net.FetchResult
 import com.lyon1.calendar.net.Lyon1HttpClient
 import com.lyon1.calendar.security.DomainPolicy
@@ -35,9 +38,11 @@ import org.json.JSONObject
 
 /**
  * Disposable hardened WebView for 1-click setup via official cas.univ-lyon1.fr.
- * Never reads or stores CAS passwords; extracts only the private ADE iCal & Tomuss RSS
- * links (plus initial Tomuss HTML snapshot), saves them in EncryptedSharedPreferences,
- * then immediately purges all cookies, cache, history, and WebStorage.
+ * - Discovers ADE iCal URL via native GWT-RPC protocol (AdeGwtExtractor)
+ * - Extracts Tomuss HTML snapshot + RSS feed URL
+ * - Optionally connects Lyon 1 IMAP mail (if EXTRA_ENABLE_MAIL == true, keeps credentials in RAM
+ *   just long enough to validate IMAP/TLS and store them inside Android Keystore)
+ * - Immediately purges all CAS cookies, cache, history, form data, and WebStorage.
  */
 class CasSetupActivity : AppCompatActivity() {
 
@@ -48,22 +53,41 @@ class CasSetupActivity : AppCompatActivity() {
     private enum class Stage {
         TOMUSS,
         ADE_DIRECT,
-        ADE_PORTAL,
         FINALIZING
     }
 
     private var stage = Stage.TOMUSS
+    private var enableMailSetup = true
+    @Volatile
+    private var pendingMailUser: String? = null
+    @Volatile
+    private var pendingMailPass: String? = null
+
     private var capturedTomussRss: String? = null
     private var capturedTomussHtml: Boolean = false
     private var capturedAdeUrl: String? = null
+    private var capturedAdeIcs: String? = null
     private var isFinishingSetup = false
+
+    private inner class CasMailConsentBridge {
+        @JavascriptInterface
+        fun onMailConsentCredentials(username: String?, password: String?) {
+            if (!enableMailSetup) return
+            val u = username?.trim() ?: ""
+            val p = password ?: ""
+            if (u.isNotEmpty() && p.isNotEmpty()) {
+                pendingMailUser = u
+                pendingMailPass = p
+            }
+        }
+    }
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         WindowCompat.getInsetsController(window, window.decorView).isAppearanceLightStatusBars = true
+        enableMailSetup = intent.getBooleanExtra(EXTRA_ENABLE_MAIL, true)
 
-        // Start from a completely clean WebView cookie/storage slate
         SecureVault.purgeWebViewSessionData()
 
         val root = LinearLayout(this).apply {
@@ -126,6 +150,10 @@ class CasSetupActivity : AppCompatActivity() {
             savePassword = false
         }
 
+        if (enableMailSetup) {
+            wv.addJavascriptInterface(CasMailConsentBridge(), "LaDouappCasMail")
+        }
+
         CookieManager.getInstance().setAcceptCookie(true)
         CookieManager.getInstance().setAcceptThirdPartyCookies(wv, false)
 
@@ -166,34 +194,56 @@ class CasSetupActivity : AppCompatActivity() {
         val host = android.net.Uri.parse(url).host?.lowercase() ?: return
         if (host.contains("cas.univ-lyon1.fr")) {
             statusLabel.text = "Connecte-toi sur le portail CAS Lyon 1…"
+            if (enableMailSetup) {
+                attachMailConsentSubmitHook(wv)
+            }
             return
         }
 
         when (stage) {
             Stage.TOMUSS -> {
                 if (host == "tomuss.univ-lyon1.fr") {
-                    statusLabel.text = "Récupération Tomuss (RSS & notes)…"
+                    statusLabel.text = "Récupération Tomuss (notes & flux RSS)…"
                     extractTomussAndProceed(wv)
                 }
             }
             Stage.ADE_DIRECT -> {
                 if (host == "edt.univ-lyon1.fr" || host == "adelb.univ-lyon1.fr") {
-                    statusLabel.text = "Récupération du lien iCal ADE…"
-                    extractAdeFromPage(wv, fallbackToPortal = true)
-                }
-            }
-            Stage.ADE_PORTAL -> {
-                if (host == "edt.univ-lyon1.fr" || host == "adelb.univ-lyon1.fr") {
-                    statusLabel.text = "Analyse du portail ADE…"
-                    extractAdeFromPage(wv, fallbackToPortal = false)
+                    statusLabel.text = "Extraction de ton emploi du temps ADE…"
+                    extractAdeViaNativeGwt(wv, url)
                 }
             }
             Stage.FINALIZING -> Unit
         }
     }
 
+    private fun attachMailConsentSubmitHook(wv: WebView) {
+        val js = """
+            (function() {
+              if (window.__ladouappMailHooked) return;
+              window.__ladouappMailHooked = true;
+              function sendCreds() {
+                try {
+                  var u = document.querySelector('input[name="username"], #username');
+                  var p = document.querySelector('input[name="password"], #password');
+                  if (u && p && u.value && p.value && window.LaDouappCasMail) {
+                    window.LaDouappCasMail.onMailConsentCredentials(u.value, p.value);
+                  }
+                } catch(e) {}
+              }
+              document.addEventListener('submit', sendCreds, true);
+              document.addEventListener('click', function(ev) {
+                var t = ev && ev.target;
+                if (t && (t.type === 'submit' || t.name === 'submit' || (t.closest && t.closest('[type="submit"]')))) {
+                  sendCreds();
+                }
+              }, true);
+            })();
+        """.trimIndent()
+        wv.evaluateJavascript(js, null)
+    }
+
     private fun extractTomussAndProceed(wv: WebView) {
-        // Read-only DOM extraction on tomuss.univ-lyon1.fr (never touches CAS credentials)
         val js = """
             (function() {
               try {
@@ -213,6 +263,10 @@ class CasSetupActivity : AppCompatActivity() {
                 if (!rss) {
                   var relM = html.match(/["'](\/[^"'\s<>]*rss[^"'\s<>]*)["']/i);
                   if (relM) rss = 'https://tomuss.univ-lyon1.fr' + relM[1].replace(/&amp;/g, '&');
+                }
+                if (!rss) {
+                  var keyM = html.match(/rss_key["'\s:=]+["']?([a-zA-Z0-9_-]{8,})["']?/i);
+                  if (keyM) rss = 'https://tomuss.univ-lyon1.fr/rss/' + keyM[1];
                 }
                 return JSON.stringify({ ready: true, rss: rss, html: html });
               } catch (e) {
@@ -237,100 +291,93 @@ class CasSetupActivity : AppCompatActivity() {
             }
 
             stage = Stage.ADE_DIRECT
-            statusLabel.text = "Accès à ADE pour récupérer ton agenda…"
+            statusLabel.text = "Connexion à ADE pour récupérer ton agenda…"
             wv.loadUrl(ADE_DIRECT_URL)
         }
     }
 
-    private fun extractAdeFromPage(wv: WebView, fallbackToPortal: Boolean) {
-        val js = """
-            (function() {
-              try {
-                var html = document.documentElement ? document.documentElement.outerHTML : '';
-                var ics = '';
-                var m = html.match(/https?:\/\/(?:edt|adelb)\.univ-lyon1\.fr\/jsp\/custom\/modules\/plannings\/(?:anonymous_cal|direct_cal)\.jsp[^\s"'<>]+/i);
-                if (m) ics = m[0].replace(/&amp;/g, '&');
-                var resMatch = html.match(/resources=([0-9,]+)/i);
-                var projMatch = html.match(/projectId=(\d+)/i);
-                return JSON.stringify({
-                  ics: ics,
-                  resources: resMatch ? resMatch[1] : '',
-                  projectId: projMatch ? projMatch[1] : '1'
-                });
-              } catch (e) {
-                return JSON.stringify({ ics: '', resources: '', projectId: '1' });
-              }
-            })();
-        """.trimIndent()
-
-        wv.evaluateJavascript(js) { rawResult ->
+    private fun extractAdeViaNativeGwt(wv: WebView, currentUrl: String) {
+        wv.evaluateJavascript("(function(){ return document.documentElement ? document.documentElement.outerHTML : ''; })();") { rawHtml ->
             if (isFinishingSetup) return@evaluateJavascript
-            val parsed = parseJsJson(rawResult)
-            val directIcs = DomainPolicy.normalizeCalendarUrl(parsed?.optString("ics", ""))
-            val resources = parsed?.optString("resources", "")?.trim() ?: ""
-            val projectId = parsed?.optString("projectId", "1")?.trim()?.ifBlank { "1" } ?: "1"
+            val html = parseJsString(rawHtml)
+            val cm = CookieManager.getInstance()
+            cm.flush()
+            val edtDirectCookies = cm.getCookie("https://edt.univ-lyon1.fr/direct/index.jsp")
+            val edtRootCookies = cm.getCookie("https://edt.univ-lyon1.fr/")
+            val casCookies = cm.getCookie("https://cas.univ-lyon1.fr/cas/login")
 
-            val candidate = when {
-                DomainPolicy.isAllowedLyon1Url(directIcs) -> directIcs
-                resources.isNotBlank() ->
-                    "https://edt.univ-lyon1.fr/jsp/custom/modules/plannings/anonymous_cal.jsp?resources=$resources&projectId=$projectId&calType=ical&nbWeeks=16"
-                else -> ""
-            }
+            isFinishingSetup = true
+            stage = Stage.FINALIZING
+            statusLabel.text = "Découverte de ton agenda ADE et finalisation…"
 
-            if (candidate.isNotBlank() && DomainPolicy.isAllowedLyon1Url(candidate)) {
-                capturedAdeUrl = candidate
-                finalizeAndPurge()
-            } else if (fallbackToPortal) {
-                stage = Stage.ADE_PORTAL
-                wv.loadUrl(ADE_PORTAL_URL)
-            } else {
-                // Even if ADE link wasn't auto-detected, preserve Tomuss snapshot/RSS and let user complete ADE manually if needed
+            scope.launch {
+                val adeResult = withContext(Dispatchers.IO) {
+                    AdeGwtExtractor.discoverStudentCalendar(
+                        edtDirectCookieHeader = edtDirectCookies,
+                        edtRootCookieHeader = edtRootCookies,
+                        casCookieHeader = casCookies,
+                        currentPageUrl = currentUrl,
+                        currentPageHtml = html
+                    )
+                }
+
+                if (adeResult != null) {
+                    capturedAdeUrl = adeResult.icsUrl
+                    capturedAdeIcs = adeResult.icsContent
+                }
+
                 finalizeAndPurge()
             }
         }
     }
 
     private fun finalizeAndPurge() {
-        if (isFinishingSetup) return
-        isFinishingSetup = true
-        stage = Stage.FINALIZING
-        statusLabel.text = "Enregistrement chiffré et purge des cookies CAS…"
-
         val vault = SecureVault(this)
         vault.authMode = "cas_disposable"
         if (!capturedAdeUrl.isNullOrBlank()) {
             vault.adeIcalUrl = capturedAdeUrl
             vault.adeExpiredError = false
+            vault.adeEtag = null
+            vault.adeLastModified = null
         }
         if (!capturedTomussRss.isNullOrBlank()) {
             vault.tomussRssUrl = capturedTomussRss
             vault.tomussExpiredError = false
+            vault.tomussEtag = null
+            vault.tomussLastModified = null
         }
 
-        // Immediately purge CAS cookies, cache, history & WebStorage
+        // Purge CAS cookies, cache, history & WebStorage immediately
         purgeWebViewCompletely()
 
+        val mailUser = pendingMailUser
+        val mailPass = pendingMailPass
+        pendingMailUser = null
+        pendingMailPass = null
+
         scope.launch {
+            var adeEventsCount = 0
+            var mailConnected = false
+            var mailError: String? = null
+
             withContext(Dispatchers.IO) {
-                // Perform immediate initial fetch for extracted public-token feeds while offline cache is fresh
-                if (!capturedAdeUrl.isNullOrBlank()) {
-                    when (val res = Lyon1HttpClient.fetchLyon1Feed(capturedAdeUrl!!)) {
-                        is FetchResult.Success -> {
-                            if (res.body.contains("BEGIN:VCALENDAR", ignoreCase = true)) {
-                                LocalCacheStore(this@CasSetupActivity).writeAdeIcs(res.body)
-                                vault.adeEtag = res.etag
-                                vault.adeLastModified = res.lastModified
-                                vault.lastSyncAdeMs = System.currentTimeMillis()
-                                SyncEngine.refreshWidgetFromIcs(this@CasSetupActivity, res.body)
-                            }
-                        }
-                        else -> Unit
-                    }
+                val cache = LocalCacheStore(this@CasSetupActivity)
+
+                val ics = capturedAdeIcs
+                if (!ics.isNullOrBlank() && ics.contains("BEGIN:VCALENDAR", ignoreCase = true)) {
+                    cache.writeAdeIcs(ics)
+                    vault.lastSyncAdeMs = System.currentTimeMillis()
+                    val parsedEvents = SyncEngine.parseIcsEvents(ics)
+                    adeEventsCount = parsedEvents.size
+                    SyncEngine.refreshWidgetFromIcs(this@CasSetupActivity, ics)
                 }
+
                 if (!capturedTomussRss.isNullOrBlank()) {
                     when (val res = Lyon1HttpClient.fetchLyon1Feed(capturedTomussRss!!)) {
                         is FetchResult.Success -> {
-                            LocalCacheStore(this@CasSetupActivity).writeTomussRss(res.body)
+                            cache.writeTomussRss(res.body)
+                            val ids = SyncEngine.extractRssItemsSafely(res.body).map { it.key }.toSet()
+                            if (ids.isNotEmpty()) cache.writeTomussRssKnownIds(ids)
                             vault.tomussEtag = res.etag
                             vault.tomussLastModified = res.lastModified
                             vault.lastSyncTomussMs = System.currentTimeMillis()
@@ -338,16 +385,35 @@ class CasSetupActivity : AppCompatActivity() {
                         else -> Unit
                     }
                 }
+
+                if (enableMailSetup && !mailUser.isNullOrBlank() && !mailPass.isNullOrBlank()) {
+                    statusLabel.post {
+                        statusLabel.text = "Connexion automatique à la messagerie Lyon 1…"
+                    }
+                    val mailOutcome = ImapMailClient.testAndSaveCredentials(
+                        context = this@CasSetupActivity,
+                        rawHost = SecureVault.DEFAULT_MAIL_HOST,
+                        port = SecureVault.DEFAULT_MAIL_PORT,
+                        username = mailUser,
+                        password = mailPass
+                    )
+                    mailConnected = mailOutcome.ok
+                    if (!mailOutcome.ok) {
+                        mailError = mailOutcome.error
+                    }
+                }
             }
 
             val payload = JSONObject().apply {
                 put("ok", capturedAdeUrl != null || capturedTomussRss != null || capturedTomussHtml)
                 put("hasAde", !capturedAdeUrl.isNullOrBlank())
+                put("adeEventsCount", adeEventsCount)
                 put("hasTomussRss", !capturedTomussRss.isNullOrBlank())
                 put("hasTomussSnapshot", capturedTomussHtml)
+                put("mailConnected", mailConnected)
+                if (mailError != null) put("mailError", mailError)
             }
-            val resultIntent = Intent().putExtra(EXTRA_RESULT_JSON, payload.toString())
-            setResult(Activity.RESULT_OK, resultIntent)
+            setResult(Activity.RESULT_OK, Intent().putExtra(EXTRA_RESULT_JSON, payload.toString()))
             finish()
         }
     }
@@ -355,6 +421,8 @@ class CasSetupActivity : AppCompatActivity() {
     private fun abortSetup(message: String) {
         if (isFinishingSetup) return
         isFinishingSetup = true
+        pendingMailUser = null
+        pendingMailPass = null
         purgeWebViewCompletely()
         val payload = JSONObject().apply {
             put("ok", false)
@@ -387,6 +455,8 @@ class CasSetupActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        pendingMailUser = null
+        pendingMailPass = null
         purgeWebViewCompletely()
         try {
             webView?.destroy()
@@ -396,15 +466,23 @@ class CasSetupActivity : AppCompatActivity() {
         super.onDestroy()
     }
 
-    private fun parseJsJson(raw: String?): JSONObject? {
-        if (raw.isNullOrBlank() || raw == "null") return null
+    private fun parseJsString(raw: String?): String {
+        if (raw.isNullOrBlank() || raw == "null") return ""
         return try {
-            // evaluateJavascript double-encodes returned string literals
-            val unescaped = if (raw.startsWith("\"") && raw.endsWith("\"")) {
+            if (raw.startsWith("\"") && raw.endsWith("\"")) {
                 JSONObject("{\"v\":$raw}").getString("v")
             } else {
                 raw
             }
+        } catch (_: Exception) {
+            ""
+        }
+    }
+
+    private fun parseJsJson(raw: String?): JSONObject? {
+        val unescaped = parseJsString(raw)
+        if (unescaped.isBlank()) return null
+        return try {
             JSONObject(unescaped)
         } catch (_: Exception) {
             null
@@ -413,9 +491,9 @@ class CasSetupActivity : AppCompatActivity() {
 
     companion object {
         const val EXTRA_RESULT_JSON = "cas_setup_result"
+        const val EXTRA_ENABLE_MAIL = "enable_mail_setup"
         private const val TOMUSS_LOGIN_URL =
             "https://cas.univ-lyon1.fr/cas/login?service=https%3A%2F%2Ftomuss.univ-lyon1.fr%2F%3Funsafe%3D1"
         private const val ADE_DIRECT_URL = "https://edt.univ-lyon1.fr/direct/index.jsp"
-        private const val ADE_PORTAL_URL = "https://edt.univ-lyon1.fr/portal/index.html"
     }
 }

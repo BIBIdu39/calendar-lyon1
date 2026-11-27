@@ -85,9 +85,9 @@ class LaDouappBridge(
     }
 
     @JavascriptInterface
-    fun startCasSetup(reqId: String) {
+    fun startCasSetup(reqId: String, enableMail: Boolean) {
         activity.runOnUiThread {
-            activity.launchCasSetup { resultJson ->
+            activity.launchCasSetup(enableMail) { resultJson ->
                 resolveCallback(reqId, resultJson)
             }
         }

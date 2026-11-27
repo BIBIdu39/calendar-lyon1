@@ -373,15 +373,18 @@ export function createCalendarStore() {
     }
   }
 
-  async function setupViaDisposableCas(): Promise<{
+  async function setupViaDisposableCas(enableMail = true): Promise<{
     ok: boolean;
     error?: string;
     hasAde?: boolean;
+    adeEventsCount?: number;
     hasTomussRss?: boolean;
     hasTomussSnapshot?: boolean;
+    mailConnected?: boolean;
+    mailError?: string;
   }> {
     error = null;
-    const res = await nativeBridge.startCasSetup();
+    const res = await nativeBridge.startCasSetup(enableMail);
     if (res.bootstrap) {
       applyBootstrap(res.bootstrap);
       await savePreferences();
@@ -390,8 +393,11 @@ export function createCalendarStore() {
       ok: Boolean(res.ok),
       error: res.error,
       hasAde: res.hasAde,
+      adeEventsCount: res.adeEventsCount,
       hasTomussRss: res.hasTomussRss,
-      hasTomussSnapshot: res.hasTomussSnapshot
+      hasTomussSnapshot: res.hasTomussSnapshot,
+      mailConnected: res.mailConnected,
+      mailError: res.mailError
     };
   }
 
