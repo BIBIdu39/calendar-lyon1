@@ -1,54 +1,124 @@
 package com.lyon1.calendar
 
+import android.Manifest
 import android.annotation.SuppressLint
+import android.app.Activity
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
 import android.os.Bundle
-import android.webkit.CookieManager
-import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.activity.OnBackPressedCallback
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
+import androidx.webkit.WebViewAssetLoader
+import com.lyon1.calendar.security.DomainPolicy
+import com.lyon1.calendar.security.SafeLog
+import com.lyon1.calendar.sync.LaDouappSyncWorker
+import com.lyon1.calendar.sync.NotificationHelper
+import org.json.JSONObject
 
 class MainActivity : AppCompatActivity() {
 
     private lateinit var webView: WebView
-    private val appUrl = "https://agenda-lyon1.vercel.app"
+    private var pendingCasCallback: ((String) -> Unit)? = null
+
+    private val casLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val rawJson = result.data?.getStringExtra(CasSetupActivity.EXTRA_RESULT_JSON)
+            ?: JSONObject().put("ok", false).put("error", "Configuration interrompue.").toString()
+
+        val cb = pendingCasCallback
+        pendingCasCallback = null
+        if (cb != null) {
+            val parsed = try {
+                JSONObject(rawJson)
+            } catch (_: Exception) {
+                JSONObject().put("ok", false)
+            }
+            if (result.resultCode == Activity.RESULT_OK && parsed.optBoolean("ok", false)) {
+                requestPostNotificationsIfNeeded()
+            }
+            parsed.put("bootstrap", JSONObject(bridge.getBootstrapState()))
+            cb(parsed.toString())
+        }
+    }
+
+    private val notifPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { _ -> }
+
+    private lateinit var bridge: LaDouappBridge
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-
         WindowCompat.getInsetsController(window, window.decorView).isAppearanceLightStatusBars = true
+
+        NotificationHelper.ensureChannels(this)
+        LaDouappSyncWorker.schedule(this)
 
         webView = WebView(this)
         setContentView(webView)
 
-        val settings = webView.settings
-        settings.javaScriptEnabled = true
-        settings.domStorageEnabled = true
-        settings.databaseEnabled = true
-        settings.cacheMode = WebSettings.LOAD_DEFAULT
-        settings.useWideViewPort = true
-        settings.loadWithOverviewMode = true
-        settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+        WebView.setWebContentsDebuggingEnabled(BuildConfig.DEBUG)
+        webView.settings.apply {
+            javaScriptEnabled = true
+            domStorageEnabled = true
+            databaseEnabled = false
+            allowFileAccess = false
+            allowContentAccess = false
+            @Suppress("DEPRECATION")
+            allowFileAccessFromFileURLs = false
+            @Suppress("DEPRECATION")
+            allowUniversalAccessFromFileURLs = false
+            mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+            cacheMode = WebSettings.LOAD_DEFAULT
+            useWideViewPort = true
+            loadWithOverviewMode = true
+        }
 
-        CookieManager.getInstance().setAcceptCookie(true)
-        CookieManager.getInstance().setAcceptThirdPartyCookies(webView, false)
+        val assetLoader = WebViewAssetLoader.Builder()
+            .addPathHandler("/", WebViewAssetLoader.AssetsPathHandler(this, "www"))
+            .build()
 
-        webView.webChromeClient = WebChromeClient()
+        bridge = LaDouappBridge(this, webView)
+        webView.addJavascriptInterface(bridge, "LaDouappNative")
+
         webView.webViewClient = object : WebViewClient() {
+            override fun shouldInterceptRequest(
+                view: WebView?,
+                request: WebResourceRequest?
+            ): WebResourceResponse? {
+                val url = request?.url ?: return null
+                return assetLoader.shouldInterceptRequest(url)
+            }
+
             override fun shouldOverrideUrlLoading(
                 view: WebView?,
                 request: WebResourceRequest?
             ): Boolean {
-                val url = request?.url?.toString() ?: return false
-                if (url.startsWith("https://agenda-lyon1.vercel.app")) {
+                val url = request?.url?.toString() ?: return true
+                if (DomainPolicy.isAllowedAssetUrl(url)) {
                     return false
                 }
-                return false
+                if (DomainPolicy.isAllowedGithubReleaseDownloadUrl(url)) {
+                    try {
+                        startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                    } catch (_: Exception) {
+                    }
+                    return true
+                }
+                SafeLog.w("Blocked external navigation inside main WebView")
+                return true
             }
         }
 
@@ -66,7 +136,21 @@ class MainActivity : AppCompatActivity() {
         if (savedInstanceState != null) {
             webView.restoreState(savedInstanceState)
         } else {
-            webView.loadUrl(appUrl)
+            webView.loadUrl("${DomainPolicy.LOCAL_ASSET_ORIGIN}/index.html")
+        }
+    }
+
+    fun launchCasSetup(onComplete: (String) -> Unit) {
+        pendingCasCallback = onComplete
+        casLauncher.launch(Intent(this, CasSetupActivity::class.java))
+    }
+
+    fun requestPostNotificationsIfNeeded() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
     }
 

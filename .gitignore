@@ -22,6 +22,17 @@ Thumbs.db
 vite.config.js.timestamp-*
 vite.config.ts.timestamp-*
 
-# Tauri signing keys — NEVER commit these
+# Tauri & Android signing keys / binaries — NEVER commit these
 src-tauri/*.key
 src-tauri/*.key.pub
+*.keystore
+*.jks
+*.apk
+*.aab
+*.idsig
+
+# Android Gradle & embedded web bundle
+android-app/.gradle/
+android-app/build/
+android-app/app/build/
+android-app/app/src/main/assets/www/

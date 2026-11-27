@@ -1,7 +1,7 @@
 {
-  "name": "Calendar - Emploi du Temps",
-  "short_name": "Calendar",
-  "description": "Emploi du temps universitaire Lyon 1 synchronisé",
+  "name": "LaDouapp - Agenda, Notes & Mail",
+  "short_name": "LaDouapp",
+  "description": "Application étudiante non officielle, 100 % locale et open-source",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",

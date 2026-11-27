@@ -6,9 +6,14 @@
     MODERN_PALETTES,
     TEACHER_GRADIENTS
   } from '$lib/store.svelte';
+  import { notesStore } from '$lib/notes/notesStore.svelte';
+  import { mailStore } from '$lib/mail/mailStore.svelte';
+  import { nativeBridge } from '$lib/native-bridge';
   import type { CourseEvent, CourseType, TeacherGradientId } from '$lib/types';
-  import { checkAndApplyOnlineUpdate, type OnlineUpdateResult } from '$lib/updater';
-  import Lyon1Portal from '$lib/components/Lyon1Portal.svelte';
+  import { checkGithubUpdate, type UpdateCheckResult } from '$lib/updater';
+  import OnboardingPortal from '$lib/components/OnboardingPortal.svelte';
+  import NotesTab from '$lib/components/NotesTab.svelte';
+  import MailTab from '$lib/components/MailTab.svelte';
   import AddEventSheet from '$lib/components/AddEventSheet.svelte';
   import EventBottomSheet from '$lib/components/EventBottomSheet.svelte';
   import TeacherWeekView from '$lib/components/TeacherWeekView.svelte';
@@ -16,8 +21,8 @@
     ChevronLeft,
     ChevronRight,
     Calendar,
-    Columns3,
-    List,
+    GraduationCap,
+    Mail,
     Settings,
     Plus,
     RefreshCw,
@@ -30,7 +35,9 @@
     Download,
     Check,
     AlertCircle,
-    Sparkles
+    AlertTriangle,
+    Sparkles,
+    Info
   } from 'lucide-svelte';
   import {
     format,
@@ -54,20 +61,20 @@
   }
 
   let currentDate = $state(getEffectiveToday());
-  let view = $state<'day' | 'week' | 'agenda' | 'settings'>('day');
+  let mainTab = $state<'agenda' | 'notes' | 'mail' | 'settings'>('agenda');
+  let agendaView = $state<'day' | 'week' | 'list'>('day');
   let selectedFilter = $state<CourseType | 'ALL'>('ALL');
   let showAddSheet = $state(false);
   let showLoginModal = $state(false);
+  let confirmLogoutAll = $state(false);
   let activeTeacherView = $state<string | null>(null);
   let selectedSubjectForColor = $state<string | null>(null);
   let currentTime = $state(new Date());
 
-  // App Online Updater State (manual trigger only — never runs automatically on launch)
-  const APP_VERSION = '2.0.0';
   let isCheckingUpdate = $state(false);
-  let updateResult = $state<OnlineUpdateResult | null>(null);
+  let updateResult = $state<UpdateCheckResult | null>(null);
+  let updateBannerDismissed = $state(false);
 
-  // Touch swipe tracking (Jour view)
   let touchStartX = 0;
   let touchStartY = 0;
 
@@ -93,7 +100,13 @@
       currentTime = new Date();
     }, 60000);
 
-    // Handle smartphone hardware / gesture Back button cleanly
+    // Throttled automatic update check (at most once per 24h)
+    checkGithubUpdate(calendarStore.appVersion, false).then((res) => {
+      if (res.status === 'apk-available') {
+        updateResult = res;
+      }
+    });
+
     const handlePopState = () => {
       if (activeTeacherView) {
         closeTeacherWeekView(true);
@@ -101,6 +114,8 @@
         calendarStore.selectedEvent = null;
       } else if (showAddSheet) {
         showAddSheet = false;
+      } else if (mailStore.selectedMessage) {
+        mailStore.selectedMessage = null;
       }
     };
     window.addEventListener('popstate', handlePopState);
@@ -115,21 +130,23 @@
     if (typeof navigator !== 'undefined' && 'vibrate' in navigator) {
       try {
         navigator.vibrate(8);
-      } catch {}
+      } catch {
+        // Ignore on unsupported devices
+      }
     }
   }
 
-  // Academic week calculation (Semaine 1 starts Monday Sept 7, 2026)
   const SEMESTER_START_MONDAY = new Date('2026-09-07T00:00:00');
   function getAcademicWeek(date: Date): number {
     const monday = startOfWeek(date, { weekStartsOn: 1 });
-    const diffWeeks = Math.floor((monday.getTime() - SEMESTER_START_MONDAY.getTime()) / (7 * 24 * 3600 * 1000));
+    const diffWeeks = Math.floor(
+      (monday.getTime() - SEMESTER_START_MONDAY.getTime()) / (7 * 24 * 3600 * 1000)
+    );
     return Math.max(1, diffWeeks + 1);
   }
 
   let academicWeekNumber = $derived(getAcademicWeek(currentDate));
 
-  // Mon–Fri (or Mon–Sat if there are Saturday events in this week) — used by Semaine tab
   let weekDays = $derived.by(() => {
     const monday = startOfWeek(currentDate, { weekStartsOn: 1 });
     const sat = addDays(monday, 5);
@@ -138,8 +155,6 @@
     return Array.from({ length: count }).map((_, i) => addDays(monday, i));
   });
 
-  // Scrollable day roulette for Jour tab (-2 weeks to +6 weeks around currentDate's week)
-  // Automatically enables Saturday ONLY for weeks that have courses on Saturday
   let rouletteDays = $derived.by(() => {
     const baseMonday = startOfWeek(currentDate, { weekStartsOn: 1 });
     const days: { date: Date; isWeekStart: boolean; weekNum: number }[] = [];
@@ -163,11 +178,12 @@
   let rouletteContainer = $state<HTMLDivElement | null>(null);
 
   $effect(() => {
-    // Re-center active day pill in the scrollable roulette whenever currentDate or view changes
     const activeKey = format(currentDate, 'yyyy-MM-dd');
-    if (view !== 'day' || !rouletteContainer) return;
+    if (mainTab !== 'agenda' || agendaView !== 'day' || !rouletteContainer) return;
     requestAnimationFrame(() => {
-      const el = rouletteContainer?.querySelector(`[data-day-key="${activeKey}"]`) as HTMLElement | null;
+      const el = rouletteContainer?.querySelector(
+        `[data-day-key="${activeKey}"]`
+      ) as HTMLElement | null;
       if (el) {
         el.scrollIntoView({ behavior: 'smooth', inline: 'center', block: 'nearest' });
       }
@@ -178,7 +194,7 @@
   let effectiveToday = $derived(getEffectiveToday());
 
   let isAtToday = $derived.by(() => {
-    if (view === 'week') {
+    if (agendaView === 'week') {
       return isSameDay(
         startOfWeek(currentDate, { weekStartsOn: 1 }),
         startOfWeek(effectiveToday, { weekStartsOn: 1 })
@@ -276,7 +292,6 @@
     return m > 0 ? `${h}h${String(m).padStart(2, '0')}` : `${h}h`;
   }
 
-  // Week grid layout constants
   const HOUR_HEIGHT = 54;
   const startHour = 8;
   const endHour = 19;
@@ -327,7 +342,7 @@
   }
 
   function handleTouchEnd(e: TouchEvent) {
-    if (view !== 'day') return;
+    if (mainTab !== 'agenda' || agendaView !== 'day') return;
     const dx = e.changedTouches[0].clientX - touchStartX;
     const dy = e.changedTouches[0].clientY - touchStartY;
     if (Math.abs(dx) > 65 && Math.abs(dx) > Math.abs(dy) * 1.6) {
@@ -338,30 +353,51 @@
 
   function handleKeydown(e: KeyboardEvent) {
     if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
-    if (e.key === 'ArrowLeft') {
-      currentDate = addDays(currentDate, view === 'day' ? -1 : -7);
-    } else if (e.key === 'ArrowRight') {
-      currentDate = addDays(currentDate, view === 'day' ? 1 : 7);
-    } else if (e.key.toLowerCase() === 't') {
-      resetToday();
-    } else if (e.key === 'Escape') {
-      if (activeTeacherView) {
-        closeTeacherWeekView();
-      } else {
+    if (mainTab === 'agenda') {
+      if (e.key === 'ArrowLeft') {
+        currentDate = addDays(currentDate, agendaView === 'day' ? -1 : -7);
+      } else if (e.key === 'ArrowRight') {
+        currentDate = addDays(currentDate, agendaView === 'day' ? 1 : 7);
+      } else if (e.key.toLowerCase() === 't') {
+        resetToday();
+      }
+    }
+    if (e.key === 'Escape') {
+      if (activeTeacherView) closeTeacherWeekView();
+      else {
         calendarStore.selectedEvent = null;
         showAddSheet = false;
       }
     }
   }
 
-  async function checkForUpdate() {
+  async function checkForUpdateManual() {
     triggerHaptic();
     isCheckingUpdate = true;
-    updateResult = null;
-    updateResult = await checkAndApplyOnlineUpdate(APP_VERSION, async () => {
-      await calendarStore.savePreferences();
-    });
+    updateBannerDismissed = false;
+    updateResult = await checkGithubUpdate(calendarStore.appVersion, true);
     isCheckingUpdate = false;
+  }
+
+  function headerTitle(): string {
+    if (mainTab === 'notes') return 'Notes';
+    if (mainTab === 'mail') return 'Mail';
+    if (mainTab === 'settings') return 'Options';
+    return monthLabel;
+  }
+
+  function formatLastSyncLabel(): string {
+    const ms =
+      mainTab === 'notes'
+        ? notesStore.lastSyncMs
+        : mainTab === 'mail'
+          ? mailStore.lastSyncMs
+          : calendarStore.lastSyncMs;
+    if (!ms || ms <= 0) {
+      return calendarStore.preferences.lastSync ? `Sync ${calendarStore.preferences.lastSync}` : 'Cache local';
+    }
+    const d = new Date(ms);
+    return `Sync ${d.toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' })}`;
   }
 
   const filterChips: { key: CourseType | 'ALL'; label: string }[] = [
@@ -376,9 +412,8 @@
 
 <svelte:window onkeydown={handleKeydown} />
 
-<!-- First-launch Secure Lyon 1 Portal (waits for IndexedDB vault hydration so connected users never see a login flash) -->
 {#if (calendarStore.hydrated && !calendarStore.preferences.lyon1?.connected) || showLoginModal}
-  <Lyon1Portal
+  <OnboardingPortal
     closable={calendarStore.preferences.lyon1?.connected}
     onDone={() => (showLoginModal = false)}
   />
@@ -386,63 +421,126 @@
 
 <div
   role="region"
-  aria-label="Emploi du temps Édition Pro"
+  aria-label="LaDouapp"
   class="flex flex-col h-full w-full max-w-4xl mx-auto bg-background text-text overflow-hidden relative"
   ontouchstart={handleTouchStart}
   ontouchend={handleTouchEnd}
 >
   <!-- ================= TOP HEADER ================= -->
   <header class="px-5 pt-3.5 pb-2.5 flex items-center justify-between shrink-0 gap-3 z-20">
-    <button type="button" onclick={resetToday} class="text-left min-w-0 active:opacity-75 transition-opacity">
+    <button
+      type="button"
+      onclick={() => {
+        if (mainTab === 'agenda') resetToday();
+      }}
+      class="text-left min-w-0 active:opacity-75 transition-opacity"
+    >
       <div class="flex items-center gap-2">
         <h1 class="text-lg font-bold tracking-tight capitalize truncate">
-          {view === 'settings' ? 'Paramètres' : monthLabel}
+          {headerTitle()}
         </h1>
-        {#if view !== 'settings'}
+        {#if mainTab === 'agenda'}
           <span class="text-[11px] font-semibold px-2.5 py-0.5 rounded-full bg-surface-elevated border border-border text-text-muted tabular-nums shrink-0">
             S{academicWeekNumber}
           </span>
         {/if}
       </div>
-      <div class="text-xs text-text-muted truncate mt-0.5">
-        {#if calendarStore.preferences.lyon1?.group}
-          Lyon 1 · {calendarStore.preferences.lyon1.group} · {weekRangeLabel}
-        {:else}
-          Lyon 1 · {weekRangeLabel}
+      <div class="text-[11px] text-text-muted truncate mt-0.5 flex items-center gap-1.5">
+        <span>LaDouapp</span>
+        {#if mainTab === 'agenda'}
+          <span>· {calendarStore.preferences.lyon1?.group || weekRangeLabel}</span>
         {/if}
+        <span>· {formatLastSyncLabel()}</span>
       </div>
     </button>
 
     <div class="flex items-center gap-2 shrink-0">
-      <button
-        type="button"
-        onclick={() => {
-          triggerHaptic();
-          showAddSheet = true;
-        }}
-        title="Ajouter un événement"
-        class="w-9 h-9 rounded-full bg-primary text-primary-fg flex items-center justify-center shadow-sm active:scale-95 transition-transform"
-      >
-        <Plus size={18} strokeWidth={2.5} />
-      </button>
-      <button
-        type="button"
-        onclick={() => {
-          triggerHaptic();
-          calendarStore.syncEvents();
-        }}
-        disabled={calendarStore.loading}
-        title="Synchroniser l’emploi du temps"
-        class="w-9 h-9 rounded-full bg-surface border border-border flex items-center justify-center shadow-sm active:scale-95 transition-transform disabled:opacity-60"
-      >
-        <RefreshCw size={15} class={calendarStore.loading ? 'animate-spin' : ''} />
-      </button>
+      {#if mainTab === 'agenda'}
+        <button
+          type="button"
+          onclick={() => {
+            triggerHaptic();
+            showAddSheet = true;
+          }}
+          title="Ajouter un événement"
+          class="w-9 h-9 rounded-full bg-primary text-primary-fg flex items-center justify-center shadow-sm active:scale-95 transition-transform"
+        >
+          <Plus size={18} strokeWidth={2.5} />
+        </button>
+      {/if}
+      {#if mainTab !== 'settings'}
+        <button
+          type="button"
+          onclick={() => {
+            triggerHaptic();
+            if (mainTab === 'notes') notesStore.syncNotes();
+            else if (mainTab === 'mail') mailStore.syncMail();
+            else calendarStore.syncEvents(true);
+          }}
+          disabled={calendarStore.loading || notesStore.loading || mailStore.loading}
+          title="Synchroniser"
+          class="w-9 h-9 rounded-full bg-surface border border-border flex items-center justify-center shadow-sm active:scale-95 transition-transform disabled:opacity-60"
+        >
+          <RefreshCw
+            size={15}
+            class={calendarStore.loading || notesStore.loading || mailStore.loading
+              ? 'animate-spin'
+              : ''}
+          />
+        </button>
+      {/if}
     </div>
   </header>
 
+  <!-- Discreet GitHub Release Banner -->
+  {#if updateResult?.status === 'apk-available' && updateResult.downloadUrl && !updateBannerDismissed}
+    <div class="mx-5 mb-2 px-3.5 py-2 rounded-2xl bg-surface border border-border text-xs flex items-center justify-between gap-2 shrink-0 shadow-sm">
+      <div class="flex items-center gap-2 min-w-0">
+        <Download size={14} class="text-emerald-500 shrink-0" />
+        <span class="truncate font-semibold">
+          Nouvelle version disponible (v{updateResult.latestVersion})
+        </span>
+      </div>
+      <div class="flex items-center gap-1.5 shrink-0">
+        <button
+          type="button"
+          onclick={() => nativeBridge.openExternalReleaseUrl(updateResult!.downloadUrl!)}
+          class="px-3 py-1 rounded-full bg-primary text-primary-fg text-[11px] font-bold"
+        >
+          Télécharger
+        </button>
+        <button
+          type="button"
+          onclick={() => (updateBannerDismissed = true)}
+          class="p-1 text-text-muted"
+          aria-label="Masquer"
+        >
+          <X size={13} />
+        </button>
+      </div>
+    </div>
+  {/if}
+
+  <!-- ADE Feed Expired (401/404 semester transition) -->
+  {#if mainTab === 'agenda' && calendarStore.adeExpired}
+    <div class="mx-5 mb-2 p-3 rounded-2xl bg-amber-500/12 border border-amber-500/30 text-xs flex items-center justify-between gap-2 shrink-0">
+      <div class="flex items-center gap-2 min-w-0">
+        <AlertTriangle size={15} class="text-amber-500 shrink-0" />
+        <span class="truncate">Lien ADE expiré (changement de semestre ?).</span>
+      </div>
+      <button
+        type="button"
+        onclick={() => (showLoginModal = true)}
+        class="px-3 py-1.5 rounded-full bg-primary text-primary-fg text-[11px] font-bold shrink-0"
+      >
+        Rafraîchir en 1 clic
+      </button>
+    </div>
+  {/if}
+
   <!-- Non-blocking Error Banner -->
-  {#if calendarStore.error}
-    <div class="mx-5 mb-2 px-3.5 py-2.5 rounded-2xl bg-rose-500/12 border border-rose-500/30 text-rose-400 text-xs flex items-center justify-between gap-2 shrink-0">
+  {#if mainTab === 'agenda' && calendarStore.error}
+    <div class="mx-5 mb-2 px-3.5 py-2.5 rounded-2xl bg-rose-500/12 border border-rose-500/30 text-rose-500 text-xs flex items-center justify-between gap-2 shrink-0">
       <div class="flex items-center gap-2 min-w-0">
         <AlertCircle size={14} class="shrink-0" />
         <span class="truncate">{calendarStore.error}</span>
@@ -455,377 +553,428 @@
 
   <!-- ================= MAIN VIEWPORT ================= -->
   <div class="flex-1 flex flex-col overflow-hidden relative">
-    <!-- ========== 1. JOUR VIEW ========== -->
-    {#if view === 'day'}
-      <!-- Scrollable Day Roulette (smart Saturday only when courses exist; red dot ONLY on today & future DS/Exam) -->
-      <div
-        bind:this={rouletteContainer}
-        class="px-5 pb-2.5 flex items-center gap-2 overflow-x-auto no-scrollbar snap-x snap-mandatory shrink-0"
-      >
-        {#each rouletteDays as item, idx}
-          {@const day = item.date}
-          {@const dayKey = format(day, 'yyyy-MM-dd')}
-          {@const active = isSameDay(day, currentDate)}
-          {@const isPastDay = isBefore(startOfDay(day), todayReal)}
-          {@const showExamDot = dayHasExam(day) && !isPastDay}
-          {#if item.isWeekStart && idx > 0}
-            <div class="flex flex-col items-center justify-center shrink-0 px-0.5 select-none">
-              <span class="text-[9px] font-bold uppercase tracking-wider text-text-muted/70">S{item.weekNum}</span>
-              <span class="w-px h-6 bg-border mt-1"></span>
-            </div>
-          {/if}
-          <button
-            type="button"
-            data-day-key={dayKey}
-            onclick={() => {
-              triggerHaptic();
-              currentDate = day;
-            }}
-            class="w-[60px] shrink-0 snap-center py-2.5 rounded-2xl flex flex-col items-center justify-center transition-all active:scale-95 {active
-              ? 'bg-primary text-primary-fg shadow-md scale-[1.03]'
-              : 'bg-surface text-text-muted border border-border'}"
-          >
-            <span class="text-[10px] font-semibold uppercase tracking-wide opacity-75">
-              {format(day, 'EEE', { locale: fr }).replace('.', '')}
-            </span>
-            <span class="text-sm font-bold tabular-nums mt-0.5">
-              {format(day, 'd')}
-            </span>
-            <span
-              class="w-1.5 h-1.5 rounded-full mt-1"
-              style="background-color: {showExamDot ? '#f43f5e' : 'transparent'};"
-            ></span>
-          </button>
-        {/each}
-      </div>
-
-      <!-- Quick Filter Pills -->
-      <div class="px-5 pb-2.5 flex items-center gap-1.5 overflow-x-auto no-scrollbar shrink-0">
-        {#each filterChips as chip}
+    {#if mainTab === 'agenda'}
+      <!-- Sub-view Switcher inside Agenda: Jour · Semaine · Liste -->
+      <div class="px-5 pb-2.5 shrink-0">
+        <div class="p-1 rounded-full bg-surface border border-border grid grid-cols-3 gap-1">
           <button
             type="button"
             onclick={() => {
               triggerHaptic();
-              selectedFilter = chip.key;
+              agendaView = 'day';
             }}
-            class="px-3 py-1 rounded-full text-[11px] font-semibold shrink-0 transition-all active:scale-95 {selectedFilter === chip.key
-              ? 'bg-primary text-primary-fg'
-              : 'bg-surface-elevated text-text-muted'}"
+            class="py-1.5 rounded-full text-xs font-bold transition-all {agendaView === 'day'
+              ? 'bg-primary text-primary-fg shadow-sm'
+              : 'text-text-muted'}"
           >
-            {chip.label}
+            Jour
           </button>
-        {/each}
-      </div>
-
-      <!-- Daily Summary -->
-      {#if daySummary}
-        <div class="px-5 pb-2 flex items-center justify-between text-[11px] text-text-muted shrink-0">
-          <span>{daySummary.count} cours · {daySummary.duration}</span>
-          <span>Fin à <strong class="text-text">{daySummary.lastEnd}</strong></span>
+          <button
+            type="button"
+            onclick={() => {
+              triggerHaptic();
+              agendaView = 'week';
+            }}
+            class="py-1.5 rounded-full text-xs font-bold transition-all {agendaView === 'week'
+              ? 'bg-primary text-primary-fg shadow-sm'
+              : 'text-text-muted'}"
+          >
+            Semaine
+          </button>
+          <button
+            type="button"
+            onclick={() => {
+              triggerHaptic();
+              agendaView = 'list';
+            }}
+            class="py-1.5 rounded-full text-xs font-bold transition-all {agendaView === 'list'
+              ? 'bg-primary text-primary-fg shadow-sm'
+              : 'text-text-muted'}"
+          >
+            Liste
+          </button>
         </div>
-      {/if}
+      </div>
 
-      <!-- Day Course Bubbles (No left side bars) -->
-      <div class="flex-1 overflow-y-auto no-scrollbar touch-scroll px-5 pt-1 pb-28 space-y-2.5">
-        {#if dayEvents.length === 0}
-          <div class="rounded-[24px] bg-surface border border-border p-8 text-center space-y-2 mt-4">
-            <Sparkles size={22} class="mx-auto text-text-faint" />
-            <div class="text-sm font-bold">Aucun cours ce jour</div>
-            <p class="text-xs text-text-muted">
-              Profite de ta journée libre ou appuie sur <strong>+</strong> pour ajouter un événement.
-            </p>
-          </div>
-        {:else}
-          {#each dayEvents as ev, idx (ev.id)}
-            {#if idx > 0}
-              {@const gapMins = getGapMinutes(dayEvents[idx - 1], ev)}
-              {#if gapMins >= 60}
-                <div class="flex items-center gap-2 py-0.5 px-2">
-                  <div class="flex-1 h-px bg-border"></div>
-                  <span class="text-[10px] font-medium px-2.5 py-0.5 rounded-full bg-surface-elevated text-text-muted">
-                    Pause · {formatMinutes(gapMins)}
-                  </span>
-                  <div class="flex-1 h-px bg-border"></div>
-                </div>
-              {/if}
+      {#if agendaView === 'day'}
+        <div
+          bind:this={rouletteContainer}
+          class="px-5 pb-2.5 flex items-center gap-2 overflow-x-auto no-scrollbar snap-x snap-mandatory shrink-0"
+        >
+          {#each rouletteDays as item, idx}
+            {@const day = item.date}
+            {@const dayKey = format(day, 'yyyy-MM-dd')}
+            {@const active = isSameDay(day, currentDate)}
+            {@const isPastDay = isBefore(startOfDay(day), todayReal)}
+            {@const showExamDot = dayHasExam(day) && !isPastDay}
+            {#if item.isWeekStart && idx > 0}
+              <div class="flex flex-col items-center justify-center shrink-0 px-0.5 select-none">
+                <span class="text-[9px] font-bold uppercase tracking-wider text-text-muted/70">S{item.weekNum}</span>
+                <span class="w-px h-6 bg-border mt-1"></span>
+              </div>
             {/if}
+            <button
+              type="button"
+              data-day-key={dayKey}
+              onclick={() => {
+                triggerHaptic();
+                currentDate = day;
+              }}
+              class="w-[60px] shrink-0 snap-center py-2.5 rounded-2xl flex flex-col items-center justify-center transition-all active:scale-95 {active
+                ? 'bg-primary text-primary-fg shadow-md scale-[1.03]'
+                : 'bg-surface text-text-muted border border-border'}"
+            >
+              <span class="text-[10px] font-semibold uppercase tracking-wide opacity-75">
+                {format(day, 'EEE', { locale: fr }).replace('.', '')}
+              </span>
+              <span class="text-sm font-bold tabular-nums mt-0.5">
+                {format(day, 'd')}
+              </span>
+              <span
+                class="w-1.5 h-1.5 rounded-full mt-1"
+                style="background-color: {showExamDot ? '#f43f5e' : 'transparent'};"
+              ></span>
+            </button>
+          {/each}
+        </div>
 
-            {@const theme = getEventTheme(ev.title, calendarStore.preferences.colors[ev.title] || ev.color, ev.type)}
-            {@const live = isEventLive(ev)}
-            {@const past = isEventPast(ev)}
-            {@const typeShort = TYPE_STYLES[ev.type]?.short || 'Cours'}
-
+        <div class="px-5 pb-2.5 flex items-center gap-1.5 overflow-x-auto no-scrollbar shrink-0">
+          {#each filterChips as chip}
             <button
               type="button"
               onclick={() => {
                 triggerHaptic();
-                calendarStore.selectedEvent = ev;
+                selectedFilter = chip.key;
               }}
-              style="border-color: {live ? theme.border : 'var(--border)'};"
-              class="w-full text-left rounded-[22px] bg-surface border p-4 shadow-sm active:scale-[0.98] transition-all {past ? 'opacity-50' : ''}"
+              class="px-3 py-1 rounded-full text-[11px] font-semibold shrink-0 transition-all active:scale-95 {selectedFilter === chip.key
+                ? 'bg-primary text-primary-fg'
+                : 'bg-surface-elevated text-text-muted'}"
             >
-              <div class="flex items-center justify-between gap-2">
-                <span class="text-xs font-mono font-semibold tabular-nums text-text-muted">
-                  {format(new Date(ev.start), 'HH:mm')} – {format(new Date(ev.end), 'HH:mm')}
-                </span>
-                <div class="flex items-center gap-1.5">
-                  {#if live}
-                    <span class="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-500 inline-flex items-center gap-1">
-                      <span class="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse"></span>
-                      EN COURS
-                    </span>
-                  {/if}
-                  <span
-                    class="text-[11px] font-bold px-2.5 py-0.5 rounded-full"
-                    style="background-color: {theme.badgeBg}; color: {theme.badgeText};"
-                  >
-                    {typeShort}
-                  </span>
-                </div>
-              </div>
-
-              <div class="text-[15px] font-bold tracking-tight mt-1.5 leading-snug">{ev.title}</div>
-
-              <div class="mt-3 flex items-center justify-between gap-2 text-xs text-text-muted">
-                <span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-surface-elevated text-text font-medium truncate">
-                  <MapPin size={12} class="shrink-0 opacity-75" />
-                  <span class="truncate">{ev.location}</span>
-                </span>
-                <span class="inline-flex items-center gap-1 truncate">
-                  <User size={12} class="shrink-0 opacity-75" />
-                  <span class="truncate">{ev.teacher}</span>
-                </span>
-              </div>
+              {chip.label}
             </button>
           {/each}
-        {/if}
-      </div>
-
-    <!-- ========== 2. SEMAINE VIEW ========== -->
-    {:else if view === 'week'}
-      <div class="flex-1 flex flex-col overflow-hidden pb-20">
-        <!-- Week Switcher -->
-        <div class="px-5 pb-2 flex items-center justify-between gap-2 shrink-0">
-          <button
-            type="button"
-            onclick={() => shiftWeek(-1)}
-            aria-label="Semaine précédente"
-            class="w-8 h-8 rounded-full bg-surface border border-border flex items-center justify-center active:scale-95 transition-transform"
-          >
-            <ChevronLeft size={16} />
-          </button>
-          <span class="text-xs font-bold tabular-nums capitalize">
-            Semaine {academicWeekNumber} · {weekRangeLabel}
-          </span>
-          <button
-            type="button"
-            onclick={() => shiftWeek(1)}
-            aria-label="Semaine suivante"
-            class="w-8 h-8 rounded-full bg-surface border border-border flex items-center justify-center active:scale-95 transition-transform"
-          >
-            <ChevronRight size={16} />
-          </button>
         </div>
 
-        <!-- Floating Day Pills Header (Matching Édition Pro bubble style) -->
-        <div class="flex shrink-0 pr-2 pb-2">
-          <div class="w-10 shrink-0"></div>
-          <div class="flex-1 grid gap-1" style="grid-template-columns: repeat({weekDays.length}, minmax(0, 1fr));">
-            {#each weekDays as day}
-              {@const isTodayCol = isSameDay(day, currentTime)}
+        {#if daySummary}
+          <div class="px-5 pb-2 flex items-center justify-between text-[11px] text-text-muted shrink-0">
+            <span>{daySummary.count} cours · {daySummary.duration}</span>
+            <span>Fin à <strong class="text-text">{daySummary.lastEnd}</strong></span>
+          </div>
+        {/if}
+
+        <div class="flex-1 overflow-y-auto no-scrollbar touch-scroll px-5 pt-1 pb-28 space-y-2.5">
+          {#if dayEvents.length === 0}
+            <div class="rounded-[24px] bg-surface border border-border p-8 text-center space-y-2 mt-4">
+              <Sparkles size={22} class="mx-auto text-text-faint" />
+              <div class="text-sm font-bold">Aucun cours ce jour</div>
+              <p class="text-xs text-text-muted">
+                Profite de ta journée libre ou appuie sur <strong>+</strong> pour ajouter un événement.
+              </p>
+            </div>
+          {:else}
+            {#each dayEvents as ev, idx (ev.id)}
+              {#if idx > 0}
+                {@const gapMins = getGapMinutes(dayEvents[idx - 1], ev)}
+                {#if gapMins >= 60}
+                  <div class="flex items-center gap-2 py-0.5 px-2">
+                    <div class="flex-1 h-px bg-border"></div>
+                    <span class="text-[10px] font-medium px-2.5 py-0.5 rounded-full bg-surface-elevated text-text-muted">
+                      Pause · {formatMinutes(gapMins)}
+                    </span>
+                    <div class="flex-1 h-px bg-border"></div>
+                  </div>
+                {/if}
+              {/if}
+
+              {@const theme = getEventTheme(ev.title, calendarStore.preferences.colors[ev.title] || ev.color, ev.type)}
+              {@const live = isEventLive(ev)}
+              {@const past = isEventPast(ev)}
+              {@const typeShort = TYPE_STYLES[ev.type]?.short || 'Cours'}
+
               <button
                 type="button"
                 onclick={() => {
                   triggerHaptic();
-                  currentDate = day;
-                  view = 'day';
+                  calendarStore.selectedEvent = ev;
                 }}
-                class="flex flex-col items-center justify-center py-1.5 rounded-2xl transition-all active:scale-95 {isTodayCol
-                  ? 'bg-primary text-primary-fg shadow-sm'
-                  : 'bg-surface text-text-muted border border-border'}"
+                style="border-color: {live ? theme.border : 'var(--border)'};"
+                class="w-full text-left rounded-[22px] bg-surface border p-4 shadow-sm active:scale-[0.98] transition-all {past ? 'opacity-50' : ''}"
               >
-                <span class="text-[9px] font-bold uppercase tracking-wide opacity-80">
-                  {format(day, 'EEE', { locale: fr }).replace('.', '')}
-                </span>
-                <span class="text-xs font-extrabold tabular-nums leading-tight mt-0.5">
-                  {format(day, 'd')}
-                </span>
+                <div class="flex items-center justify-between gap-2">
+                  <span class="text-xs font-mono font-semibold tabular-nums text-text-muted">
+                    {format(new Date(ev.start), 'HH:mm')} – {format(new Date(ev.end), 'HH:mm')}
+                  </span>
+                  <div class="flex items-center gap-1.5">
+                    {#if live}
+                      <span class="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-500 inline-flex items-center gap-1">
+                        <span class="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse"></span>
+                        EN COURS
+                      </span>
+                    {/if}
+                    <span
+                      class="text-[11px] font-bold px-2.5 py-0.5 rounded-full"
+                      style="background-color: {theme.badgeBg}; color: {theme.badgeText};"
+                    >
+                      {typeShort}
+                    </span>
+                  </div>
+                </div>
+
+                <div class="text-[15px] font-bold tracking-tight mt-1.5 leading-snug">{ev.title}</div>
+
+                <div class="mt-3 flex items-center justify-between gap-2 text-xs text-text-muted">
+                  <span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-surface-elevated text-text font-medium truncate">
+                    <MapPin size={12} class="shrink-0 opacity-75" />
+                    <span class="truncate">{ev.location}</span>
+                  </span>
+                  <span class="inline-flex items-center gap-1 truncate">
+                    <User size={12} class="shrink-0 opacity-75" />
+                    <span class="truncate">{ev.teacher}</span>
+                  </span>
+                </div>
               </button>
             {/each}
-          </div>
-        </div>
-
-        <!-- Scrollable Time Grid with Solid High-Contrast Course Bubbles (No left side bars) -->
-        <div class="flex-1 overflow-y-auto no-scrollbar touch-scroll pr-2 pb-8">
-          <div class="flex relative py-2">
-            <!-- Hours Column -->
-            <div class="w-10 shrink-0 relative" style="height: {totalGridHeight}px;">
-              {#each hours as h, i}
-                <div
-                  class="absolute right-1.5 text-[10px] font-mono tabular-nums text-text-faint"
-                  style="top: {i * HOUR_HEIGHT - 6}px;"
-                >
-                  {String(h).padStart(2, '0')}h
-                </div>
-              {/each}
-            </div>
-
-            <!-- Day Columns -->
-            <div class="flex-1 flex">
-              {#each weekDays as day}
-                {@const isTodayCol = isSameDay(day, currentTime)}
-                {@const colEvents = getFilteredEventsForDay(day)}
-                <div
-                  class="relative flex-1 border-l border-border-subtle"
-                  style="height: {totalGridHeight}px;"
-                >
-                  {#each hours.slice(0, -1) as _, i}
-                    <div
-                      class="absolute left-0 right-0 border-t border-border-subtle pointer-events-none"
-                      style="top: {i * HOUR_HEIGHT}px;"
-                    ></div>
-                  {/each}
-
-                  {#each colEvents as ev (ev.id)}
-                    {@const layout = calculateWeekCardStyle(ev)}
-                    <button
-                      type="button"
-                      onclick={() => {
-                        triggerHaptic();
-                        calendarStore.selectedEvent = ev;
-                      }}
-                      style={layout.style}
-                      class="absolute text-left rounded-xl p-1.5 overflow-hidden text-white active:scale-95 transition-transform"
-                    >
-                      <div class="text-[9.5px] sm:text-[11px] font-bold leading-tight line-clamp-2 text-white">
-                        {ev.title}
-                      </div>
-                      <div class="text-[8.5px] sm:text-[10px] font-medium truncate mt-0.5 text-white/85">
-                        {ev.location}
-                      </div>
-                    </button>
-                  {/each}
-
-                  {#if isTodayCol && currentTimePositionPx >= 0 && currentTimePositionPx <= totalGridHeight}
-                    <div
-                      class="absolute left-0 right-0 z-10 flex items-center pointer-events-none"
-                      style="top: {currentTimePositionPx}px;"
-                    >
-                      <div class="w-2 h-2 rounded-full bg-rose-500 -ml-1"></div>
-                      <div class="flex-1 h-[1.5px] bg-rose-500"></div>
-                    </div>
-                  {/if}
-                </div>
-              {/each}
-            </div>
-          </div>
-        </div>
-      </div>
-
-    <!-- ========== 3. AGENDA VIEW ========== -->
-    {:else if view === 'agenda'}
-      <div class="px-5 pb-3 shrink-0">
-        <div class="relative">
-          <Search size={14} class="absolute left-3.5 top-1/2 -translate-y-1/2 text-text-faint pointer-events-none" />
-          <input
-            type="text"
-            bind:value={calendarStore.searchQuery}
-            placeholder="Rechercher matière, salle, prof…"
-            class="w-full h-10 pl-10 pr-9 rounded-full bg-surface border border-border text-xs outline-none focus:border-text/40"
-          />
-          {#if calendarStore.searchQuery}
-            <button
-              type="button"
-              onclick={() => (calendarStore.searchQuery = '')}
-              class="absolute right-3 top-1/2 -translate-y-1/2 text-text-faint hover:text-text"
-            >
-              <X size={14} />
-            </button>
           {/if}
         </div>
-      </div>
 
-      <div class="flex-1 overflow-y-auto no-scrollbar touch-scroll px-5 pb-28 space-y-5">
-        {#if agendaDays.length === 0}
-          <div class="rounded-[24px] bg-surface border border-border p-8 text-center text-xs text-text-muted">
-            Aucun cours à venir sur les 14 prochains jours.
+      {:else if agendaView === 'week'}
+        <div class="flex-1 flex flex-col overflow-hidden pb-20">
+          <div class="px-5 pb-2 flex items-center justify-between gap-2 shrink-0">
+            <button
+              type="button"
+              onclick={() => shiftWeek(-1)}
+              aria-label="Semaine précédente"
+              class="w-8 h-8 rounded-full bg-surface border border-border flex items-center justify-center active:scale-95 transition-transform"
+            >
+              <ChevronLeft size={16} />
+            </button>
+            <span class="text-xs font-bold tabular-nums capitalize">
+              Semaine {academicWeekNumber} · {weekRangeLabel}
+            </span>
+            <button
+              type="button"
+              onclick={() => shiftWeek(1)}
+              aria-label="Semaine suivante"
+              class="w-8 h-8 rounded-full bg-surface border border-border flex items-center justify-center active:scale-95 transition-transform"
+            >
+              <ChevronRight size={16} />
+            </button>
           </div>
-        {:else}
-          {#each agendaDays as group}
-            <div class="space-y-2">
-              <div class="flex items-center justify-between px-1">
-                <span class="text-xs font-bold uppercase tracking-wider capitalize {group.isToday ? 'text-text' : 'text-text-muted'}">
-                  {format(group.date, 'EEEE d MMM', { locale: fr })}
-                  {#if group.isToday}· Aujourd’hui{/if}
-                </span>
-                <span class="text-[11px] text-text-muted">{group.events.length} cours</span>
-              </div>
 
-              {#each group.events as ev (ev.id)}
-                {@const theme = getEventTheme(ev.title, calendarStore.preferences.colors[ev.title] || ev.color, ev.type)}
-                {@const typeShort = TYPE_STYLES[ev.type]?.short || 'Cours'}
+          <div class="flex shrink-0 pr-2 pb-2">
+            <div class="w-10 shrink-0"></div>
+            <div class="flex-1 grid gap-1" style="grid-template-columns: repeat({weekDays.length}, minmax(0, 1fr));">
+              {#each weekDays as day}
+                {@const isTodayCol = isSameDay(day, currentTime)}
                 <button
                   type="button"
                   onclick={() => {
                     triggerHaptic();
-                    calendarStore.selectedEvent = ev;
+                    currentDate = day;
+                    agendaView = 'day';
                   }}
-                  class="w-full text-left rounded-2xl bg-surface border border-border p-3.5 flex items-center justify-between gap-3 active:scale-[0.98] transition-all"
+                  class="flex flex-col items-center justify-center py-1.5 rounded-2xl transition-all active:scale-95 {isTodayCol
+                    ? 'bg-primary text-primary-fg shadow-sm'
+                    : 'bg-surface text-text-muted border border-border'}"
                 >
-                  <div class="min-w-0 flex-1">
-                    <div class="flex items-center gap-2">
-                      <span
-                        class="text-[10px] font-bold px-2 py-0.5 rounded-full shrink-0"
-                        style="background-color: {theme.badgeBg}; color: {theme.badgeText};"
-                      >
-                        {typeShort}
-                      </span>
-                      <span class="text-xs font-bold truncate">{ev.title}</span>
-                    </div>
-                    <div class="text-[11px] text-text-muted truncate mt-1">
-                      {ev.location} · {ev.teacher}
-                    </div>
-                  </div>
-                  <div class="text-right shrink-0 font-mono text-[11px] tabular-nums text-text-muted">
-                    <div class="font-semibold text-text">{format(new Date(ev.start), 'HH:mm')}</div>
-                    <div>{format(new Date(ev.end), 'HH:mm')}</div>
-                  </div>
+                  <span class="text-[9px] font-bold uppercase tracking-wide opacity-80">
+                    {format(day, 'EEE', { locale: fr }).replace('.', '')}
+                  </span>
+                  <span class="text-xs font-extrabold tabular-nums leading-tight mt-0.5">
+                    {format(day, 'd')}
+                  </span>
                 </button>
               {/each}
             </div>
-          {/each}
-        {/if}
-      </div>
+          </div>
 
-    <!-- ========== 4. PARAMÈTRES (OPTIONS) VIEW ========== -->
+          <div class="flex-1 overflow-y-auto no-scrollbar touch-scroll pr-2 pb-8">
+            <div class="flex relative py-2">
+              <div class="w-10 shrink-0 relative" style="height: {totalGridHeight}px;">
+                {#each hours as h, i}
+                  <div
+                    class="absolute right-1.5 text-[10px] font-mono tabular-nums text-text-faint"
+                    style="top: {i * HOUR_HEIGHT - 6}px;"
+                  >
+                    {String(h).padStart(2, '0')}h
+                  </div>
+                {/each}
+              </div>
+
+              <div class="flex-1 flex">
+                {#each weekDays as day}
+                  {@const isTodayCol = isSameDay(day, currentTime)}
+                  {@const colEvents = getFilteredEventsForDay(day)}
+                  <div
+                    class="relative flex-1 border-l border-border-subtle"
+                    style="height: {totalGridHeight}px;"
+                  >
+                    {#each hours.slice(0, -1) as _, i}
+                      <div
+                        class="absolute left-0 right-0 border-t border-border-subtle pointer-events-none"
+                        style="top: {i * HOUR_HEIGHT}px;"
+                      ></div>
+                    {/each}
+
+                    {#each colEvents as ev (ev.id)}
+                      {@const layout = calculateWeekCardStyle(ev)}
+                      <button
+                        type="button"
+                        onclick={() => {
+                          triggerHaptic();
+                          calendarStore.selectedEvent = ev;
+                        }}
+                        style={layout.style}
+                        class="absolute text-left rounded-xl p-1.5 overflow-hidden text-white active:scale-95 transition-transform"
+                      >
+                        <div class="text-[9.5px] sm:text-[11px] font-bold leading-tight line-clamp-2 text-white">
+                          {ev.title}
+                        </div>
+                        <div class="text-[8.5px] sm:text-[10px] font-medium truncate mt-0.5 text-white/85">
+                          {ev.location}
+                        </div>
+                      </button>
+                    {/each}
+
+                    {#if isTodayCol && currentTimePositionPx >= 0 && currentTimePositionPx <= totalGridHeight}
+                      <div
+                        class="absolute left-0 right-0 z-10 flex items-center pointer-events-none"
+                        style="top: {currentTimePositionPx}px;"
+                      >
+                        <div class="w-2 h-2 rounded-full bg-rose-500 -ml-1"></div>
+                        <div class="flex-1 h-[1.5px] bg-rose-500"></div>
+                      </div>
+                    {/if}
+                  </div>
+                {/each}
+              </div>
+            </div>
+          </div>
+        </div>
+
+      {:else}
+        <div class="px-5 pb-3 shrink-0">
+          <div class="relative">
+            <Search size={14} class="absolute left-3.5 top-1/2 -translate-y-1/2 text-text-faint pointer-events-none" />
+            <input
+              type="text"
+              bind:value={calendarStore.searchQuery}
+              placeholder="Rechercher matière, salle, prof…"
+              class="w-full h-10 pl-10 pr-9 rounded-full bg-surface border border-border text-xs outline-none focus:border-text/40"
+            />
+            {#if calendarStore.searchQuery}
+              <button
+                type="button"
+                onclick={() => (calendarStore.searchQuery = '')}
+                class="absolute right-3 top-1/2 -translate-y-1/2 text-text-faint hover:text-text"
+              >
+                <X size={14} />
+              </button>
+            {/if}
+          </div>
+        </div>
+
+        <div class="flex-1 overflow-y-auto no-scrollbar touch-scroll px-5 pb-28 space-y-5">
+          {#if agendaDays.length === 0}
+            <div class="rounded-[24px] bg-surface border border-border p-8 text-center text-xs text-text-muted">
+              Aucun cours à venir sur les 14 prochains jours.
+            </div>
+          {:else}
+            {#each agendaDays as group}
+              <div class="space-y-2">
+                <div class="flex items-center justify-between px-1">
+                  <span class="text-xs font-bold uppercase tracking-wider capitalize {group.isToday ? 'text-text' : 'text-text-muted'}">
+                    {format(group.date, 'EEEE d MMM', { locale: fr })}
+                    {#if group.isToday}· Aujourd’hui{/if}
+                  </span>
+                  <span class="text-[11px] text-text-muted">{group.events.length} cours</span>
+                </div>
+
+                {#each group.events as ev (ev.id)}
+                  {@const theme = getEventTheme(ev.title, calendarStore.preferences.colors[ev.title] || ev.color, ev.type)}
+                  {@const typeShort = TYPE_STYLES[ev.type]?.short || 'Cours'}
+                  <button
+                    type="button"
+                    onclick={() => {
+                      triggerHaptic();
+                      calendarStore.selectedEvent = ev;
+                    }}
+                    class="w-full text-left rounded-2xl bg-surface border border-border p-3.5 flex items-center justify-between gap-3 active:scale-[0.98] transition-all"
+                  >
+                    <div class="min-w-0 flex-1">
+                      <div class="flex items-center gap-2">
+                        <span
+                          class="text-[10px] font-bold px-2 py-0.5 rounded-full shrink-0"
+                          style="background-color: {theme.badgeBg}; color: {theme.badgeText};"
+                        >
+                          {typeShort}
+                        </span>
+                        <span class="text-xs font-bold truncate">{ev.title}</span>
+                      </div>
+                      <div class="text-[11px] text-text-muted truncate mt-1">
+                        {ev.location} · {ev.teacher}
+                      </div>
+                    </div>
+                    <div class="text-right shrink-0 font-mono text-[11px] tabular-nums text-text-muted">
+                      <div class="font-semibold text-text">{format(new Date(ev.start), 'HH:mm')}</div>
+                      <div>{format(new Date(ev.end), 'HH:mm')}</div>
+                    </div>
+                  </button>
+                {/each}
+              </div>
+            {/each}
+          {/if}
+        </div>
+      {/if}
+
+    {:else if mainTab === 'notes'}
+      <NotesTab onRequestReconfigure={() => (showLoginModal = true)} />
+
+    {:else if mainTab === 'mail'}
+      <MailTab />
+
     {:else}
+      <!-- ========== OPTIONS VIEW ========== -->
       {@const profile = calendarStore.preferences.lyon1}
       <div class="flex-1 overflow-y-auto no-scrollbar touch-scroll px-5 pt-1 pb-28 space-y-4">
-        <!-- Compte Lyon 1 CAS -->
+        <!-- Flux ADE & Tomuss -->
         <div class="rounded-[24px] bg-surface border border-border p-4 space-y-3 shadow-sm">
           <div class="flex items-center justify-between gap-2">
             <div class="flex items-center gap-2">
               <ShieldCheck size={16} class="text-emerald-500" />
-              <span class="text-xs font-bold uppercase tracking-wider text-text-muted">Portail Lyon 1</span>
+              <span class="text-xs font-bold uppercase tracking-wider text-text-muted">Agenda & Notes</span>
             </div>
-            <span class="text-[10px] font-bold px-2.5 py-0.5 rounded-full {profile?.authMode === 'cas'
-              ? 'bg-emerald-500/15 text-emerald-500'
-              : 'bg-surface-elevated text-text-muted'}">
-              {profile?.authMode === 'cas' ? 'Session CAS active' : profile?.authMode === 'manual' ? 'Lien ADE' : 'Mode démo'}
+            <span class="text-[10px] font-bold px-2.5 py-0.5 rounded-full bg-surface-elevated text-text-muted">
+              {profile?.authMode === 'cas_disposable'
+                ? 'CAS jetable'
+                : profile?.authMode === 'manual'
+                  ? 'Liens manuels'
+                  : 'Non configuré'}
             </span>
           </div>
 
-          <div class="p-3 rounded-2xl bg-surface-elevated border border-border space-y-1">
-            <div class="text-sm font-bold">{profile?.displayName || 'Étudiant Lyon 1'}</div>
-            <div class="text-xs text-text-muted">{profile?.formation || 'Université Claude Bernard Lyon 1'}</div>
-            {#if profile?.username}
-              <div class="text-[11px] font-mono text-text-faint">{profile.username}</div>
-            {/if}
+          <div class="p-3 rounded-2xl bg-surface-elevated border border-border text-xs space-y-1">
+            <div class="flex items-center justify-between">
+              <span class="text-text-muted">Emploi du temps ADE</span>
+              <span class="font-bold {calendarStore.hasAdeSource ? 'text-emerald-500' : 'text-text-faint'}">
+                {calendarStore.hasAdeSource ? 'Actif' : 'Non configuré'}
+              </span>
+            </div>
+            <div class="flex items-center justify-between">
+              <span class="text-text-muted">Notes Tomuss</span>
+              <span class="font-bold {notesStore.hasTomussSource ? 'text-emerald-500' : 'text-text-faint'}">
+                {notesStore.hasTomussSource ? 'Actif' : 'Non configuré'}
+              </span>
+            </div>
+            <div class="flex items-center justify-between">
+              <span class="text-text-muted">Stockage des jetons</span>
+              <span class="font-bold">Android Keystore</span>
+            </div>
           </div>
 
           {#if profile?.detectedGroups && profile.detectedGroups.length > 0}
             <div class="space-y-1.5">
-              <div class="text-[11px] font-semibold text-text-muted">Groupe actif</div>
+              <div class="text-[11px] font-semibold text-text-muted">Groupe détecté</div>
               <div class="flex flex-wrap gap-1.5">
                 {#each profile.detectedGroups as grp}
                   <button
@@ -842,26 +991,52 @@
             </div>
           {/if}
 
-          <div class="flex gap-2">
-            <button
-              type="button"
-              onclick={() => (showLoginModal = true)}
-              class="flex-1 py-2.5 rounded-full bg-primary text-primary-fg text-xs font-bold active:scale-95 transition-transform"
-            >
-              {profile?.authMode === 'cas' ? 'Changer de compte' : 'Connexion CAS Lyon 1'}
-            </button>
-            <button
-              type="button"
-              onclick={() => calendarStore.logoutLyon1()}
-              title="Déconnexion"
-              class="px-3.5 py-2.5 rounded-full bg-rose-500/12 text-rose-400 text-xs font-semibold flex items-center justify-center gap-1 active:scale-95"
-            >
-              <LogOut size={14} />
-            </button>
-          </div>
+          <button
+            type="button"
+            onclick={() => (showLoginModal = true)}
+            class="w-full py-2.5 rounded-full bg-primary text-primary-fg text-xs font-bold active:scale-95 transition-transform"
+          >
+            Reconfigurer ADE / Tomuss
+          </button>
         </div>
 
-        <!-- Apparence & Dégradé Agenda Professeur -->
+        <!-- Messagerie indépendante -->
+        <div class="rounded-[24px] bg-surface border border-border p-4 space-y-3 shadow-sm">
+          <div class="flex items-center justify-between gap-2">
+            <div class="flex items-center gap-2">
+              <Mail size={16} class="text-text-muted" />
+              <span class="text-xs font-bold uppercase tracking-wider text-text-muted">Messagerie IMAP</span>
+            </div>
+            <span class="text-[10px] font-bold px-2.5 py-0.5 rounded-full {mailStore.configured
+              ? 'bg-emerald-500/15 text-emerald-500'
+              : 'bg-surface-elevated text-text-muted'}">
+              {mailStore.configured ? 'Connectée' : 'Désactivée'}
+            </span>
+          </div>
+
+          {#if mailStore.configured}
+            <div class="text-xs text-text-muted">
+              Compte <span class="font-mono text-text">{mailStore.username}</span> sur {mailStore.host}:{mailStore.port}.
+            </div>
+            <button
+              type="button"
+              onclick={() => mailStore.disconnect()}
+              class="w-full py-2.5 rounded-full bg-rose-500/12 text-rose-500 text-xs font-bold active:scale-95"
+            >
+              Déconnecter la messagerie uniquement
+            </button>
+          {:else}
+            <button
+              type="button"
+              onclick={() => (mainTab = 'mail')}
+              class="w-full py-2.5 rounded-full bg-surface-elevated border border-border text-xs font-bold active:scale-95"
+            >
+              Configurer les mails dans l’onglet Mail
+            </button>
+          {/if}
+        </div>
+
+        <!-- Apparence -->
         <div class="rounded-[24px] bg-surface border border-border p-4 space-y-3.5 shadow-sm">
           <span class="text-xs font-bold uppercase tracking-wider text-text-muted block">Apparence</span>
           <div class="grid grid-cols-2 gap-2">
@@ -887,7 +1062,7 @@
 
           <div class="pt-2 border-t border-border space-y-2">
             <span class="text-[11px] font-semibold text-text-muted block">
-              Dégradé de l’agenda professeur
+              Dégradé vue enseignant
             </span>
             <div class="flex flex-wrap gap-2">
               {#each Object.entries(TEACHER_GRADIENTS) as [gid, preset]}
@@ -955,47 +1130,95 @@
           </div>
         {/if}
 
-        <!-- Mise à jour en ligne (déclenchée uniquement sur demande, sans perte de session) -->
+        <!-- Mises à jour GitHub Releases -->
         <div class="rounded-[24px] bg-surface border border-border p-4 space-y-2.5 shadow-sm">
           <div class="flex items-center justify-between gap-2">
             <div class="min-w-0">
-              <div class="text-xs font-bold">Version {APP_VERSION} · Édition Pro</div>
+              <div class="text-xs font-bold">LaDouapp v{calendarStore.appVersion}</div>
               <div class="text-[11px] text-text-muted mt-0.5 leading-relaxed">
-                {#if updateResult}
-                  {updateResult.message}
-                {:else}
-                  Mise à jour automatique en ligne (session Lyon 1 conservée)
-                {/if}
+                {updateResult?.message || 'Vérification automatique 1x/jour sur GitHub Releases.'}
               </div>
             </div>
             {#if updateResult?.status === 'apk-available' && updateResult.downloadUrl}
-              <a
-                href={updateResult.downloadUrl}
-                target="_blank"
-                rel="noreferrer"
+              <button
+                type="button"
+                onclick={() => nativeBridge.openExternalReleaseUrl(updateResult!.downloadUrl!)}
                 class="px-3.5 py-2 rounded-full bg-primary text-primary-fg text-xs font-bold inline-flex items-center gap-1.5 shrink-0"
               >
                 <Download size={13} />
                 <span>Installer</span>
-              </a>
+              </button>
             {:else}
               <button
                 type="button"
-                onclick={checkForUpdate}
+                onclick={checkForUpdateManual}
                 disabled={isCheckingUpdate}
                 class="px-3.5 py-2 rounded-full bg-surface-elevated border border-border text-xs font-semibold active:scale-95 disabled:opacity-50 shrink-0"
               >
-                {isCheckingUpdate ? 'Recherche…' : 'Rechercher une mise à jour'}
+                {isCheckingUpdate ? 'Recherche…' : 'Vérifier'}
               </button>
             {/if}
           </div>
+        </div>
+
+        <!-- À propos & Mentions légales -->
+        <div class="rounded-[24px] bg-surface border border-border p-4 space-y-2 shadow-sm">
+          <div class="flex items-center gap-2">
+            <Info size={15} class="text-text-muted" />
+            <span class="text-xs font-bold uppercase tracking-wider text-text-muted">À propos</span>
+          </div>
+          <div class="text-[11px] text-text-muted space-y-1 leading-relaxed">
+            <p>Application étudiante non officielle, non affiliée à l’Université Lyon 1.</p>
+            <p>100 % locale et open-source : vos données ne quittent jamais votre téléphone.</p>
+            <p>Seul l’emploi du temps officiel sur ADE fait foi.</p>
+            <p class="pt-1 font-mono text-[10px] text-text-faint">
+              Licence MIT · Synchronisation fond toutes les 45 min (pause 21h–07h & dimanche)
+            </p>
+          </div>
+        </div>
+
+        <!-- Bouton Déconnexion / Tout effacer -->
+        <div class="rounded-[24px] bg-surface border border-border p-4 space-y-2.5 shadow-sm">
+          {#if !confirmLogoutAll}
+            <button
+              type="button"
+              onclick={() => (confirmLogoutAll = true)}
+              class="w-full py-3 rounded-full bg-rose-500/12 text-rose-500 text-xs font-bold flex items-center justify-center gap-2 active:scale-95"
+            >
+              <LogOut size={14} />
+              <span>Déconnexion / Tout effacer</span>
+            </button>
+          {:else}
+            <div class="text-xs text-text-muted text-center">
+              Purger immédiatement Android Keystore, cookies WebView et caches locaux ?
+            </div>
+            <div class="flex gap-2">
+              <button
+                type="button"
+                onclick={async () => {
+                  confirmLogoutAll = false;
+                  await calendarStore.logoutAll();
+                }}
+                class="flex-1 py-2.5 rounded-full bg-rose-500 text-white text-xs font-bold active:scale-95"
+              >
+                Confirmer la purge
+              </button>
+              <button
+                type="button"
+                onclick={() => (confirmLogoutAll = false)}
+                class="px-4 py-2.5 rounded-full bg-surface-elevated text-text-muted text-xs font-semibold"
+              >
+                Annuler
+              </button>
+            </div>
+          {/if}
         </div>
       </div>
     {/if}
   </div>
 
-  <!-- ================= FLOATING "AUJOURD'HUI" PILL (THUMB ZONE) ================= -->
-  {#if !isAtToday && (view === 'day' || view === 'week')}
+  <!-- ================= FLOATING "AUJOURD'HUI" PILL ================= -->
+  {#if mainTab === 'agenda' && !isAtToday && (agendaView === 'day' || agendaView === 'week')}
     <button
       type="button"
       onclick={resetToday}
@@ -1010,66 +1233,69 @@
   <nav
     aria-label="Navigation principale"
     style="background-color: var(--dock);"
-    class="fixed bottom-3 left-4 right-4 sm:left-1/2 sm:-translate-x-1/2 sm:w-[360px] h-14 rounded-full px-2.5 flex items-center justify-between shadow-2xl backdrop-blur-xl border border-white/10 z-30 pb-safe"
+    class="fixed bottom-3 left-4 right-4 sm:left-1/2 sm:-translate-x-1/2 sm:w-[380px] h-14 rounded-full px-2.5 flex items-center justify-between shadow-2xl backdrop-blur-xl border border-white/10 z-30 pb-safe"
   >
     <button
       type="button"
       onclick={() => {
         triggerHaptic();
-        view = 'day';
+        mainTab = 'agenda';
       }}
-      class="flex items-center gap-1.5 px-3.5 py-2 rounded-full transition-all active:scale-95 {view === 'day'
+      class="flex items-center gap-1.5 px-3.5 py-2 rounded-full transition-all active:scale-95 {mainTab === 'agenda'
         ? 'bg-white text-black font-bold shadow-sm'
         : 'text-zinc-400 hover:text-white'}"
     >
       <Calendar size={17} />
-      {#if view === 'day'}<span class="text-xs">Jour</span>{/if}
+      {#if mainTab === 'agenda'}<span class="text-xs">Agenda</span>{/if}
     </button>
 
     <button
       type="button"
       onclick={() => {
         triggerHaptic();
-        view = 'week';
+        mainTab = 'notes';
       }}
-      class="flex items-center gap-1.5 px-3.5 py-2 rounded-full transition-all active:scale-95 {view === 'week'
+      class="flex items-center gap-1.5 px-3.5 py-2 rounded-full transition-all active:scale-95 {mainTab === 'notes'
         ? 'bg-white text-black font-bold shadow-sm'
         : 'text-zinc-400 hover:text-white'}"
     >
-      <Columns3 size={17} />
-      {#if view === 'week'}<span class="text-xs">Semaine</span>{/if}
+      <GraduationCap size={17} />
+      {#if mainTab === 'notes'}<span class="text-xs">Notes</span>{/if}
     </button>
 
     <button
       type="button"
       onclick={() => {
         triggerHaptic();
-        view = 'agenda';
+        mainTab = 'mail';
       }}
-      class="flex items-center gap-1.5 px-3.5 py-2 rounded-full transition-all active:scale-95 {view === 'agenda'
+      class="relative flex items-center gap-1.5 px-3.5 py-2 rounded-full transition-all active:scale-95 {mainTab === 'mail'
         ? 'bg-white text-black font-bold shadow-sm'
         : 'text-zinc-400 hover:text-white'}"
     >
-      <List size={17} />
-      {#if view === 'agenda'}<span class="text-xs">Agenda</span>{/if}
+      <Mail size={17} />
+      {#if mailStore.unreadCount > 0 && mainTab !== 'mail'}
+        <span class="w-2 h-2 rounded-full bg-blue-500 absolute top-1.5 right-2"></span>
+      {/if}
+      {#if mainTab === 'mail'}<span class="text-xs">Mail</span>{/if}
     </button>
 
     <button
       type="button"
       onclick={() => {
         triggerHaptic();
-        view = 'settings';
+        mainTab = 'settings';
       }}
-      class="flex items-center gap-1.5 px-3.5 py-2 rounded-full transition-all active:scale-95 {view === 'settings'
+      class="flex items-center gap-1.5 px-3.5 py-2 rounded-full transition-all active:scale-95 {mainTab === 'settings'
         ? 'bg-white text-black font-bold shadow-sm'
         : 'text-zinc-400 hover:text-white'}"
     >
       <Settings size={17} />
-      {#if view === 'settings'}<span class="text-xs">Options</span>{/if}
+      {#if mainTab === 'settings'}<span class="text-xs">Options</span>{/if}
     </button>
   </nav>
 
-  <!-- ================= BOTTOM SHEETS & FULL-SCREEN TEACHER WEEK VIEW ================= -->
+  <!-- ================= BOTTOM SHEETS & TEACHER VIEW ================= -->
   {#if calendarStore.selectedEvent}
     <EventBottomSheet
       event={calendarStore.selectedEvent}
@@ -1090,10 +1316,6 @@
       teacherName={activeTeacherView}
       initialDate={currentDate}
       onBack={() => closeTeacherWeekView(false)}
-      onRequestLogin={() => {
-        closeTeacherWeekView(false);
-        showLoginModal = true;
-      }}
     />
   {/if}
 </div>

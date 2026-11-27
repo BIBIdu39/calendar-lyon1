@@ -59,7 +59,7 @@
 </script>
 
 <svelte:head>
-  <title>Widget · Calendar Lyon 1</title>
+  <title>Widget · LaDouapp</title>
 </svelte:head>
 
 <div class="min-h-screen bg-bg text-text p-4 flex items-center justify-center">

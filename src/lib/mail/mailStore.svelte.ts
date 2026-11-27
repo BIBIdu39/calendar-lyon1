@@ -1,0 +1,172 @@
+import { nativeBridge, type NativeBootstrapState } from '$lib/native-bridge';
+import type { MailMessage } from './types';
+
+export function createMailStore() {
+  let configured = $state(false);
+  let host = $state('accesbv.univ-lyon1.fr');
+  let port = $state(993);
+  let username = $state('');
+  let messages = $state<MailMessage[]>([]);
+  let selectedMessage = $state<MailMessage | null>(null);
+  let locallyReadUids = $state<number[]>([]);
+  let lastSyncMs = $state(0);
+  let loading = $state(false);
+  let error = $state<string | null>(null);
+  let searchQuery = $state('');
+
+  let unreadCount = $derived(
+    messages.filter((m) => !m.seen && !locallyReadUids.includes(m.uid)).length
+  );
+
+  function hydrateFromBootstrap(boot: NativeBootstrapState) {
+    configured = Boolean(boot.mailEnabled);
+    host = boot.mailHost || 'accesbv.univ-lyon1.fr';
+    port = boot.mailPort || 993;
+    username = boot.mailUsername || '';
+    lastSyncMs = boot.lastSyncMailMs || 0;
+
+    try {
+      const parsed = JSON.parse(boot.mailsJson || '[]');
+      messages = Array.isArray(parsed) ? parsed : [];
+    } catch {
+      messages = [];
+    }
+  }
+
+  async function configure(
+    mailHost: string,
+    mailPort: number,
+    mailUsername: string,
+    mailPassword: string
+  ): Promise<{ ok: boolean; error?: string }> {
+    loading = true;
+    error = null;
+    try {
+      const res = await nativeBridge.configureMail(mailHost, mailPort, mailUsername, mailPassword);
+      if (res.bootstrap) {
+        hydrateFromBootstrap(res.bootstrap);
+      }
+      if (!res.ok) {
+        error = res.error || 'Connexion IMAP refusée.';
+        return { ok: false, error };
+      }
+      return { ok: true };
+    } catch (e: any) {
+      const msg = e?.message || 'Erreur lors de la connexion à la messagerie.';
+      error = msg;
+      return { ok: false, error: msg };
+    } finally {
+      loading = false;
+    }
+  }
+
+  async function syncMail() {
+    if (!configured) return;
+    loading = true;
+    error = null;
+    try {
+      const res = await nativeBridge.syncService('mail');
+      if (res.bootstrap) {
+        hydrateFromBootstrap(res.bootstrap);
+      }
+      if (res.error) error = res.error;
+    } catch (e: any) {
+      error = e?.message || 'Erreur lors de la synchronisation mail.';
+    } finally {
+      loading = false;
+    }
+  }
+
+  async function disconnect() {
+    loading = true;
+    error = null;
+    try {
+      const res = await nativeBridge.disconnectMail();
+      if (res.bootstrap) {
+        hydrateFromBootstrap(res.bootstrap);
+      } else {
+        configured = false;
+        messages = [];
+        selectedMessage = null;
+        username = '';
+      }
+    } finally {
+      loading = false;
+    }
+  }
+
+  function openMessage(msg: MailMessage) {
+    selectedMessage = msg;
+    if (!locallyReadUids.includes(msg.uid)) {
+      locallyReadUids = [...locallyReadUids, msg.uid];
+    }
+  }
+
+  function isMessageRead(msg: MailMessage): boolean {
+    return msg.seen || locallyReadUids.includes(msg.uid);
+  }
+
+  function clearAllLocal() {
+    configured = false;
+    username = '';
+    messages = [];
+    selectedMessage = null;
+    locallyReadUids = [];
+    lastSyncMs = 0;
+    error = null;
+  }
+
+  return {
+    get configured() {
+      return configured;
+    },
+    get host() {
+      return host;
+    },
+    get port() {
+      return port;
+    },
+    get username() {
+      return username;
+    },
+    get messages() {
+      return messages;
+    },
+    get selectedMessage() {
+      return selectedMessage;
+    },
+    set selectedMessage(msg: MailMessage | null) {
+      selectedMessage = msg;
+    },
+    get unreadCount() {
+      return unreadCount;
+    },
+    get lastSyncMs() {
+      return lastSyncMs;
+    },
+    get loading() {
+      return loading;
+    },
+    get error() {
+      return error;
+    },
+    set error(val: string | null) {
+      error = val;
+    },
+    get searchQuery() {
+      return searchQuery;
+    },
+    set searchQuery(q: string) {
+      searchQuery = q;
+    },
+    hydrateFromBootstrap,
+    configure,
+    syncMail,
+    disconnect,
+    openMessage,
+    isMessageRead,
+    clearAllLocal
+  };
+}
+
+export const mailStore = createMailStore();

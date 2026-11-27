@@ -8,17 +8,9 @@ import type {
   TeacherGradientId
 } from './types';
 import { parseICS } from './parser';
-import { isTauri, invoke } from '@tauri-apps/api/core';
-import {
-  saveSecureSession,
-  loadSecureSession,
-  saveVaultPreferences,
-  loadVaultPreferences,
-  saveVaultIcs,
-  loadVaultIcs
-} from './vault';
-
-export const WORKING_LYON1_URL = '';
+import { nativeBridge, type NativeBootstrapState } from './native-bridge';
+import { notesStore } from './notes/notesStore.svelte';
+import { mailStore } from './mail/mailStore.svelte';
 
 export const TEACHER_GRADIENTS: Record<
   TeacherGradientId,
@@ -56,46 +48,22 @@ export const TEACHER_GRADIENTS: Record<
   }
 };
 
-export function normalizeCalendarUrl(input?: string): string {
-  let url = (input || '').trim().replace(/^["']|["']$/g, '').trim();
-  if (!url) return WORKING_LYON1_URL;
-
-  if (/^webcal:\/\//i.test(url)) {
-    url = url.replace(/^webcal:\/\//i, 'https://');
-  } else if (/^webcals:\/\//i.test(url)) {
-    url = url.replace(/^webcals:\/\//i, 'https://');
-  }
-
-  if (
-    url.includes('edt.univ-lyon1.fr') &&
-    (url.includes('portal') || url.includes('encryptedUrl') || !url.includes('anonymous_cal.jsp'))
-  ) {
-    return WORKING_LYON1_URL;
-  }
-
-  return url;
-}
-
 const defaultLyon1: Lyon1Profile = {
   connected: false,
-  authMode: 'cas',
-  formation: 'Université Claude Bernard Lyon 1',
-  detectedGroups: [],
-  projectId: '1',
-  resourceIds: []
+  authMode: 'none',
+  formation: 'IUT Lyon 1',
+  detectedGroups: []
 };
 
 const defaultPreferences: Preferences = {
-  url: WORKING_LYON1_URL,
-  theme: 'light', // App opens in Light (Porcelain White) by default
-  teacherGradient: 'blue', // Teacher schedule defaults to Blue gradient
+  theme: 'light',
+  teacherGradient: 'blue',
   density: 'comfortable',
   startHour: 8,
   endHour: 20,
   colors: {},
   notes: {},
   customEvents: [],
-  teacherIds: {},
   lyon1: { ...defaultLyon1 },
   lastSync: undefined
 };
@@ -120,18 +88,9 @@ export interface SubjectTheme {
 }
 
 export const MODERN_PALETTES = [
-  '#6366f1',
-  '#10b981',
-  '#8b5cf6',
-  '#0ea5e9',
-  '#f59e0b',
-  '#f43f5e',
-  '#ec4899',
-  '#14b8a6',
-  '#3b82f6',
-  '#ea580c',
-  '#a855f7',
-  '#059669'
+  '#6366f1', '#10b981', '#8b5cf6', '#0ea5e9',
+  '#f59e0b', '#f43f5e', '#ec4899', '#14b8a6',
+  '#3b82f6', '#ea580c', '#a855f7', '#059669'
 ];
 
 export function getSubjectColor(title: string, customColor?: string): string {
@@ -267,15 +226,9 @@ export function extractGroupsFromEvents(events: CourseEvent[]): string[] {
     .slice(0, 8);
 }
 
-// Strip raw CAS session cookies before storing preferences in localStorage (cookies go ONLY to AES-GCM IndexedDB vault!)
-function stripSessionForPlainStorage(prefs: Preferences): Preferences {
-  return {
-    ...prefs,
-    lyon1: {
-      ...prefs.lyon1,
-      session: undefined
-    }
-  };
+function formatSyncTimestamp(ms: number): string | undefined {
+  if (!ms || ms <= 0) return undefined;
+  return new Date(ms).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' });
 }
 
 function mergePreferences(parsed: Partial<Preferences>): Preferences {
@@ -291,58 +244,23 @@ function mergePreferences(parsed: Partial<Preferences>): Preferences {
     ...parsed,
     theme,
     teacherGradient,
-    url: normalizeCalendarUrl(parsed.url || WORKING_LYON1_URL),
     colors: parsed.colors || {},
     notes: parsed.notes || {},
     customEvents: Array.isArray(parsed.customEvents) ? parsed.customEvents : [],
-    teacherIds: parsed.teacherIds || {},
     lyon1: { ...defaultLyon1, ...(parsed.lyon1 || {}) }
   };
 }
 
-function getInitialPreferences(): Preferences {
-  try {
-    if (typeof localStorage !== 'undefined') {
-      const localPrefs =
-        localStorage.getItem('cal_preferences_v2') ||
-        localStorage.getItem('cal_preferences') ||
-        localStorage.getItem('preferences');
-      if (localPrefs) {
-        return mergePreferences(JSON.parse(localPrefs));
-      }
-    }
-  } catch (e) {
-    console.warn('Erreur lecture localStorage initial :', e);
-  }
-  return { ...defaultPreferences, lyon1: { ...defaultLyon1 } };
-}
-
-function getInitialIcsEvents(): CourseEvent[] {
-  try {
-    if (typeof localStorage !== 'undefined') {
-      const localCache =
-        localStorage.getItem('cal_events_cache') ||
-        localStorage.getItem('calendar_cache') ||
-        localStorage.getItem('cached_events');
-      if (localCache && localCache.toUpperCase().includes('BEGIN:VCALENDAR')) {
-        const parsed = parseICS(localCache);
-        if (parsed.length > 0) return parsed;
-      }
-    }
-  } catch (e) {
-    console.warn('Erreur lecture cache initial :', e);
-  }
-
-  return [];
-}
-
 export function createCalendarStore() {
-  let preferences = $state<Preferences>(getInitialPreferences());
-  let icsEvents = $state<CourseEvent[]>(getInitialIcsEvents());
-  let decryptedSession = $state<any>([]);
+  let preferences = $state<Preferences>({ ...defaultPreferences, lyon1: { ...defaultLyon1 } });
+  let icsEvents = $state<CourseEvent[]>([]);
   let hydrated = $state(false);
   let loading = $state(false);
   let error = $state<string | null>(null);
+  let adeExpired = $state(false);
+  let hasAdeSource = $state(false);
+  let lastSyncMs = $state(0);
+  let appVersion = $state('2.0.0');
   let searchQuery = $state('');
   let selectedEvent = $state<CourseEvent | null>(null);
 
@@ -351,320 +269,169 @@ export function createCalendarStore() {
     return computeOverlapLayout([...icsEvents, ...customList]);
   });
 
-  async function savePreferences() {
-    const safePrefs = stripSessionForPlainStorage(preferences);
-    try {
-      if (typeof localStorage !== 'undefined') {
-        localStorage.setItem('cal_preferences_v2', JSON.stringify(safePrefs));
-        localStorage.setItem('cal_preferences', JSON.stringify(safePrefs));
-      }
-      // Redundant IndexedDB backup (survives online SW updates & cache refreshes)
-      await saveVaultPreferences(safePrefs);
-      await saveSecureSession(decryptedSession);
-
-      if (isTauri()) {
-        const { LazyStore } = await import('@tauri-apps/plugin-store');
-        const tauriStore = new LazyStore('calendar_preferences.json');
-        await tauriStore.set('preferences', safePrefs);
-        await tauriStore.save();
-      }
-    } catch (e) {
-      console.warn('Note sauvegarde préférences :', e);
+  function pushNextCourseToWidget() {
+    const now = Date.now();
+    const sorted = [...events].sort((a, b) => new Date(a.start).getTime() - new Date(b.start).getTime());
+    const live = sorted.find(
+      (e) => new Date(e.start).getTime() <= now && new Date(e.end).getTime() >= now
+    );
+    const next = live || sorted.find((e) => new Date(e.start).getTime() > now);
+    if (!next) {
+      nativeBridge.updateWidget('EMPLOI DU TEMPS', 'Aucun cours à venir', 'Profite de ton temps libre');
+      return;
     }
+    const fmt = (d: Date) =>
+      d.toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' });
+    const startD = new Date(next.start);
+    const endD = new Date(next.end);
+    const status = live
+      ? `EN COURS · ${fmt(startD)}–${fmt(endD)}`
+      : `PROCHAIN COURS · ${startD.toLocaleDateString('fr-FR', { weekday: 'short', day: 'numeric', month: 'short' }).toUpperCase()}`;
+    const meta = `${fmt(startD)}–${fmt(endD)} · ${next.location}${next.teacher && next.teacher !== 'Non spécifié' ? ` · ${next.teacher}` : ''}`;
+    nativeBridge.updateWidget(status, next.title, meta);
   }
 
-  async function saveIcsCache(rawICS: string) {
+  function applyBootstrap(boot: NativeBootstrapState) {
+    appVersion = boot.appVersion || '2.0.0';
+    adeExpired = Boolean(boot.adeExpired);
+    hasAdeSource = Boolean(boot.hasAdeUrl || boot.adeIcs);
+    lastSyncMs = Math.max(
+      boot.lastSyncAdeMs || 0,
+      boot.lastSyncTomussMs || 0,
+      boot.lastSyncMailMs || 0
+    );
+
+    let parsedUi: Partial<Preferences> = {};
     try {
-      if (typeof localStorage !== 'undefined') {
-        localStorage.setItem('cal_events_cache', rawICS);
+      if (boot.uiPrefsJson) {
+        parsedUi = JSON.parse(boot.uiPrefsJson) as Partial<Preferences>;
       }
-      await saveVaultIcs(rawICS);
-      if (isTauri()) {
-        const { LazyStore } = await import('@tauri-apps/plugin-store');
-        const tauriStore = new LazyStore('calendar_preferences.json');
-        await tauriStore.set('cached_events', rawICS);
-        await tauriStore.save();
-      }
-    } catch (e) {
-      console.warn('Note sauvegarde cache ICS :', e);
+    } catch {
+      parsedUi = {};
     }
+
+    const merged = mergePreferences(parsedUi);
+    if (boot.adeIcs && boot.adeIcs.toUpperCase().includes('BEGIN:VCALENDAR')) {
+      const parsed = parseICS(boot.adeIcs);
+      if (parsed.length > 0) {
+        icsEvents = parsed;
+        const inferredGroups = extractGroupsFromEvents(parsed);
+        if (!merged.lyon1.group && inferredGroups.length > 0) {
+          merged.lyon1.group = inferredGroups[0];
+        }
+        if (inferredGroups.length > 0) {
+          merged.lyon1.detectedGroups = [
+            ...new Set([...(merged.lyon1.detectedGroups || []), ...inferredGroups])
+          ];
+        }
+      }
+    } else if (!boot.setupComplete) {
+      icsEvents = [];
+    }
+
+    merged.lyon1 = {
+      ...merged.lyon1,
+      connected: boot.setupComplete,
+      authMode: boot.authMode || (boot.setupComplete ? 'manual' : 'none')
+    };
+
+    const ts = formatSyncTimestamp(lastSyncMs);
+    if (ts) merged.lastSync = ts;
+
+    preferences = merged;
+    notesStore.hydrateFromBootstrap(boot);
+    mailStore.hydrateFromBootstrap(boot);
+  }
+
+  async function savePreferences() {
+    nativeBridge.saveUiPrefs(preferences);
   }
 
   async function loadPreferences() {
     try {
-      // 1. Restore from IndexedDB Vault if localStorage was ever cleared by an OS/update cleanup
-      const vaultPrefs = await loadVaultPreferences<Partial<Preferences>>();
-      if (vaultPrefs) {
-        // Never overwrite an already-connected state with an unconnected one
-        if (!preferences.lyon1.connected && vaultPrefs.lyon1?.connected) {
-          preferences = mergePreferences(vaultPrefs);
-        } else if (
-          (!preferences.customEvents || preferences.customEvents.length === 0) &&
-          vaultPrefs.customEvents &&
-          vaultPrefs.customEvents.length > 0
-        ) {
-          preferences = mergePreferences({ ...vaultPrefs, ...preferences, customEvents: vaultPrefs.customEvents });
-        }
-      }
-
-      // 2. Decrypt stored CAS session from AES-GCM IndexedDB vault
-      const restoredSession = await loadSecureSession();
-      if (
-        restoredSession &&
-        ((Array.isArray(restoredSession) && restoredSession.length > 0) ||
-          (!Array.isArray(restoredSession) && Object.keys(restoredSession).length > 0))
-      ) {
-        decryptedSession = restoredSession;
-      }
-
-      // 3. Restore ICS cache from vault if empty
-      if (icsEvents.length === 0) {
-        const vaultIcs = await loadVaultIcs();
-        if (vaultIcs && vaultIcs.toUpperCase().includes('BEGIN:VCALENDAR')) {
-          const parsed = parseICS(vaultIcs);
-          if (parsed.length > 0) icsEvents = parsed;
-        }
-      }
-
-      // 4. Tauri native store fallback
-      if (isTauri()) {
-        const { LazyStore } = await import('@tauri-apps/plugin-store');
-        const tauriStore = new LazyStore('calendar_preferences.json');
-        const loadedPrefs = await tauriStore.get<Partial<Preferences>>('preferences');
-        if (loadedPrefs && loadedPrefs.lyon1?.connected && !preferences.lyon1.connected) {
-          preferences = mergePreferences(loadedPrefs);
-        }
-        if (icsEvents.length === 0) {
-          const cachedRaw = await tauriStore.get<string>('cached_events');
-          if (cachedRaw && cachedRaw.toUpperCase().includes('BEGIN:VCALENDAR')) {
-            const parsed = parseICS(cachedRaw);
-            if (parsed.length > 0) icsEvents = parsed;
-          }
-        }
-      }
-    } catch (e) {
-      console.warn('Note restauration préférences :', e);
+      const boot = nativeBridge.getBootstrapState();
+      applyBootstrap(boot);
     } finally {
       hydrated = true;
     }
   }
 
-  async function fetchICSData(targetUrl: string): Promise<string> {
-    const url = normalizeCalendarUrl(targetUrl);
-
-    try {
-      const authRes = await window.fetch('/api/lyon1', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          action: 'fetch_ics',
-          url,
-          session: decryptedSession
-        })
-      });
-      if (authRes.ok) {
-        const data = await authRes.json();
-        if (data?.ok && data.icsContent && data.icsContent.toUpperCase().includes('BEGIN:VCALENDAR')) {
-          return data.icsContent;
-        }
-      }
-    } catch {}
-
-    if (isTauri()) {
-      try {
-        const text = await invoke<string>('fetch_calendar', { url });
-        if (text && text.toUpperCase().includes('BEGIN:VCALENDAR')) return text;
-      } catch {}
-      try {
-        const { fetch: tauriFetch } = await import('@tauri-apps/plugin-http');
-        const res = await tauriFetch(url);
-        if (res.ok) {
-          const text = await res.text();
-          if (text.toUpperCase().includes('BEGIN:VCALENDAR')) return text;
-        }
-      } catch {}
-    }
-
-    for (const endpoint of [
-      `/api/proxy?url=${encodeURIComponent(url)}`,
-      `/api/proxy-calendar?url=${encodeURIComponent(url)}`
-    ]) {
-      try {
-        const proxyRes = await window.fetch(endpoint);
-        if (proxyRes.ok) {
-          const text = await proxyRes.text();
-          if (text && text.toUpperCase().includes('BEGIN:VCALENDAR')) return text;
-        }
-      } catch {}
-    }
-
-    try {
-      const directRes = await window.fetch(url);
-      if (directRes.ok) {
-        const text = await directRes.text();
-        if (text && text.toUpperCase().includes('BEGIN:VCALENDAR')) return text;
-      }
-    } catch {}
-
-    if (icsEvents.length > 0) return '';
-
-    throw new Error(
-      "Impossible de joindre le serveur iCal de l'université. Vos cours enregistrés restent consultables."
-    );
-  }
-
-  async function syncEvents() {
-    const cleanUrl = normalizeCalendarUrl(preferences.url || '');
-    if (!cleanUrl) return;
+  async function syncEvents(force = true) {
     loading = true;
     error = null;
-
     try {
-      preferences.url = cleanUrl;
-      const rawICS = await fetchICSData(cleanUrl);
-
-      if (rawICS && rawICS.toUpperCase().includes('BEGIN:VCALENDAR')) {
-        const parsed = parseICS(rawICS);
-        if (parsed.length > 0) {
-          icsEvents = parsed;
-          const inferredGroups = extractGroupsFromEvents(parsed);
-          if (!preferences.lyon1.group && inferredGroups.length > 0) {
-            preferences.lyon1.group = inferredGroups[0];
-          }
-          if (inferredGroups.length > 0) {
-            preferences.lyon1.detectedGroups = [
-              ...new Set([...(preferences.lyon1.detectedGroups || []), ...inferredGroups])
-            ];
-          }
-          preferences.lastSync = new Date().toLocaleTimeString('fr-FR', {
-            hour: '2-digit',
-            minute: '2-digit'
-          });
-          await saveIcsCache(rawICS);
-          await savePreferences();
-        }
-      } else if (icsEvents.length > 0) {
-        preferences.lastSync =
-          new Date().toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' }) +
-          ' (cache)';
+      const res = await nativeBridge.syncAll(force);
+      if (res.bootstrap) {
+        applyBootstrap(res.bootstrap);
         await savePreferences();
-      } else {
-        throw new Error("Le flux universitaire n'a pas renvoyé de calendrier valide.");
       }
+      if (res.error) error = res.error;
     } catch (err: any) {
-      error = err?.message || 'Échec de synchronisation avec le serveur Lyon 1';
+      error = err?.message || 'Échec de synchronisation avec Lyon 1.';
     } finally {
       loading = false;
     }
   }
 
-  async function loginWithLyon1(username: string, password: string): Promise<{
+  async function setupViaDisposableCas(): Promise<{
     ok: boolean;
     error?: string;
-    user?: Lyon1Profile;
+    hasAde?: boolean;
+    hasTomussRss?: boolean;
+    hasTomussSnapshot?: boolean;
   }> {
     error = null;
-    try {
-      const res = await window.fetch('/api/lyon1', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'login', username, password })
-      });
-
-      const data = await res.json();
-      if (!res.ok || !data?.ok) {
-        return { ok: false, error: data?.error || 'Échec de la connexion au portail Lyon 1.' };
-      }
-
-      if (data.calendarUrl) {
-        preferences.url = normalizeCalendarUrl(data.calendarUrl);
-      }
-
-      if (data.icsContent && data.icsContent.toUpperCase().includes('BEGIN:VCALENDAR')) {
-        const parsed = parseICS(data.icsContent);
-        if (parsed.length > 0) {
-          icsEvents = parsed;
-          await saveIcsCache(data.icsContent);
-        }
-      }
-
-      const inferredGroups = extractGroupsFromEvents(icsEvents);
-      const mergedGroups = [...new Set([...(data.user?.detectedGroups || []), ...inferredGroups])];
-
-      decryptedSession = data.session || {};
-
-      const profile: Lyon1Profile = {
-        connected: true,
-        authMode: 'cas',
-        username: data.user?.username || username.trim(),
-        displayName: data.user?.displayName || username.trim(),
-        formation: data.user?.formation || 'Université Claude Bernard Lyon 1',
-        group: data.user?.group || mergedGroups[0] || 'Groupe détecté',
-        detectedGroups: mergedGroups,
-        projectId: data.user?.projectId || '1',
-        resourceIds: data.user?.resourceIds || [],
-        connectedAt: new Date().toLocaleDateString('fr-FR', {
-          day: '2-digit',
-          month: 'short',
-          hour: '2-digit',
-          minute: '2-digit'
-        })
-      };
-
-      preferences.lyon1 = profile;
-      preferences.lastSync = new Date().toLocaleTimeString('fr-FR', {
-        hour: '2-digit',
-        minute: '2-digit'
-      });
+    const res = await nativeBridge.startCasSetup();
+    if (res.bootstrap) {
+      applyBootstrap(res.bootstrap);
       await savePreferences();
-
-      if (!data.icsContent) {
-        await syncEvents();
-      }
-
-      return { ok: true, user: profile };
-    } catch (err: any) {
-      return {
-        ok: false,
-        error: err?.message || 'Impossible de contacter le portail CAS Lyon 1.'
-      };
     }
-  }
-
-  async function connectManualOrDemo(mode: 'manual' | 'demo', customUrl?: string) {
-    if (customUrl) {
-      preferences.url = normalizeCalendarUrl(customUrl);
-    }
-    const inferredGroups = extractGroupsFromEvents(icsEvents);
-    preferences.lyon1 = {
-      connected: true,
-      authMode: mode,
-      displayName: mode === 'demo' ? 'Étudiant Lyon 1' : 'Connexion Lien ADE',
-      formation: 'IUT Lyon 1 · BUT Informatique',
-      group: inferredGroups[0] || 'G1S1B',
-      detectedGroups: inferredGroups.length > 0 ? inferredGroups : ['G1S1B', 'G1S1A'],
-      projectId: '1',
-      connectedAt: new Date().toLocaleDateString('fr-FR', { day: '2-digit', month: 'short' })
+    return {
+      ok: Boolean(res.ok),
+      error: res.error,
+      hasAde: res.hasAde,
+      hasTomussRss: res.hasTomussRss,
+      hasTomussSnapshot: res.hasTomussSnapshot
     };
-    await savePreferences();
-    if (customUrl) {
-      await syncEvents();
+  }
+
+  async function setupManualLinks(
+    adeUrl: string,
+    tomussRssUrl: string
+  ): Promise<{ ok: boolean; error?: string }> {
+    error = null;
+    loading = true;
+    try {
+      const res = await nativeBridge.saveManualConfig(adeUrl, tomussRssUrl);
+      if (res.bootstrap) {
+        applyBootstrap(res.bootstrap);
+        await savePreferences();
+      }
+      if (!res.ok) {
+        return { ok: false, error: res.error || 'Impossible de valider ces liens.' };
+      }
+      return { ok: true };
+    } catch (e: any) {
+      return { ok: false, error: e?.message || 'Erreur lors de la configuration.' };
+    } finally {
+      loading = false;
     }
   }
 
-  async function logoutLyon1() {
-    decryptedSession = [];
+  async function logoutAll() {
+    await nativeBridge.logoutAll();
     icsEvents = [];
-    preferences.url = '';
-    preferences.lyon1 = { ...defaultLyon1, connected: false };
-    try {
-      if (typeof localStorage !== 'undefined') {
-        localStorage.removeItem('cal_events_cache');
-        localStorage.removeItem('calendar_cache');
-        localStorage.removeItem('cached_events');
-      }
-    } catch {}
-    await savePreferences();
+    adeExpired = false;
+    hasAdeSource = false;
+    lastSyncMs = 0;
+    error = null;
+    preferences = {
+      ...defaultPreferences,
+      theme: preferences.theme,
+      lyon1: { ...defaultLyon1, connected: false, authMode: 'none' }
+    };
+    notesStore.clearAllLocal();
+    mailStore.clearAllLocal();
   }
 
   async function setStudentGroup(group: string) {
@@ -672,61 +439,8 @@ export function createCalendarStore() {
     await savePreferences();
   }
 
-  async function getTeacherSchedule(
-    teacherName: string,
-    explicitResourceId?: string
-  ): Promise<TeacherScheduleResult> {
+  async function getTeacherSchedule(teacherName: string): Promise<TeacherScheduleResult> {
     const cleanName = (teacherName || '').trim();
-    const savedResourceId = explicitResourceId || preferences.teacherIds[cleanName] || null;
-
-    if (explicitResourceId && cleanName) {
-      preferences.teacherIds[cleanName] = explicitResourceId.trim();
-      await savePreferences();
-    }
-
-    let serverHint: string | null = null;
-
-    try {
-      const res = await window.fetch('/api/lyon1', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          action: 'teacher_schedule',
-          teacherName: cleanName,
-          session: decryptedSession,
-          projectId: preferences.lyon1?.projectId || '1',
-          resourceId: savedResourceId
-        })
-      });
-
-      if (res.ok) {
-        const data = await res.json();
-        if (Array.isArray(data?.session) && data.session.length > 0) {
-          decryptedSession = data.session;
-          await saveSecureSession(decryptedSession);
-        }
-        if (data?.hint && typeof data.hint === 'string') {
-          serverHint = data.hint;
-        }
-        if (data?.ok && data.source === 'ade' && data.icsContent) {
-          const parsed = computeOverlapLayout(parseICS(data.icsContent));
-          if (data.resourceId && cleanName) {
-            preferences.teacherIds[cleanName] = data.resourceId;
-            if (data.projectId) {
-              preferences.lyon1 = { ...preferences.lyon1, projectId: String(data.projectId) };
-            }
-            await savePreferences();
-          }
-          return {
-            source: 'ade',
-            teacherName: cleanName,
-            resourceId: data.resourceId,
-            events: parsed
-          };
-        }
-      }
-    } catch {}
-
     const needle = cleanName.toLowerCase();
     const localMatches = computeOverlapLayout(
       icsEvents.filter((e) => e.teacher && e.teacher.toLowerCase().includes(needle))
@@ -735,13 +449,8 @@ export function createCalendarStore() {
     return {
       source: 'local',
       teacherName: cleanName,
-      resourceId: savedResourceId,
       events: localMatches,
-      hint:
-        serverHint ||
-        (preferences.lyon1.authMode === 'cas'
-          ? 'Affichage des séances détectées. Tu peux aussi associer l’ID ressource ADE de cet enseignant.'
-          : 'Connecte-toi via le portail CAS Lyon 1 ou associe son ID ADE pour charger son planning complet.')
+      hint: 'Séances détectées dans ton emploi du temps local (100 % hors-ligne).'
     };
   }
 
@@ -756,17 +465,23 @@ export function createCalendarStore() {
         throw new Error('Aucun cours trouvé dans ce fichier iCalendar.');
       }
       icsEvents = parsed;
+      hasAdeSource = true;
       const inferredGroups = extractGroupsFromEvents(parsed);
       if (inferredGroups.length > 0) {
         preferences.lyon1.group = inferredGroups[0];
         preferences.lyon1.detectedGroups = inferredGroups;
       }
       preferences.lyon1.connected = true;
-      preferences.lastSync =
-        new Date().toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' }) +
-        ' (import)';
-      saveIcsCache(rawICS);
+      if (preferences.lyon1.authMode === 'none') {
+        preferences.lyon1.authMode = 'manual';
+      }
+      preferences.lastSync = new Date().toLocaleTimeString('fr-FR', {
+        hour: '2-digit',
+        minute: '2-digit'
+      });
+      nativeBridge.saveLocalAdeIcs(rawICS);
       savePreferences();
+      pushNextCourseToWidget();
       return true;
     } catch (e: any) {
       error = e?.message || 'Erreur lors de la lecture du fichier .ics';
@@ -781,18 +496,14 @@ export function createCalendarStore() {
     };
     preferences.customEvents = [...(preferences.customEvents || []), record];
     savePreferences();
+    pushNextCourseToWidget();
   }
 
   function deleteCustomEvent(id: string) {
     preferences.customEvents = (preferences.customEvents || []).filter((e) => e.id !== id);
     if (selectedEvent?.id === id) selectedEvent = null;
     savePreferences();
-  }
-
-  function setUrl(url: string) {
-    preferences.url = normalizeCalendarUrl(url);
-    savePreferences();
-    syncEvents();
+    pushNextCourseToWidget();
   }
 
   function setSubjectColor(subject: string, color: string) {
@@ -837,6 +548,18 @@ export function createCalendarStore() {
     set error(val: string | null) {
       error = val;
     },
+    get adeExpired() {
+      return adeExpired;
+    },
+    get hasAdeSource() {
+      return hasAdeSource;
+    },
+    get lastSyncMs() {
+      return lastSyncMs;
+    },
+    get appVersion() {
+      return appVersion;
+    },
     get searchQuery() {
       return searchQuery;
     },
@@ -852,15 +575,14 @@ export function createCalendarStore() {
     loadPreferences,
     savePreferences,
     syncEvents,
-    loginWithLyon1,
-    connectManualOrDemo,
-    logoutLyon1,
+    setupViaDisposableCas,
+    setupManualLinks,
+    logoutAll,
     setStudentGroup,
     getTeacherSchedule,
     importICSContent,
     addCustomEvent,
     deleteCustomEvent,
-    setUrl,
     setSubjectColor,
     setEventNote,
     setTheme,

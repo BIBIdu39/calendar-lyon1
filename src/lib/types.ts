@@ -17,7 +17,6 @@ export interface CourseEvent {
   notes?: string;
   color?: string;
   isCustom?: boolean;
-  // Overlap positioning helper
   colIndex?: number;
   totalCols?: number;
 }
@@ -26,8 +25,8 @@ export interface CustomEventRecord {
   id: string;
   title: string;
   type: CourseType;
-  start: string; // ISO string
-  end: string;   // ISO string
+  start: string;
+  end: string;
   location: string;
   notes?: string;
   color?: string;
@@ -35,22 +34,17 @@ export interface CustomEventRecord {
 
 export interface Lyon1Profile {
   connected: boolean;
-  authMode: 'cas' | 'manual' | 'demo';
-  username?: string;
+  authMode: 'cas_disposable' | 'manual' | 'none';
   displayName?: string;
   formation?: string;
   group?: string;
   detectedGroups?: string[];
-  projectId?: string;
-  resourceIds?: string[];
-  session?: Record<string, Record<string, string>>;
   connectedAt?: string;
 }
 
 export interface TeacherScheduleResult {
-  source: 'ade' | 'local';
+  source: 'local';
   teacherName: string;
-  resourceId: string | null;
   events: CourseEvent[];
   hint?: string;
 }
@@ -58,7 +52,6 @@ export interface TeacherScheduleResult {
 export type TeacherGradientId = 'blue' | 'indigo' | 'emerald' | 'sunset' | 'slate';
 
 export interface Preferences {
-  url: string;
   theme: 'dark' | 'light';
   teacherGradient: TeacherGradientId;
   density: 'compact' | 'comfortable';
@@ -67,7 +60,6 @@ export interface Preferences {
   colors: Record<string, string>;
   notes: Record<string, string>;
   customEvents: CustomEventRecord[];
-  teacherIds: Record<string, string>;
   lyon1: Lyon1Profile;
   lastSync?: string;
 }

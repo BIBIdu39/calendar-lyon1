@@ -11,7 +11,6 @@
     ChevronLeft,
     ChevronRight,
     Loader2,
-    Link2,
     MapPin,
     Clock,
     X
@@ -29,20 +28,16 @@
   let {
     teacherName,
     initialDate,
-    onBack,
-    onRequestLogin
+    onBack
   }: {
     teacherName: string;
     initialDate: Date;
     onBack: () => void;
-    onRequestLogin?: () => void;
   } = $props();
 
   let currentDate = $state(new Date());
   let loading = $state(true);
   let result = $state<TeacherScheduleResult | null>(null);
-  let showBindId = $state(false);
-  let customResourceId = $state('');
   let inspectedEvent = $state<CourseEvent | null>(null);
   let currentTime = $state(new Date());
 
@@ -62,15 +57,14 @@
     return Math.max(1, diffWeeks + 1);
   }
 
-  async function loadSchedule(explicitId?: string) {
+  async function loadSchedule() {
     loading = true;
-    result = await calendarStore.getTeacherSchedule(teacherName, explicitId);
+    result = await calendarStore.getTeacherSchedule(teacherName);
     loading = false;
   }
 
   onMount(() => {
     currentDate = new Date(initialDate);
-    customResourceId = calendarStore.preferences.teacherIds[teacherName] || '';
     loadSchedule();
 
     const interval = setInterval(() => {
@@ -138,20 +132,6 @@
 
     return `top:${topPx}px; height:${heightPx}px; width:calc(${widthPct}% - 4px); left:calc(${leftPct}% + 2px); background-color:${theme.bgSolid}; box-shadow:0 3px 10px ${theme.bg};`;
   }
-
-  async function handleBindSubmit(e: Event) {
-    e.preventDefault();
-    let val = customResourceId.trim();
-    if (!val) return;
-    // Allow pasting a full ADE iCal URL and auto-extract its resources=... ID
-    const resMatch = val.match(/[?&]resources=([0-9,]+)/i);
-    if (resMatch) {
-      val = resMatch[1];
-      customResourceId = val;
-    }
-    showBindId = false;
-    await loadSchedule(val);
-  }
 </script>
 
 <div
@@ -159,7 +139,6 @@
   style="background: {gradientBg};"
 >
   <div class="flex flex-col h-full w-full max-w-4xl mx-auto overflow-hidden relative">
-    <!-- Top Header with Back Button top-left -->
     <header class="px-4 pt-3.5 pb-2.5 flex items-center justify-between gap-2 shrink-0">
       <div class="flex items-center gap-2.5 min-w-0">
         <button
@@ -171,61 +150,20 @@
           <ArrowLeft size={18} />
         </button>
         <div class="min-w-0">
-          <div class="text-[10px] font-bold uppercase tracking-wider text-text-muted flex items-center gap-1.5">
-            <span>Agenda du professeur</span>
-            {#if !loading && result?.source === 'ade'}
-              <span class="px-1.5 py-0.2 rounded-full bg-emerald-500/20 text-emerald-600 dark:text-emerald-400">Complet ADE</span>
-            {/if}
+          <div class="text-[10px] font-bold uppercase tracking-wider text-text-muted">
+            Séances avec cet enseignant
           </div>
           <h1 class="text-base font-bold tracking-tight truncate">{teacherName}</h1>
         </div>
       </div>
-
-      <button
-        type="button"
-        onclick={() => (showBindId = !showBindId)}
-        class="h-9 px-3 rounded-full bg-surface/85 backdrop-blur-md border border-border text-[11px] font-bold inline-flex items-center gap-1.5 shrink-0 active:scale-95 transition-transform shadow-sm"
-      >
-        <Link2 size={13} />
-        <span>{result?.source === 'ade' ? 'ADE ✓' : 'ID ADE'}</span>
-      </button>
     </header>
 
-    <!-- Optional inline ADE resource ID binder -->
-    {#if showBindId}
-      <form
-        onsubmit={handleBindSubmit}
-        class="mx-4 mb-2.5 p-2.5 rounded-2xl bg-surface/90 backdrop-blur-md border border-border flex items-center gap-2 shrink-0 shadow-sm"
-      >
-        <input
-          type="text"
-          bind:value={customResourceId}
-          placeholder="ID ressource ADE ou URL (ex: 14820)"
-          class="flex-1 px-3 py-2 rounded-xl bg-surface-elevated border border-border text-xs font-mono outline-none"
-        />
-        <button
-          type="submit"
-          class="px-3.5 py-2 rounded-xl bg-primary text-primary-fg text-xs font-bold active:scale-95"
-        >
-          Charger
-        </button>
-      </form>
-    {:else if !loading && result?.source === 'local'}
-      <div class="mx-4 mb-2 px-3.5 py-2.5 rounded-2xl bg-surface/85 backdrop-blur-md border border-border flex items-center justify-between gap-2 text-[11px] shrink-0 overflow-hidden">
-        <span class="text-text-muted leading-snug min-w-0 break-words">{result.hint || 'Affichage issu de ton emploi du temps.'}</span>
-        {#if onRequestLogin}
-          <button
-            type="button"
-            onclick={onRequestLogin}
-            class="px-3 py-1.5 rounded-full bg-primary text-primary-fg text-[10px] font-bold shrink-0 active:scale-95"
-          >
-            {calendarStore.preferences.lyon1?.authMode === 'cas' ? 'Reconnecter' : 'Connexion'}
-          </button>
-        {/if}
+    {#if !loading && result?.hint}
+      <div class="mx-4 mb-2 px-3.5 py-2 rounded-2xl bg-surface/85 backdrop-blur-md border border-border text-[11px] text-text-muted shrink-0">
+        {result.hint}
       </div>
     {/if}
 
-    <!-- Week Switcher -->
     <div class="px-5 pb-2 flex items-center justify-between gap-2 shrink-0">
       <button
         type="button"
@@ -248,7 +186,6 @@
       </button>
     </div>
 
-    <!-- Floating Day Pills Header -->
     <div class="flex shrink-0 pr-2 pb-2">
       <div class="w-10 shrink-0"></div>
       <div
@@ -273,16 +210,14 @@
       </div>
     </div>
 
-    <!-- Time Grid -->
     {#if loading}
       <div class="flex-1 flex flex-col items-center justify-center gap-2.5 text-xs text-text-muted">
         <Loader2 size={24} class="animate-spin text-text" />
-        <span>Chargement de l’emploi du temps de {teacherName}…</span>
+        <span>Chargement…</span>
       </div>
     {:else}
       <div class="flex-1 overflow-y-auto no-scrollbar touch-scroll pr-2 pb-16">
         <div class="flex relative py-2">
-          <!-- Hours Column -->
           <div class="w-10 shrink-0 relative" style="height: {totalGridHeight}px;">
             {#each hours as h, i}
               <div
@@ -294,7 +229,6 @@
             {/each}
           </div>
 
-          <!-- Day Columns -->
           <div class="flex-1 flex">
             {#each weekDays as day}
               {@const isTodayCol = isSameDay(day, currentTime)}
@@ -342,7 +276,6 @@
       </div>
     {/if}
 
-    <!-- Floating Aujourd'hui pill when away from current week -->
     {#if !isCurrentWeek}
       <button
         type="button"
@@ -355,7 +288,6 @@
     {/if}
   </div>
 
-  <!-- Mini detail popup when tapping a course in the professor's week grid -->
   {#if inspectedEvent}
     {@const tMeta = TYPE_STYLES[inspectedEvent.type] || TYPE_STYLES.OTHER}
     <button

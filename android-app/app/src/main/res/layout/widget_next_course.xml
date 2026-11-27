@@ -11,7 +11,7 @@
         android:id="@+id/widget_status"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
-        android:text="PROCHAIN COURS · LYON 1"
+        android:text="PROCHAIN COURS"
         android:textSize="10sp"
         android:textStyle="bold"
         android:textColor="#64748B" />
@@ -21,7 +21,7 @@
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:layout_marginTop="4dp"
-        android:text="Calendar Lyon 1"
+        android:text="LaDouapp"
         android:textSize="15sp"
         android:textStyle="bold"
         android:maxLines="2"

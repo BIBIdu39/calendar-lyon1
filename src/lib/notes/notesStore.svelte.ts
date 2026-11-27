@@ -1,0 +1,342 @@
+import { nativeBridge, type NativeBootstrapState } from '$lib/native-bridge';
+import {
+  IUT_DEPARTMENTS,
+  detectDepartmentAndSemester,
+  type DepartmentConfig
+} from './iutDepartments';
+import { calculateCompetencies, calculateSemester } from './gradeCalculator';
+import { mergeRssIntoSemesters, parseTomussHtml, parseTomussRss } from './tomussParser';
+import type {
+  CoefficientProfile,
+  CompetencyCalculationResult,
+  Semester,
+  SemesterCalculationResult,
+  SimulatedGrade
+} from './types';
+
+interface PersistedNotesState {
+  selectedDeptId: string;
+  selectedSemesterId: string;
+  selectedParcours: 'A' | 'B' | 'C';
+  profiles: CoefficientProfile[];
+  activeProfileByDept: Record<string, string>;
+  simulationsMap: Record<string, SimulatedGrade[]>;
+  cachedSemesters?: Semester[];
+}
+
+function defaultProfile(deptId: string): CoefficientProfile {
+  return {
+    id: `default_official_${deptId}`,
+    name: 'Officiel IUT Lyon 1',
+    departmentId: deptId,
+    semesterId: 'S1',
+    isDefault: true,
+    customOverrides: {},
+    createdAt: Date.now(),
+    updatedAt: Date.now()
+  };
+}
+
+export function createNotesStore() {
+  let semesters = $state<Semester[]>([]);
+  let activeSemesterIndex = $state(0);
+  let selectedDeptId = $state('info');
+  let selectedSemesterId = $state('S1');
+  let selectedParcours = $state<'A' | 'B' | 'C'>('A');
+  let profiles = $state<CoefficientProfile[]>([defaultProfile('info')]);
+  let activeProfileByDept = $state<Record<string, string>>({ info: 'default_official_info' });
+  let simulationsMap = $state<Record<string, SimulatedGrade[]>>({});
+  let hasTomussSource = $state(false);
+  let tomussExpired = $state(false);
+  let lastSyncMs = $state(0);
+  let loading = $state(false);
+  let error = $state<string | null>(null);
+  let searchQuery = $state('');
+
+  let currentSemester = $derived(semesters[activeSemesterIndex] || semesters[0] || null);
+
+  let selectedDepartment = $derived<DepartmentConfig>(
+    IUT_DEPARTMENTS.find((d) => d.id === selectedDeptId) || IUT_DEPARTMENTS[0]
+  );
+
+  let departmentProfiles = $derived(
+    profiles.filter((p) => p.departmentId === selectedDeptId)
+  );
+
+  let activeProfile = $derived.by<CoefficientProfile>(() => {
+    const deptList = profiles.filter((p) => p.departmentId === selectedDeptId);
+    const activeId = activeProfileByDept[selectedDeptId];
+    return deptList.find((p) => p.id === activeId) || deptList[0] || defaultProfile(selectedDeptId);
+  });
+
+  let semesterCalculation = $derived.by<SemesterCalculationResult>(() => {
+    const ues = currentSemester?.ues || [];
+    return calculateSemester(
+      ues,
+      selectedDepartment,
+      activeProfile.customOverrides || {},
+      simulationsMap,
+      selectedSemesterId
+    );
+  });
+
+  let competencyCalculation = $derived.by<CompetencyCalculationResult | null>(() => {
+    if (selectedDeptId !== 'info') return null;
+    const ues = currentSemester?.ues || [];
+    return calculateCompetencies(
+      ues,
+      selectedSemesterId,
+      selectedParcours,
+      activeProfile.customOverrides || {},
+      simulationsMap
+    );
+  });
+
+  function persistNotesState() {
+    const payload: PersistedNotesState = {
+      selectedDeptId,
+      selectedSemesterId,
+      selectedParcours,
+      profiles,
+      activeProfileByDept,
+      simulationsMap,
+      cachedSemesters: semesters
+    };
+    nativeBridge.saveNotesState(payload);
+  }
+
+  function hydrateFromBootstrap(boot: NativeBootstrapState) {
+    tomussExpired = Boolean(boot.tomussExpired);
+    lastSyncMs = boot.lastSyncTomussMs || 0;
+    hasTomussSource = Boolean(boot.hasTomussRssUrl || boot.tomussHtml || boot.tomussRss);
+
+    let savedState: Partial<PersistedNotesState> = {};
+    try {
+      if (boot.notesStateJson) {
+        savedState = JSON.parse(boot.notesStateJson) as Partial<PersistedNotesState>;
+      }
+    } catch {
+      savedState = {};
+    }
+
+    if (Array.isArray(savedState.profiles) && savedState.profiles.length > 0) {
+      profiles = savedState.profiles;
+    }
+    if (savedState.activeProfileByDept && typeof savedState.activeProfileByDept === 'object') {
+      activeProfileByDept = savedState.activeProfileByDept;
+    }
+    if (savedState.simulationsMap && typeof savedState.simulationsMap === 'object') {
+      simulationsMap = savedState.simulationsMap;
+    }
+    if (savedState.selectedDeptId) selectedDeptId = savedState.selectedDeptId;
+    if (savedState.selectedSemesterId) selectedSemesterId = savedState.selectedSemesterId;
+    if (savedState.selectedParcours) selectedParcours = savedState.selectedParcours;
+
+    let builtSemesters: Semester[] = Array.isArray(savedState.cachedSemesters)
+      ? savedState.cachedSemesters
+      : [];
+
+    if (boot.tomussHtml) {
+      try {
+        const htmlSemesters = parseTomussHtml(boot.tomussHtml);
+        if (htmlSemesters.length > 0) {
+          builtSemesters = htmlSemesters;
+        }
+      } catch {
+        // Keep existing cached semesters on partial/expired HTML
+      }
+    }
+
+    if (boot.tomussRss) {
+      const rssSemesters = parseTomussRss(boot.tomussRss);
+      if (rssSemesters.length > 0) {
+        builtSemesters = mergeRssIntoSemesters(builtSemesters, rssSemesters);
+      }
+    }
+
+    semesters = builtSemesters;
+
+    if (
+      !savedState.selectedDeptId &&
+      builtSemesters.length > 0 &&
+      builtSemesters[0].ues.length > 0
+    ) {
+      const detected = detectDepartmentAndSemester(
+        builtSemesters[0].ues,
+        builtSemesters[0].name
+      );
+      selectedDeptId = detected.department.id;
+      selectedSemesterId = detected.semesterId;
+    }
+  }
+
+  async function syncNotes() {
+    loading = true;
+    error = null;
+    try {
+      const res = await nativeBridge.syncService('tomuss');
+      if (res.bootstrap) {
+        hydrateFromBootstrap(res.bootstrap);
+        persistNotesState();
+      }
+      if (res.error) error = res.error;
+    } catch (e: any) {
+      error = e?.message || 'Erreur lors de la synchronisation Tomuss.';
+    } finally {
+      loading = false;
+    }
+  }
+
+  function setDepartment(deptId: string) {
+    selectedDeptId = deptId;
+    if (!profiles.some((p) => p.departmentId === deptId)) {
+      const prof = defaultProfile(deptId);
+      profiles = [...profiles, prof];
+      activeProfileByDept = { ...activeProfileByDept, [deptId]: prof.id };
+    }
+    persistNotesState();
+  }
+
+  function setSemesterId(semId: string) {
+    selectedSemesterId = semId;
+    persistNotesState();
+  }
+
+  function setParcours(parcours: 'A' | 'B' | 'C') {
+    selectedParcours = parcours;
+    persistNotesState();
+  }
+
+  function setCustomCoefficient(key: string, coef: number) {
+    const safeCoef = Math.max(0, Math.min(100, Number(coef) || 0));
+    const current = activeProfile;
+    const updated: CoefficientProfile = {
+      ...current,
+      customOverrides: { ...current.customOverrides, [key]: safeCoef },
+      updatedAt: Date.now()
+    };
+    profiles = profiles.map((p) => (p.id === current.id ? updated : p));
+    persistNotesState();
+  }
+
+  function resetActiveCoefficients() {
+    const current = activeProfile;
+    const updated: CoefficientProfile = {
+      ...current,
+      customOverrides: {},
+      updatedAt: Date.now()
+    };
+    profiles = profiles.map((p) => (p.id === current.id ? updated : p));
+    persistNotesState();
+  }
+
+  function addSimulation(ueId: string, title: string, score: number, denominator = 20) {
+    if (isNaN(score) || denominator <= 0) return;
+    const currentList = simulationsMap[ueId] || [];
+    simulationsMap = {
+      ...simulationsMap,
+      [ueId]: [...currentList, { title: title.trim() || 'Simulation', score, denominator }]
+    };
+    persistNotesState();
+  }
+
+  function removeSimulation(ueId: string, index: number) {
+    const currentList = simulationsMap[ueId] || [];
+    const nextList = currentList.filter((_, i) => i !== index);
+    const nextMap = { ...simulationsMap };
+    if (nextList.length === 0) {
+      delete nextMap[ueId];
+    } else {
+      nextMap[ueId] = nextList;
+    }
+    simulationsMap = nextMap;
+    persistNotesState();
+  }
+
+  function clearAllLocal() {
+    semesters = [];
+    simulationsMap = {};
+    hasTomussSource = false;
+    tomussExpired = false;
+    lastSyncMs = 0;
+    error = null;
+  }
+
+  return {
+    get semesters() {
+      return semesters;
+    },
+    get activeSemesterIndex() {
+      return activeSemesterIndex;
+    },
+    set activeSemesterIndex(idx: number) {
+      activeSemesterIndex = idx;
+    },
+    get currentSemester() {
+      return currentSemester;
+    },
+    get selectedDeptId() {
+      return selectedDeptId;
+    },
+    get selectedDepartment() {
+      return selectedDepartment;
+    },
+    get selectedSemesterId() {
+      return selectedSemesterId;
+    },
+    get selectedParcours() {
+      return selectedParcours;
+    },
+    get departmentProfiles() {
+      return departmentProfiles;
+    },
+    get activeProfile() {
+      return activeProfile;
+    },
+    get semesterCalculation() {
+      return semesterCalculation;
+    },
+    get competencyCalculation() {
+      return competencyCalculation;
+    },
+    get simulationsMap() {
+      return simulationsMap;
+    },
+    get hasTomussSource() {
+      return hasTomussSource;
+    },
+    get tomussExpired() {
+      return tomussExpired;
+    },
+    get lastSyncMs() {
+      return lastSyncMs;
+    },
+    get loading() {
+      return loading;
+    },
+    get error() {
+      return error;
+    },
+    set error(val: string | null) {
+      error = val;
+    },
+    get searchQuery() {
+      return searchQuery;
+    },
+    set searchQuery(q: string) {
+      searchQuery = q;
+    },
+    hydrateFromBootstrap,
+    syncNotes,
+    setDepartment,
+    setSemesterId,
+    setParcours,
+    setCustomCoefficient,
+    resetActiveCoefficients,
+    addSimulation,
+    removeSimulation,
+    clearAllLocal
+  };
+}
+
+export const notesStore = createNotesStore();

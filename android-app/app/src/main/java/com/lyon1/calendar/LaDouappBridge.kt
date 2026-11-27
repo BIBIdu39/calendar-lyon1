@@ -1,0 +1,304 @@
+package com.lyon1.calendar
+
+import android.content.Intent
+import android.net.Uri
+import android.webkit.JavascriptInterface
+import android.webkit.WebView
+import com.lyon1.calendar.mail.ImapMailClient
+import com.lyon1.calendar.net.FetchResult
+import com.lyon1.calendar.net.Lyon1HttpClient
+import com.lyon1.calendar.security.DomainPolicy
+import com.lyon1.calendar.security.LocalCacheStore
+import com.lyon1.calendar.security.SafeLog
+import com.lyon1.calendar.security.SecureVault
+import com.lyon1.calendar.sync.SyncEngine
+import com.lyon1.calendar.widget.NextCourseWidgetProvider
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+import org.json.JSONObject
+
+/**
+ * Typed bridge exposed as window.LaDouappNative to the local embedded SvelteKit UI.
+ * All secrets (ADE URL token, Tomuss RSS token, Mail password) stay inside native SecureVault.
+ */
+class LaDouappBridge(
+    private val activity: MainActivity,
+    private val webView: WebView
+) {
+    private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    private val vault = SecureVault(activity)
+    private val cache = LocalCacheStore(activity)
+
+    @JavascriptInterface
+    fun getBootstrapState(): String {
+        return JSONObject().apply {
+            put("isAndroidNative", true)
+            put("appVersion", BuildConfig.VERSION_NAME)
+            put("setupComplete", vault.isSetupComplete())
+            put("authMode", vault.authMode)
+            put("hasAdeUrl", !vault.adeIcalUrl.isNullOrBlank())
+            put("hasTomussRssUrl", !vault.tomussRssUrl.isNullOrBlank())
+            put("adeExpired", vault.adeExpiredError)
+            put("tomussExpired", vault.tomussExpiredError)
+            put("lastSyncAdeMs", vault.lastSyncAdeMs)
+            put("lastSyncTomussMs", vault.lastSyncTomussMs)
+            put("lastSyncMailMs", vault.lastSyncMailMs)
+            put("mailEnabled", vault.mailEnabled)
+            put("mailHost", vault.mailHost)
+            put("mailPort", vault.mailPort)
+            put("mailUsername", vault.mailUsername ?: "")
+            put("adeIcs", cache.readAdeIcs())
+            put("tomussHtml", cache.readTomussHtml())
+            put("tomussRss", cache.readTomussRss())
+            put("mailsJson", cache.readMailsJson())
+            put("uiPrefsJson", cache.readUiPrefsJson())
+            put("notesStateJson", cache.readNotesStateJson())
+        }.toString()
+    }
+
+    @JavascriptInterface
+    fun startCasSetup(reqId: String) {
+        activity.runOnUiThread {
+            activity.launchCasSetup { resultJson ->
+                resolveCallback(reqId, resultJson)
+            }
+        }
+    }
+
+    @JavascriptInterface
+    fun saveManualConfig(reqId: String, rawAdeUrl: String, rawTomussRssUrl: String) {
+        scope.launch {
+            val adeUrl = DomainPolicy.normalizeCalendarUrl(rawAdeUrl)
+            val tomussUrl = rawTomussRssUrl.trim()
+
+            if (adeUrl.isBlank() && tomussUrl.isBlank()) {
+                resolveCallback(reqId, errorJson("Renseigne au moins un lien ADE ou Tomuss."))
+                return@launch
+            }
+            if (adeUrl.isNotBlank() && !DomainPolicy.isAllowedLyon1Url(adeUrl)) {
+                resolveCallback(
+                    reqId,
+                    errorJson("Le lien ADE doit être en HTTPS sur un domaine *.univ-lyon1.fr.")
+                )
+                return@launch
+            }
+            if (tomussUrl.isNotBlank() && !DomainPolicy.isAllowedLyon1Url(tomussUrl)) {
+                resolveCallback(
+                    reqId,
+                    errorJson("Le lien RSS Tomuss doit être en HTTPS sur *.univ-lyon1.fr.")
+                )
+                return@launch
+            }
+
+            vault.authMode = "manual"
+            if (adeUrl.isNotBlank()) {
+                vault.adeIcalUrl = adeUrl
+                vault.adeExpiredError = false
+                vault.adeEtag = null
+                vault.adeLastModified = null
+            }
+            if (tomussUrl.isNotBlank()) {
+                vault.tomussRssUrl = tomussUrl
+                vault.tomussExpiredError = false
+                vault.tomussEtag = null
+                vault.tomussLastModified = null
+            }
+
+            val summary = SyncEngine.syncAll(activity, isManual = true)
+            val payload = JSONObject(summary.toJson()).apply {
+                put("ok", true)
+                put("bootstrap", JSONObject(getBootstrapState()))
+            }
+            resolveCallback(reqId, payload.toString())
+        }
+    }
+
+    @JavascriptInterface
+    fun syncAll(reqId: String, force: Boolean) {
+        scope.launch {
+            val summary = SyncEngine.syncAll(activity, isManual = force)
+            val payload = JSONObject(summary.toJson()).apply {
+                put("ok", true)
+                put("bootstrap", JSONObject(getBootstrapState()))
+            }
+            resolveCallback(reqId, payload.toString())
+        }
+    }
+
+    @JavascriptInterface
+    fun syncService(reqId: String, service: String) {
+        scope.launch {
+            val safeService = when (service) {
+                "ade", "tomuss", "mail" -> service
+                else -> null
+            }
+            val summary = SyncEngine.syncAll(activity, isManual = true, targetService = safeService)
+            val payload = JSONObject(summary.toJson()).apply {
+                put("ok", true)
+                put("bootstrap", JSONObject(getBootstrapState()))
+            }
+            resolveCallback(reqId, payload.toString())
+        }
+    }
+
+    @JavascriptInterface
+    fun configureMail(reqId: String, host: String, port: Int, username: String, password: String) {
+        scope.launch {
+            val outcome = ImapMailClient.testAndSaveCredentials(
+                context = activity,
+                rawHost = host,
+                port = port,
+                username = username,
+                password = password
+            )
+            val payload = JSONObject().apply {
+                put("ok", outcome.ok)
+                if (outcome.error != null) put("error", outcome.error)
+                if (outcome.ok) {
+                    put("bootstrap", JSONObject(getBootstrapState()))
+                }
+            }
+            resolveCallback(reqId, payload.toString())
+        }
+    }
+
+    @JavascriptInterface
+    fun disconnectMail(reqId: String) {
+        scope.launch {
+            vault.clearMailOnly()
+            val payload = JSONObject().apply {
+                put("ok", true)
+                put("bootstrap", JSONObject(getBootstrapState()))
+            }
+            resolveCallback(reqId, payload.toString())
+        }
+    }
+
+    @JavascriptInterface
+    fun logoutAll(reqId: String) {
+        scope.launch {
+            vault.clearAll()
+            val payload = JSONObject().apply {
+                put("ok", true)
+                put("bootstrap", JSONObject(getBootstrapState()))
+            }
+            resolveCallback(reqId, payload.toString())
+        }
+    }
+
+    @JavascriptInterface
+    fun saveUiPrefs(json: String) {
+        cache.writeUiPrefsJson(json)
+    }
+
+    @JavascriptInterface
+    fun saveNotesState(json: String) {
+        cache.writeNotesStateJson(json)
+    }
+
+    @JavascriptInterface
+    fun saveLocalAdeIcs(rawIcs: String) {
+        if (rawIcs.contains("BEGIN:VCALENDAR", ignoreCase = true)) {
+            cache.writeAdeIcs(rawIcs)
+            SyncEngine.refreshWidgetFromIcs(activity, rawIcs)
+        }
+    }
+
+    @JavascriptInterface
+    fun updateWidgetFromWeb(status: String, title: String, meta: String) {
+        NextCourseWidgetProvider.updateWidget(activity, status, title, meta)
+    }
+
+    @JavascriptInterface
+    fun requestNotificationPermission() {
+        activity.runOnUiThread {
+            activity.requestPostNotificationsIfNeeded()
+        }
+    }
+
+    @JavascriptInterface
+    fun checkGithubUpdate(reqId: String, force: Boolean) {
+        scope.launch {
+            val now = System.currentTimeMillis()
+            val dayMs = 24L * 3_600_000L
+            if (!force && vault.lastUpdateCheckMs > 0L && (now - vault.lastUpdateCheckMs) < dayMs) {
+                resolveCallback(
+                    reqId,
+                    JSONObject().apply {
+                        put("status", "throttled")
+                        put("message", "Vérification déjà effectuée dans les dernières 24h.")
+                    }.toString()
+                )
+                return@launch
+            }
+
+            when (val res = Lyon1HttpClient.fetchGithubReleaseJson()) {
+                is FetchResult.Success -> {
+                    vault.lastUpdateCheckMs = now
+                    try {
+                        val rel = JSONObject(res.body)
+                        val tag = rel.optString("tag_name", "").removePrefix("v")
+                        var apkUrl = ""
+                        val assets = rel.optJSONArray("assets")
+                        if (assets != null) {
+                            for (i in 0 until assets.length()) {
+                                val a = assets.optJSONObject(i) ?: continue
+                                val name = a.optString("name", "")
+                                if (name.endsWith(".apk", ignoreCase = true)) {
+                                    apkUrl = a.optString("browser_download_url", "")
+                                    break
+                                }
+                            }
+                        }
+                        if (apkUrl.isBlank()) {
+                            apkUrl = "${DomainPolicy.GITHUB_RELEASES_PREFIX}latest"
+                        }
+                        resolveCallback(
+                            reqId,
+                            JSONObject().apply {
+                                put("status", "ok")
+                                put("latestTag", tag)
+                                put("downloadUrl", apkUrl)
+                            }.toString()
+                        )
+                    } catch (_: Exception) {
+                        resolveCallback(reqId, JSONObject().put("status", "error").toString())
+                    }
+                }
+                else -> {
+                    resolveCallback(reqId, JSONObject().put("status", "error").toString())
+                }
+            }
+        }
+    }
+
+    @JavascriptInterface
+    fun openExternalReleaseUrl(url: String) {
+        if (!DomainPolicy.isAllowedGithubReleaseDownloadUrl(url)) {
+            SafeLog.w("Blocked external URL outside GitHub releases")
+            return
+        }
+        activity.runOnUiThread {
+            try {
+                activity.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun resolveCallback(reqId: String, jsonPayload: String) {
+        val safeReqId = JSONObject.quote(reqId)
+        val safePayload = JSONObject.quote(jsonPayload)
+        activity.runOnUiThread {
+            webView.evaluateJavascript(
+                "window.__ladouappResolve && window.__ladouappResolve($safeReqId, $safePayload);",
+                null
+            )
+        }
+    }
+
+    private fun errorJson(msg: String): String =
+        JSONObject().put("ok", false).put("error", msg).toString()
+}

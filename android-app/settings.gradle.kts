@@ -12,5 +12,5 @@ dependencyResolutionManagement {
         mavenCentral()
     }
 }
-rootProject.name = "CalendarLyon1"
+rootProject.name = "LaDouapp"
 include(":app")
