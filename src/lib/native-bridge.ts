@@ -30,6 +30,7 @@ export interface NativeActionResult {
   cancelled?: boolean;
   hasAde?: boolean;
   adeEventsCount?: number;
+  adeDiagnostic?: string;
   detectedGroup?: string;
   detectedFormation?: string;
   hasTomussRss?: boolean;

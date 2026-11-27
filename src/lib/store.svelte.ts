@@ -383,6 +383,7 @@ export function createCalendarStore() {
     error?: string;
     hasAde?: boolean;
     adeEventsCount?: number;
+    adeDiagnostic?: string;
     detectedGroup?: string;
     detectedFormation?: string;
     hasTomussRss?: boolean;
@@ -401,6 +402,7 @@ export function createCalendarStore() {
       error: res.error,
       hasAde: res.hasAde,
       adeEventsCount: res.adeEventsCount,
+      adeDiagnostic: res.adeDiagnostic,
       detectedGroup: res.detectedGroup,
       detectedFormation: res.detectedFormation,
       hasTomussRss: res.hasTomussRss,

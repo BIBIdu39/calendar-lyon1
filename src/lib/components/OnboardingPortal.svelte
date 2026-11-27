@@ -33,6 +33,7 @@
   let statusSummary = $state<{
     hasAde: boolean;
     adeEventsCount: number;
+    adeDiagnostic?: string;
     detectedGroup?: string;
     detectedFormation?: string;
     hasTomuss: boolean;
@@ -54,6 +55,7 @@
     statusSummary = {
       hasAde: Boolean(res.hasAde),
       adeEventsCount: res.adeEventsCount || 0,
+      adeDiagnostic: res.adeDiagnostic,
       detectedGroup: res.detectedGroup || calendarStore.preferences.lyon1?.group,
       detectedFormation: res.detectedFormation || calendarStore.preferences.lyon1?.formation,
       hasTomuss: Boolean(res.hasTomussRss || res.hasTomussSnapshot),
@@ -385,6 +387,11 @@
               {statusSummary.hasAde ? `${statusSummary.adeEventsCount} cours` : 'Non détecté (compléter en manuel)'}
             </span>
           </div>
+          {#if !statusSummary.hasAde && statusSummary.adeDiagnostic}
+            <p class="text-[10px] text-text-muted">
+              Diagnostic ADE : {statusSummary.adeDiagnostic}
+            </p>
+          {/if}
           <div class="flex items-center justify-between">
             <span class="text-text-muted">Notes Tomuss</span>
             <span class="font-bold {statusSummary.hasTomuss ? 'text-emerald-500' : 'text-text-faint'}">

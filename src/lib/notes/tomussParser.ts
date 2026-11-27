@@ -337,18 +337,35 @@ function extractTagValue(block: string, tag: string): string {
 }
 
 function extractScoreAndDenom(text: string): { numerator: number; denominator: number } | null {
-  const frac = text.match(/(-?\d+(?:[.,]\d+)?)\s*\/\s*(\d+(?:[.,]\d+)?)/);
+  // Strip URLs, calendar dates (dd/mm, dd/mm/yyyy, yyyy-mm-dd) and academic years (2026/2027)
+  // so RSS notifications or module headers never produce fake grades.
+  const cleaned = text
+    .replace(/https?:\/\/\S+/gi, ' ')
+    .replace(/\b20\d{2}\s*\/\s*20\d{2}\b/g, ' ')
+    .replace(/\b\d{4}-\d{2}-\d{2}\b/g, ' ')
+    .replace(/\b\d{1,2}\/\d{1,2}(?:\/\d{2,4})?\b/g, (m) => {
+      // Preserve genuine integer scores over 20 or when surrounded by score labels; drop obvious dates dd/mm
+      const parts = m.split('/').map((n) => parseInt(n, 10));
+      if (parts.length === 2 && parts[1] >= 1 && parts[1] <= 12 && parts[0] >= 1 && parts[0] <= 31) {
+        return ' ';
+      }
+      return m;
+    });
+
+  const frac = cleaned.match(/(-?\d+(?:[.,]\d+)?)\s*\/\s*(\d+(?:[.,]\d+)?)/);
   if (frac) {
     const num = parseFloat(frac[1].replace(',', '.'));
     const den = parseFloat(frac[2].replace(',', '.'));
-    if (!isNaN(num) && !isNaN(den) && den > 0) {
+    if (!isNaN(num) && !isNaN(den) && den > 1 && den <= 100 && num >= 0 && num <= den * 1.25) {
       return { numerator: num, denominator: den };
     }
   }
-  const single = text.match(/:\s*(-?\d+(?:[.,]\d+)?)\s*$/);
+  const single = cleaned.match(
+    /(?:note|score|r[eé]sultat|moyenne|ds|tp|td|cc|exam(?:en)?|partiel|[eé]val(?:uation)?)\s*[:-]\s*(-?\d+(?:[.,]\d+)?)\s*$/i
+  );
   if (single) {
     const num = parseFloat(single[1].replace(',', '.'));
-    if (!isNaN(num)) {
+    if (!isNaN(num) && num >= 0 && num <= 20) {
       return { numerator: num, denominator: 20 };
     }
   }
@@ -491,6 +508,66 @@ export function parseTomussRss(xml: string): Semester[] {
   ];
 }
 
+function normalizeForUeMatch(value: string | undefined | null): string {
+  if (!value) return '';
+  return value
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+}
+
+function extractModuleToken(value: string | undefined | null): string | null {
+  if (!value) return null;
+  const m = value.match(/\b([RS]\d\.\d{2}(?:[-_][A-Z0-9]+)?|LIF[A-Z0-9]{2,}|UE[-_]?[A-Z0-9]{4,})\b/i);
+  return m ? m[1].toUpperCase().replace(/^UE[-_]?/, '') : null;
+}
+
+function findMatchingUeForRss(ues: UE[], rUe: UE): UE | undefined {
+  const rCode = rUe.code?.trim().toLowerCase() || '';
+  const rName = rUe.name?.trim().toLowerCase() || '';
+  const rNormName = normalizeForUeMatch(rUe.name);
+  const rToken = extractModuleToken(`${rUe.code} ${rUe.name}`);
+
+  return ues.find((u) => {
+    const uCode = u.code?.trim().toLowerCase() || '';
+    const uName = u.name?.trim().toLowerCase() || '';
+    if (uCode && rCode && uCode === rCode) return true;
+    if (uName && rName && uName === rName) return true;
+
+    const uToken = extractModuleToken(`${u.code} ${u.name}`);
+    if (rToken && uToken && (uToken === rToken || uToken.startsWith(rToken) || rToken.startsWith(uToken))) {
+      return true;
+    }
+
+    const uNormName = normalizeForUeMatch(u.name);
+    if (rNormName.length >= 5 && uNormName.length >= 5) {
+      if (uNormName === rNormName || uNormName.includes(rNormName) || rNormName.includes(uNormName)) {
+        return true;
+      }
+    }
+    return false;
+  });
+}
+
+function isSameRssGrade(existing: Grade, candidate: Grade): boolean {
+  if (existing.id === candidate.id) return true;
+  const normA = normalizeForUeMatch(existing.title);
+  const normB = normalizeForUeMatch(candidate.title);
+  if (normA && normB && normA === normB) return true;
+
+  const sameScore =
+    existing.denominator === candidate.denominator &&
+    Math.abs(existing.numerator - candidate.numerator) < 0.001;
+  if (sameScore && normA.length >= 4 && normB.length >= 4) {
+    if (normA.includes(normB) || normB.includes(normA) || normA.slice(0, 6) === normB.slice(0, 6)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function mergeRssIntoSemesters(
   existingSemesters: Semester[],
   rssSemesters: Semester[]
@@ -516,20 +593,17 @@ export function mergeRssIntoSemesters(
   }
 
   const currentSem = cleanExisting[0];
+  const hasHtmlSubjects = currentSem.ues.length > 0;
   const rssUes = rssSemesters[0]?.ues || [];
 
   for (const rUe of rssUes) {
     if (isTomussPlaceholderUe(rUe)) {
       // Only update matching grade titles inside already-known subjects; never create a "Tomuss" section
       for (const rGrade of rUe.grades) {
-        const needle = rGrade.title.trim().toLowerCase();
+        const needle = normalizeForUeMatch(rGrade.title);
         if (!needle) continue;
         for (const existingUe of currentSem.ues) {
-          const existingIdx = existingUe.grades.findIndex(
-            (g) =>
-              g.id === rGrade.id ||
-              g.title.trim().toLowerCase() === needle
-          );
+          const existingIdx = existingUe.grades.findIndex((g) => isSameRssGrade(g, rGrade));
           if (existingIdx >= 0) {
             existingUe.grades[existingIdx] = {
               ...existingUe.grades[existingIdx],
@@ -543,20 +617,15 @@ export function mergeRssIntoSemesters(
       continue;
     }
 
-    const targetUe = currentSem.ues.find(
-      (u) =>
-        (u.code && rUe.code && u.code.toLowerCase() === rUe.code.toLowerCase()) ||
-        (u.name && rUe.name && u.name.toLowerCase() === rUe.name.toLowerCase())
-    );
+    const targetUe = findMatchingUeForRss(currentSem.ues, rUe);
     if (!targetUe) {
-      currentSem.ues.push(rUe);
+      // Never create extra/duplicate module cards from RSS notifications when HTML already loaded the semester UEs
+      if (!hasHtmlSubjects) {
+        currentSem.ues.push(rUe);
+      }
     } else {
       for (const rGrade of rUe.grades) {
-        const existingIdx = targetUe.grades.findIndex(
-          (g) =>
-            g.id === rGrade.id ||
-            g.title.trim().toLowerCase() === rGrade.title.trim().toLowerCase()
-        );
+        const existingIdx = targetUe.grades.findIndex((g) => isSameRssGrade(g, rGrade));
         if (existingIdx >= 0) {
           targetUe.grades[existingIdx] = {
             ...targetUe.grades[existingIdx],

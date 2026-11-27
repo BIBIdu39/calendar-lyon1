@@ -80,7 +80,9 @@ class CasSetupActivity : AppCompatActivity() {
     private var detectedProfile: TomussStudentProfile = TomussStudentProfile()
     private var capturedAdeUrl: String? = null
     private var capturedAdeIcs: String? = null
+    private var lastAdeDiag: String? = null
     private var silentFallbackStarted = false
+    private var triedMyPlanningFallback = false
     private var isFinishingSetup = false
     private var silentTimeoutRunnable: Runnable? = null
 
@@ -407,14 +409,15 @@ class CasSetupActivity : AppCompatActivity() {
     }
 
     private fun runNativeAdeDiscovery(wv: WebView) {
-        val casCookies = collectMergedCasCookies()
         val cm = CookieManager.getInstance()
+        cm.flush()
+        val casCookies = collectMergedCasCookies()
         val edtDirectCookies = cm.getCookie("https://edt.univ-lyon1.fr/direct/index.jsp")
         val edtRootCookies = cm.getCookie("https://edt.univ-lyon1.fr/")
 
         scope.launch {
-            val adeResult = withContext(Dispatchers.IO) {
-                AdeGwtExtractor.discoverStudentCalendar(
+            val outcome = withContext(Dispatchers.IO) {
+                AdeGwtExtractor.discoverStudentCalendarWithDiag(
                     edtDirectCookieHeader = edtDirectCookies,
                     edtRootCookieHeader = edtRootCookies,
                     casCookieHeader = casCookies,
@@ -427,6 +430,8 @@ class CasSetupActivity : AppCompatActivity() {
 
             if (isFinishingSetup) return@launch
 
+            lastAdeDiag = outcome.diagnostic
+            val adeResult = outcome.result
             if (adeResult != null) {
                 capturedAdeUrl = adeResult.icsUrl
                 capturedAdeIcs = adeResult.icsContent
@@ -435,6 +440,7 @@ class CasSetupActivity : AppCompatActivity() {
                 // Silent automatic fallback via hidden WebView CAS -> ADE session (no weird desktop ADE UI shown)
                 stage = Stage.ADE_SILENT_WEBVIEW
                 silentFallbackStarted = false
+                triedMyPlanningFallback = false
                 loadingDetail.text = "Authentification silencieuse auprès d’ADE pour finaliser ton emploi du temps…"
 
                 val timeoutTask = Runnable {
@@ -443,7 +449,7 @@ class CasSetupActivity : AppCompatActivity() {
                     }
                 }
                 silentTimeoutRunnable = timeoutTask
-                mainHandler.postDelayed(timeoutTask, 10_000L)
+                mainHandler.postDelayed(timeoutTask, 12_000L)
 
                 wv.loadUrl(AdeGwtExtractor.buildCasServiceUrl(ADE_DIRECT_URL))
             }
@@ -463,8 +469,8 @@ class CasSetupActivity : AppCompatActivity() {
             val casCookies = collectMergedCasCookies()
 
             scope.launch {
-                val adeResult = withContext(Dispatchers.IO) {
-                    AdeGwtExtractor.discoverStudentCalendar(
+                val outcome = withContext(Dispatchers.IO) {
+                    AdeGwtExtractor.discoverStudentCalendarWithDiag(
                         edtDirectCookieHeader = edtDirectCookies,
                         edtRootCookieHeader = edtRootCookies,
                         casCookieHeader = casCookies,
@@ -476,11 +482,27 @@ class CasSetupActivity : AppCompatActivity() {
                 }
 
                 if (!isFinishingSetup) {
+                    lastAdeDiag = outcome.diagnostic
+                    val adeResult = outcome.result
                     if (adeResult != null) {
                         capturedAdeUrl = adeResult.icsUrl
                         capturedAdeIcs = adeResult.icsContent
+                        finalizeAndPurge()
+                    } else if (!triedMyPlanningFallback) {
+                        triedMyPlanningFallback = true
+                        silentFallbackStarted = false
+                        loadingDetail.text = "Recherche de ton planning sur l’espace étudiant ADE…"
+                        val timeoutTask = Runnable {
+                            if (!isFinishingSetup && stage == Stage.ADE_SILENT_WEBVIEW) {
+                                finalizeAndPurge()
+                            }
+                        }
+                        silentTimeoutRunnable = timeoutTask
+                        mainHandler.postDelayed(timeoutTask, 8_000L)
+                        wv.loadUrl(AdeGwtExtractor.buildCasServiceUrl(ADE_MYPLANNING_URL))
+                    } else {
+                        finalizeAndPurge()
                     }
-                    finalizeAndPurge()
                 }
             }
         }
@@ -587,6 +609,7 @@ class CasSetupActivity : AppCompatActivity() {
                 put("ok", capturedAdeUrl != null || capturedTomussRss != null || capturedTomussHtml)
                 put("hasAde", !capturedAdeUrl.isNullOrBlank())
                 put("adeEventsCount", adeEventsCount)
+                if (!lastAdeDiag.isNullOrBlank()) put("adeDiagnostic", lastAdeDiag)
                 detectedProfile.groups.firstOrNull()?.let { put("detectedGroup", it) }
                 detectedProfile.formation?.let { put("detectedFormation", it) }
                 put("hasTomussRss", !capturedTomussRss.isNullOrBlank())
@@ -679,5 +702,6 @@ class CasSetupActivity : AppCompatActivity() {
         private const val TOMUSS_LOGIN_URL =
             "https://cas.univ-lyon1.fr/cas/login?service=https%3A%2F%2Ftomuss.univ-lyon1.fr%2F%3Funsafe%3D1"
         private const val ADE_DIRECT_URL = "https://edt.univ-lyon1.fr/direct/index.jsp"
+        private const val ADE_MYPLANNING_URL = "https://edt.univ-lyon1.fr/direct/myplanning.jsp"
     }
 }

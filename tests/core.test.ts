@@ -201,13 +201,76 @@ test('parseTomussRss + mergeRssIntoSemesters + findNewGrades work defensively', 
     {
       id: 'current',
       name: 'S1',
-      ues: [{ id: 'R1.01', code: 'R1.01', name: 'Dev', teachers: [], grades: [] }]
+      ues: [{ id: 'R1.02', code: 'R1.02', name: 'Web', teachers: [], grades: [] }]
     }
   ];
   const merged = mergeRssIntoSemesters(baseSems, rssSem);
   const diff = findNewGrades(baseSems, merged);
   assert.equal(diff.length, 1);
   assert.equal(diff[0].grade.numerator, 16.5);
+});
+
+test('parseTomussRss ignores dates/academic years and mergeRssIntoSemesters avoids duplicate module cards', () => {
+  const xml = `<?xml version="1.0" encoding="UTF-8"?>
+  <rss version="2.0"><channel>
+    <item>
+      <title>[R1.01] Annonce séance du 14/11 - Année 2026/2027</title>
+      <guid>date-only</guid>
+      <description><![CDATA[Cours déplacé au 14/11/2026 pour 2026/2027. Modules : 2/3]]></description>
+    </item>
+    <item>
+      <title>[R1.01] DS1 Algorithmique : 15.5/20</title>
+      <guid>rss-r101-ds1</guid>
+      <description><![CDATA[Note : 15.5/20 (14/11)]]></description>
+    </item>
+    <item>
+      <title>[R9.99] Module inconnu : 18/20</title>
+      <guid>rss-unknown-mod</guid>
+      <description><![CDATA[Note : 18/20]]></description>
+    </item>
+  </channel></rss>`;
+
+  const rssSem = parseTomussRss(xml);
+  assert.equal(rssSem.length, 1);
+  // Date-only announcement "14/11" and "2026/2027" rejected; only real scores kept in RSS
+  assert.equal(rssSem[0].ues.length, 2);
+  const r101Rss = rssSem[0].ues.find((u) => u.code === 'R1.01');
+  assert.ok(r101Rss);
+  assert.equal(r101Rss.grades.length, 1);
+  assert.equal(r101Rss.grades[0].numerator, 15.5);
+
+  const htmlSems = [
+    {
+      id: 'current',
+      name: 'Semestre Actuel',
+      ues: [
+        {
+          id: 'UE-INF1001L',
+          code: 'UE-INF1001L',
+          name: 'R1.01 Initiation au développement',
+          teachers: [],
+          grades: [
+            {
+              id: 'html-ds1',
+              title: 'DS1 Algorithmique',
+              value: '15.5',
+              numerator: 15.5,
+              denominator: 20,
+              average: 12,
+              rank: 8,
+              totalStudents: 90
+            }
+          ]
+        }
+      ]
+    }
+  ];
+
+  const merged = mergeRssIntoSemesters(htmlSems, rssSem);
+  // Never creates duplicate UE cards for [R1.01] or extra module card for [R9.99], and deduplicates DS1
+  assert.equal(merged[0].ues.length, 1);
+  assert.equal(merged[0].ues[0].code, 'UE-INF1001L');
+  assert.equal(merged[0].ues[0].grades.length, 1);
 });
 
 test('gradeCalculator computes BUT semester & APC competencies accurately', () => {
