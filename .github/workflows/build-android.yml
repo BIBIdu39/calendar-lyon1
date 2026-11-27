@@ -13,6 +13,8 @@ on:
 jobs:
   build-android:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
 
     steps:
       - name: Checkout repository
@@ -87,3 +89,10 @@ jobs:
         with:
           name: LaDouapp-APK
           path: LaDouapp.apk
+
+      - name: Publish GitHub Release APK on version tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: LaDouapp.apk
+          generate_release_notes: true

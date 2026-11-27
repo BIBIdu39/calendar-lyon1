@@ -16,6 +16,7 @@ export interface UE {
   code: string;
   teachers: string[];
   grades: Grade[];
+  hasAbsenceSection?: boolean;
 }
 
 export interface Semester {
@@ -101,6 +102,7 @@ export interface NotesDisplaySettings {
   showAllFilter: boolean;
   showWaitingFilter: boolean;
   showEmptyFilter: boolean;
+  showAbsenceSections: boolean;
   showAveragesTab: boolean;
   hidePendingInAverages: boolean;
   subjectSortOption: SubjectSortOption;
@@ -115,6 +117,7 @@ export const DEFAULT_NOTES_SETTINGS: NotesDisplaySettings = {
   showAllFilter: false,
   showWaitingFilter: false,
   showEmptyFilter: false,
+  showAbsenceSections: false,
   showAveragesTab: false,
   hidePendingInAverages: true,
   subjectSortOption: 'default',

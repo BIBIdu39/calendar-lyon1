@@ -65,6 +65,10 @@ class SecureVault(private val context: Context) {
         get() = prefs.getString(KEY_STUDENT_GROUP, "") ?: ""
         set(value) = edit { putString(KEY_STUDENT_GROUP, value) }
 
+    var studentFormation: String
+        get() = prefs.getString(KEY_STUDENT_FORMATION, "") ?: ""
+        set(value) = edit { putString(KEY_STUDENT_FORMATION, value) }
+
     var adeEtag: String?
         get() = prefs.getString(KEY_ADE_ETAG, null)
         set(value) = edit { putStringOrRemove(KEY_ADE_ETAG, value) }
@@ -199,6 +203,7 @@ class SecureVault(private val context: Context) {
         private const val KEY_AUTH_MODE = "auth_mode"
         private const val KEY_STUDENT_NAME = "student_display_name"
         private const val KEY_STUDENT_GROUP = "student_group"
+        private const val KEY_STUDENT_FORMATION = "student_formation"
         private const val KEY_ADE_ETAG = "ade_etag"
         private const val KEY_ADE_LAST_MODIFIED = "ade_last_modified"
         private const val KEY_TOMUSS_ETAG = "tomuss_etag"

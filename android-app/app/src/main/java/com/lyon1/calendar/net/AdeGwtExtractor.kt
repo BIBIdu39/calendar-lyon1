@@ -11,23 +11,36 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
+import org.json.JSONObject
 import java.net.URLEncoder
+import java.text.Normalizer
 import java.util.Calendar
 import java.util.Locale
 import java.util.concurrent.TimeUnit
+
+data class TomussStudentProfile(
+    val groups: List<String> = emptyList(),
+    val formation: String? = null,
+    val departmentKeywords: List<String> = emptyList(),
+    val semesterHint: String? = null,
+    val ueCodes: List<String> = emptyList(),
+    val teacherSurnames: List<String> = emptyList()
+)
 
 data class AdeDiscoveryResult(
     val icsUrl: String,
     val icsContent: String,
     val projectId: String,
     val resourceId: String,
-    val source: String = "linked"
+    val source: String = "linked",
+    val detectedGroup: String? = null,
+    val detectedFormation: String? = null
 )
 
 /**
  * Native Kotlin port of the Lyon 1 ADE Direct Planning GWT-RPC discovery protocol
- * (mirroring api/lyon1-core.js) so the student's anonymous_cal.jsp URL is extracted
- * purely on-device during the disposable CAS session without any external backend.
+ * with structured Tomuss profile extraction (group, class/department, UE codes, teachers)
+ * to match and verify the student's timetable automatically without manual ADE UI interaction.
  */
 object AdeGwtExtractor {
 
@@ -75,10 +88,6 @@ object AdeGwtExtractor {
         val score: Int
     )
 
-    /**
-     * Path-aware, deduplicating CookieJar matching api/lyon1-core.js RFC 6265 headerFor behavior
-     * so TGC/JSESSIONID cookies on different paths never send duplicates.
-     */
     private class EphemeralCookieJar : CookieJar {
         private val store = mutableListOf<Cookie>()
 
@@ -115,7 +124,9 @@ object AdeGwtExtractor {
             }
         }
 
-        fun hasCookie(name: String): Boolean = store.any { it.name == name }
+        fun hasCasSessionCookie(): Boolean = store.any {
+            it.domain.equals("cas.univ-lyon1.fr", ignoreCase = true) && it.value.isNotBlank()
+        }
 
         override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
             if (!DomainPolicy.isAllowedLyon1Host(url.host)) return
@@ -151,6 +162,13 @@ object AdeGwtExtractor {
         return out.toString()
     }
 
+    private fun normalizeAsciiUpper(text: String): String {
+        val decomposed = Normalizer.normalize(text, Normalizer.Form.NFD)
+        return decomposed
+            .replace(Regex("\\p{InCombiningDiacriticalMarks}+"), "")
+            .uppercase(Locale.US)
+    }
+
     private fun getAcademicDateBounds(): Pair<String, String> {
         val cal = Calendar.getInstance()
         val year = if (cal.get(Calendar.MONTH) >= Calendar.AUGUST) {
@@ -175,12 +193,238 @@ object AdeGwtExtractor {
     }
 
     /**
-     * Extract candidate student group tokens from Tomuss HTML so ADE search can locate
-     * group timetables when individual student accounts have no direct linked resource ID.
+     * Parses Tomuss display_update JSON to accurately extract student group(s),
+     * department/class formation, semester, UE codes, and teacher surnames.
+     */
+    fun extractStudentProfileFromTomussHtml(html: String?): TomussStudentProfile {
+        if (html.isNullOrBlank()) return TomussStudentProfile()
+
+        val groupCounts = LinkedHashMap<String, Int>()
+        val ueCodes = LinkedHashSet<String>()
+        val teacherSurnames = LinkedHashSet<String>()
+        val tableTitles = ArrayList<String>()
+        val semesterNames = ArrayList<String>()
+
+        val displayMatch = Regex(
+            """display_update\(([\s\S]*?),\s*["']Top["']""",
+            RegexOption.IGNORE_CASE
+        ).find(html)
+
+        if (displayMatch != null) {
+            var rawJson = displayMatch.groupValues[1]
+            rawJson = Regex("""(?:\\x[0-9A-Fa-f]{2})+""").replace(rawJson) { m ->
+                try {
+                    val hexSeq = m.value
+                    val bytes = ByteArray(hexSeq.length / 4)
+                    for (k in bytes.indices) {
+                        val h = hexSeq.substring(k * 4 + 2, k * 4 + 4)
+                        bytes[k] = h.toInt(16).toByte()
+                    }
+                    String(bytes, Charsets.UTF_8)
+                } catch (_: Exception) {
+                    m.value
+                }
+            }
+            rawJson = rawJson
+                .replace(Regex("\\bNaN\\b"), "null")
+                .replace(Regex("\\bundefined\\b"), "null")
+
+            try {
+                val root = JSONArray(rawJson)
+                for (i in 0 until root.length()) {
+                    val item = root.optJSONArray(i) ?: continue
+                    val section = item.optString(0, "")
+                    if (section == "Semesters") {
+                        val semObj = item.optJSONObject(1) ?: continue
+                        val keys = semObj.keys()
+                        while (keys.hasNext()) {
+                            val semName = keys.next()
+                            val path = semObj.optString(semName, "")
+                            if (path == "/" || path.isEmpty() || path == "/current") {
+                                semesterNames.add(0, semName)
+                            } else {
+                                semesterNames.add(semName)
+                            }
+                        }
+                    } else if (section == "Grades") {
+                        val outer = item.optJSONArray(1) ?: continue
+                        val rawUes = outer.optJSONArray(0) ?: continue
+                        for (uIdx in 0 until rawUes.length()) {
+                            val rawUe = rawUes.optJSONObject(uIdx) ?: continue
+                            val ueCode = rawUe.optString("ue", "").trim().uppercase(Locale.US)
+                            val title = rawUe.optString("table_title", "").trim()
+                            if (ueCode.isNotEmpty() && ueCode != "TOMUSS") ueCodes.add(ueCode)
+                            if (title.isNotEmpty() && !title.equals("Tomuss", ignoreCase = true)) {
+                                tableTitles.add(title)
+                            }
+
+                            val masters = rawUe.optJSONArray("masters")
+                            if (masters != null) {
+                                for (mIdx in 0 until masters.length()) {
+                                    val entry = masters.opt(mIdx)
+                                    val full = when (entry) {
+                                        is JSONArray -> {
+                                            val first = entry.optString(0, "")
+                                            val last = entry.optString(1, "")
+                                            "$first $last".trim()
+                                        }
+                                        else -> entry?.toString()?.trim() ?: ""
+                                    }
+                                    val tokens = full.split(Regex("\\s+")).filter { it.length >= 3 }
+                                    tokens.lastOrNull()?.let { surname ->
+                                        teacherSurnames.add(normalizeAsciiUpper(surname))
+                                    }
+                                    tokens.firstOrNull()?.let { first ->
+                                        if (first == first.uppercase(Locale.US) && first.length >= 3) {
+                                            teacherSurnames.add(normalizeAsciiUpper(first))
+                                        }
+                                    }
+                                }
+                            }
+
+                            val columns = rawUe.optJSONArray("columns") ?: continue
+                            val line = rawUe.optJSONArray("line") ?: continue
+                            for (cIdx in 0 until columns.length()) {
+                                val col = columns.optJSONObject(cIdx) ?: continue
+                                val colType = col.optString("type", "").trim().lowercase(Locale.US)
+                                val colTitle = col.optString("title", "").trim()
+                                val colId = col.optString("the_id", "").trim()
+
+                                val isGradeType = colType in setOf(
+                                    "note", "moy", "cow", "max", "min", "ue_grade",
+                                    "normalize", "somme", "sum", "bonus", "malus",
+                                    "score", "pts", "points", "grade", "eval", "ratt"
+                                )
+                                val isGroupCol = !isGradeType && (
+                                    colType == "group" || colType == "groupe" ||
+                                        Regex(
+                                            """^(groupe|group|groupe\s*td|groupe\s*tp|sous[-_\s]?groupe|demi[-_\s]?groupe|td|tp|classe|parcours|section)$""",
+                                            RegexOption.IGNORE_CASE
+                                        ).matches(colTitle) ||
+                                        Regex("""group|groupe""", RegexOption.IGNORE_CASE).containsMatchIn(colId)
+                                    )
+                                if (!isGroupCol || cIdx >= line.length()) continue
+
+                                val cell = line.opt(cIdx)
+                                val rawVal = if (cell is JSONArray) {
+                                    if (cell.length() > 0) cell.opt(0)?.toString() ?: "" else ""
+                                } else {
+                                    cell?.toString() ?: ""
+                                }
+                                val cleanVal = rawVal.trim()
+                                if (cleanVal.isEmpty() ||
+                                    cleanVal.equals("null", ignoreCase = true) ||
+                                    cleanVal in setOf("-", "?", "aucun", "oui", "non", "true", "false")
+                                ) {
+                                    continue
+                                }
+                                if (Regex("^\\d{6,}$").matches(cleanVal)) continue
+
+                                for (part in cleanVal.split(Regex("[,;/]"))) {
+                                    val token = part.trim()
+                                    if (token.length in 2..20 && !Regex("^\\d+$").matches(token)) {
+                                        groupCounts[token] = (groupCounts[token] ?: 0) + 1
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+                // Fallback to regex extraction below
+            }
+        }
+
+        val sortedGroups = groupCounts.entries
+            .sortedWith(
+                compareByDescending<Map.Entry<String, Int>> { it.value }
+                    .thenByDescending { it.key.matches(Regex("^G\\d+S\\d+[A-Z]$", RegexOption.IGNORE_CASE)) }
+                    .thenByDescending { it.key.matches(Regex("^G\\d+S\\d+$", RegexOption.IGNORE_CASE)) }
+                    .thenByDescending { it.key.length }
+            )
+            .map { it.key }
+            .toMutableList()
+
+        if (sortedGroups.isEmpty()) {
+            sortedGroups.addAll(extractTomussGroupsFromHtml(html))
+        }
+
+        val ueList = ueCodes.toList()
+        val combinedText = normalizeAsciiUpper((ueList + tableTitles + semesterNames).joinToString(" "))
+
+        val semMatch = Regex("""\b[RS]([1-6])\.\d{2}""").find(combinedText)
+            ?: Regex("""SEMESTRE\s*([1-6])\b""").find(combinedText)
+            ?: Regex("""\bS([1-6])\b""").find(combinedText)
+            ?: Regex("""G\d+S([1-6])""").find(sortedGroups.joinToString(" ").uppercase(Locale.US))
+        val semesterHint = semMatch?.groupValues?.getOrNull(1)?.let { "S$it" }
+        val butYear = when (semesterHint) {
+            "S1", "S2" -> "BUT1"
+            "S3", "S4" -> "BUT2"
+            "S5", "S6" -> "BUT3"
+            else -> null
+        }
+
+        val deptPair: Pair<String?, List<String>> = when {
+            ueList.any { it.startsWith("LIF") } ->
+                Pair("Licence Informatique — Lyon 1", listOf("LICENCE", "INFO", "LIF"))
+            Regex("""ALGO|INIT.*DEV|INTERFACES?\s+WEB|BASES?\s+DE\s+DONN|ARCHITECTURES?\s+SYSTEME|QUALITE.*DEV|AUTOMATES|GRAPHES""")
+                .containsMatchIn(combinedText) ->
+                Pair("IUT Lyon 1 · BUT Informatique", listOfNotNull("INFO", "INFORMATIQUE", butYear, semesterHint, "IUT"))
+            Regex("""GEII|ELECTROTECH|ELECTRONIQUE|AUTOMATIQUE|ENERGIE\s+ELECTR""")
+                .containsMatchIn(combinedText) ->
+                Pair("IUT Lyon 1 · BUT GEII", listOfNotNull("GEII", butYear, semesterHint, "IUT"))
+            Regex("""GMP|GENIE\s+MECA|PRODUCTIQUE|CONSTRUCTION\s+MECA""")
+                .containsMatchIn(combinedText) ->
+                Pair("IUT Lyon 1 · BUT GMP", listOfNotNull("GMP", butYear, semesterHint, "IUT"))
+            Regex("""GEA|COMPTABILITE|CONTROLE\s+DE\s+GESTION|FISCALITE""")
+                .containsMatchIn(combinedText) ->
+                Pair("IUT Lyon 1 · BUT GEA", listOfNotNull("GEA", butYear, semesterHint, "IUT"))
+            Regex("""TECHNIQUES\s+DE\s+COMMER|MARKETING|NEGOCIATION|\bTC\b""")
+                .containsMatchIn(combinedText) ->
+                Pair("IUT Lyon 1 · BUT TC", listOfNotNull("TC", butYear, semesterHint, "IUT"))
+            Regex("""CHIMIE\s+(?:GEN|ORG|ANAL|MIN)""")
+                .containsMatchIn(combinedText) ->
+                Pair("IUT Lyon 1 · BUT Chimie", listOfNotNull("CHIMIE", butYear, semesterHint, "IUT"))
+            Regex("""GENIE\s+BIOLOG|BIOCHIMIE|BIOLOGIE""")
+                .containsMatchIn(combinedText) ->
+                Pair("IUT Lyon 1 · BUT Génie Biologique", listOfNotNull("GB", "BIO", butYear, semesterHint, "IUT"))
+            Regex("""GENIE\s+CIVIL|GCCD|BATIMENT""")
+                .containsMatchIn(combinedText) ->
+                Pair("IUT Lyon 1 · BUT GCCD", listOfNotNull("GCCD", "GC", butYear, semesterHint, "IUT"))
+            Regex("""\bGIM\b|MAINTENANCE\s+INDUSTR""")
+                .containsMatchIn(combinedText) ->
+                Pair("IUT Lyon 1 · BUT GIM", listOfNotNull("GIM", butYear, semesterHint, "IUT"))
+            Regex("""MT2E|THERMIQUE|ENERGETIQUE""")
+                .containsMatchIn(combinedText) ->
+                Pair("IUT Lyon 1 · BUT MT2E", listOfNotNull("MT2E", "GTE", butYear, semesterHint, "IUT"))
+            else -> Pair(
+                semesterHint?.let { "IUT Lyon 1 ($it)" },
+                listOfNotNull(butYear, semesterHint, "IUT")
+            )
+        }
+
+        val finalFormation = if (deptPair.first != null && semesterHint != null && !deptPair.first!!.contains(semesterHint)) {
+            "${deptPair.first} ($semesterHint)"
+        } else {
+            deptPair.first
+        }
+
+        return TomussStudentProfile(
+            groups = sortedGroups.take(8),
+            formation = finalFormation,
+            departmentKeywords = deptPair.second,
+            semesterHint = semesterHint,
+            ueCodes = ueList.take(20),
+            teacherSurnames = teacherSurnames.take(15)
+        )
+    }
+
+    /**
+     * Regex fallback to extract group tokens from HTML if display_update had no group columns.
      */
     fun extractTomussGroupsFromHtml(html: String?): List<String> {
         if (html.isNullOrBlank()) return emptyList()
-        val matches = Regex("""\b(G\d+S\d+[A-Z]?|G\d+[A-Z]|TP[A-Z0-9]{1,3}|TD\s*\d+)\b""")
+        return Regex("""\b(G\d+S\d+[A-Z]?|G\d+[A-Z]|TP[A-Z0-9]{1,3}|TD\s*\d+)\b""")
             .findAll(html)
             .map { it.groupValues[1].trim() }
             .distinct()
@@ -191,7 +435,6 @@ object AdeGwtExtractor {
             )
             .take(8)
             .toList()
-        return matches
     }
 
     fun discoverStudentCalendar(
@@ -200,13 +443,15 @@ object AdeGwtExtractor {
         casCookieHeader: String?,
         currentPageUrl: String?,
         currentPageHtml: String?,
-        hintGroups: List<String> = emptyList()
+        hintGroups: List<String> = emptyList(),
+        studentProfile: TomussStudentProfile? = null
     ): AdeDiscoveryResult? {
+        val profile = studentProfile ?: TomussStudentProfile(groups = hintGroups)
         val jar = EphemeralCookieJar().apply {
             seedHeader("edt.univ-lyon1.fr", "/", edtRootCookieHeader)
             seedHeader("edt.univ-lyon1.fr", "/direct", edtDirectCookieHeader)
-            // Seed CAS TGC once under /cas so CookieJar never emits duplicate Cookie names
-            seedHeader("cas.univ-lyon1.fr", "/cas", casCookieHeader)
+            // Seed all CAS cookies under "/" so /cas, /cas/, and /cas/login match cleanly once
+            seedHeader("cas.univ-lyon1.fr", "/", casCookieHeader)
         }
 
         val client = OkHttpClient.Builder()
@@ -229,7 +474,15 @@ object AdeGwtExtractor {
                 if (ics != null) {
                     val proj = Regex("projectId=(\\d+)").find(url)?.groupValues?.get(1) ?: "1"
                     val res = Regex("resources=([0-9,]+)").find(url)?.groupValues?.get(1) ?: ""
-                    return AdeDiscoveryResult(url, ics, proj, res, source = "html_hint")
+                    return AdeDiscoveryResult(
+                        icsUrl = url,
+                        icsContent = ics,
+                        projectId = proj,
+                        resourceId = res,
+                        source = "html_hint",
+                        detectedGroup = profile.groups.firstOrNull(),
+                        detectedFormation = profile.formation
+                    )
                 }
             }
         }
@@ -245,7 +498,8 @@ object AdeGwtExtractor {
                     cfg = cfg,
                     targetPageUrl = targetPage,
                     currentWebViewUrl = currentPageUrl,
-                    hintGroups = hintGroups
+                    hasEdtSession = !edtDirectCookieHeader.isNullOrBlank(),
+                    profile = profile
                 )
                 if (discovery != null) return discovery
             } catch (e: Exception) {
@@ -255,7 +509,7 @@ object AdeGwtExtractor {
 
         // Fallback: check /portal/index.html via CAS-authenticated redirects
         try {
-            val portalEntry = if (jar.hasCookie("TGC")) buildCasServiceUrl(EDT_PORTAL_URL) else EDT_PORTAL_URL
+            val portalEntry = if (jar.hasCasSessionCookie()) buildCasServiceUrl(EDT_PORTAL_URL) else EDT_PORTAL_URL
             val portalRes = fetchWithRedirects(client, jar, portalEntry)
             if (portalRes != null && !portalRes.finalUrl.contains("cas.univ-lyon1.fr")) {
                 val html = portalRes.body
@@ -269,7 +523,15 @@ object AdeGwtExtractor {
                     if (ics != null) {
                         val proj = Regex("projectId=(\\d+)").find(url)?.groupValues?.get(1) ?: "1"
                         val res = Regex("resources=([0-9,]+)").find(url)?.groupValues?.get(1) ?: ""
-                        return AdeDiscoveryResult(url, ics, proj, res, source = "portal")
+                        return AdeDiscoveryResult(
+                            icsUrl = url,
+                            icsContent = ics,
+                            projectId = proj,
+                            resourceId = res,
+                            source = "portal",
+                            detectedGroup = profile.groups.firstOrNull(),
+                            detectedFormation = profile.formation
+                        )
                     }
                 }
                 val resMatch = Regex("resources=([0-9,]+)").find(html)?.groupValues?.get(1)
@@ -278,7 +540,15 @@ object AdeGwtExtractor {
                     val url = buildAdeIcsUrl(resMatch, proj)
                     val ics = fetchIcsWithFallback(client, jar, url, requireEvents = true)
                     if (ics != null) {
-                        return AdeDiscoveryResult(url, ics, proj, resMatch, source = "portal")
+                        return AdeDiscoveryResult(
+                            icsUrl = url,
+                            icsContent = ics,
+                            projectId = proj,
+                            resourceId = resMatch,
+                            source = "portal",
+                            detectedGroup = profile.groups.firstOrNull(),
+                            detectedFormation = profile.formation
+                        )
                     }
                 }
             }
@@ -294,10 +564,10 @@ object AdeGwtExtractor {
         cfg: GwtConfig,
         targetPageUrl: String,
         currentWebViewUrl: String?,
-        hintGroups: List<String>
+        hasEdtSession: Boolean,
+        profile: TomussStudentProfile
     ): AdeDiscoveryResult? {
-        // Always mint a fresh CAS service ticket when TGC is present so we preserve ?ticket=ST-... in hops
-        val initialEntryUrl = if (jar.hasCookie("TGC")) {
+        val initialEntryUrl = if (!hasEdtSession && jar.hasCasSessionCookie()) {
             buildCasServiceUrl(targetPageUrl)
         } else {
             targetPageUrl
@@ -305,11 +575,11 @@ object AdeGwtExtractor {
         var pageRes = fetchWithRedirects(client, jar, initialEntryUrl) ?: return null
         if (pageRes.finalUrl.contains("cas.univ-lyon1.fr/cas/login")) return null
 
-        var ticket = extractTicket(pageRes) ?: extractTicketFromUrl(currentWebViewUrl)
+        var ticket = extractTicket(pageRes)
         var clientIdToken = encodeGwtLong(System.currentTimeMillis())
         var isSso = checkIsSsoConnected(client, jar, cfg, clientIdToken, pageRes.finalUrl)
 
-        if (!isSso && ticket == null && jar.hasCookie("TGC")) {
+        if (!isSso && ticket == null && jar.hasCasSessionCookie()) {
             jar.clearPath("edt.univ-lyon1.fr", "/direct")
             val refreshed = fetchWithRedirects(client, jar, buildCasServiceUrl(targetPageUrl))
             if (refreshed != null && !refreshed.finalUrl.contains("cas.univ-lyon1.fr/cas/login")) {
@@ -318,6 +588,9 @@ object AdeGwtExtractor {
                 clientIdToken = encodeGwtLong(System.currentTimeMillis() + 1)
                 isSso = checkIsSsoConnected(client, jar, cfg, clientIdToken, pageRes.finalUrl)
             }
+        }
+        if (ticket == null) {
+            ticket = extractTicketFromUrl(currentWebViewUrl)
         }
 
         val finalUrl = pageRes.finalUrl
@@ -401,7 +674,7 @@ object AdeGwtExtractor {
         for (projectId in triedProjects) {
             callLoadProject(client, jar, cfg, clientIdToken, projectId, finalUrl)
 
-            // Strategy A: Student's own linked resource ID (requires real VEVENTs!)
+            // Strategy A: Student's own linked resource ID (verified with real VEVENTs!)
             val linkedPayload = listOf(
                 "7", "0", "5",
                 EDT_GWT_BASE,
@@ -426,13 +699,15 @@ object AdeGwtExtractor {
                         icsContent = icsContent,
                         projectId = projectId,
                         resourceId = resourceId,
-                        source = "linked"
+                        source = "linked",
+                        detectedGroup = profile.groups.firstOrNull(),
+                        detectedFormation = profile.formation
                     )
                 }
             }
 
-            // Strategy B: Search student's Tomuss groups (e.g., G1S1B, G1S2B) in Trainees folder (-1)
-            if (hintGroups.isNotEmpty()) {
+            // Strategy B: Search student's Tomuss groups & verify ICS content against student's UEs & teachers
+            if (profile.groups.isNotEmpty()) {
                 val groupResult = searchGroupScheduleInProject(
                     client = client,
                     jar = jar,
@@ -440,13 +715,29 @@ object AdeGwtExtractor {
                     clientIdToken = clientIdToken,
                     projectId = projectId,
                     referer = finalUrl,
-                    hintGroups = hintGroups
+                    profile = profile
                 )
                 if (groupResult != null) return groupResult
             }
         }
 
         return null
+    }
+
+    private fun buildExpandedGroupQueries(groups: List<String>): List<String> {
+        val queries = LinkedHashSet<String>()
+        for (raw in groups.take(5)) {
+            val g = raw.trim()
+            if (g.isEmpty()) continue
+            queries.add(g)
+            // e.g. G1S1B -> also try parent G1S1 and spaced G1 S1 B
+            val m = Regex("^(G\\d+S\\d+)([A-Z])$", RegexOption.IGNORE_CASE).find(g)
+            if (m != null) {
+                queries.add(m.groupValues[1])
+                queries.add("${m.groupValues[1].replace("S", " S")} ${m.groupValues[2]}")
+            }
+        }
+        return queries.take(8)
     }
 
     private fun searchGroupScheduleInProject(
@@ -456,10 +747,14 @@ object AdeGwtExtractor {
         clientIdToken: String,
         projectId: String,
         referer: String,
-        hintGroups: List<String>
+        profile: TomussStudentProfile
     ): AdeDiscoveryResult? {
-        for (groupName in hintGroups.take(4)) {
-            val searchStr = buildAdeSearchString(groupName)
+        val searchQueries = buildExpandedGroupQueries(profile.groups)
+        var bestResult: AdeDiscoveryResult? = null
+        var bestMatchScore = Int.MIN_VALUE
+
+        for (groupQuery in searchQueries) {
+            val searchStr = buildAdeSearchString(groupQuery)
             val payload = listOf(
                 "7", "0", "7",
                 EDT_GWT_BASE,
@@ -476,22 +771,63 @@ object AdeGwtExtractor {
 
             val raw = callGwtRpc(client, jar, cfg, "DirectPlanningServiceProxy", payload, referer) ?: continue
             val parsed = parseGwtResponse(raw) ?: continue
-            val candidates = extractTraineeCandidatesFromSearch(parsed, groupName)
-            for (cand in candidates.take(4)) {
+            val candidates = extractTraineeCandidatesFromSearch(parsed, groupQuery, profile)
+
+            for (cand in candidates.take(8)) {
                 val icsUrl = buildAdeIcsUrl(cand.id, projectId)
-                val ics = fetchIcsWithFallback(client, jar, icsUrl, requireEvents = true)
-                if (ics != null) {
-                    return AdeDiscoveryResult(
+                val ics = fetchIcsWithFallback(client, jar, icsUrl, requireEvents = true) ?: continue
+                val matchScore = scoreIcsMatch(ics, cand, profile, groupQuery)
+                if (matchScore > bestMatchScore) {
+                    bestMatchScore = matchScore
+                    bestResult = AdeDiscoveryResult(
                         icsUrl = icsUrl,
                         icsContent = ics,
                         projectId = projectId,
                         resourceId = cand.id,
-                        source = "group_search"
+                        source = "group_search",
+                        detectedGroup = profile.groups.firstOrNull() ?: groupQuery,
+                        detectedFormation = profile.formation
                     )
                 }
+                // Strong match (UE codes / teachers / group confirmed in ICS)
+                if (matchScore >= 70) return bestResult
             }
         }
-        return null
+        return bestResult
+    }
+
+    private fun scoreIcsMatch(
+        icsContent: String,
+        cand: ResourceCandidate,
+        profile: TomussStudentProfile,
+        groupQuery: String
+    ): Int {
+        var score = 5 + (cand.score / 20)
+        val normIcs = normalizeAsciiUpper(icsContent)
+
+        var ueMatches = 0
+        for (code in profile.ueCodes) {
+            if (code.length >= 4 && normIcs.contains(normalizeAsciiUpper(code))) {
+                ueMatches++
+                if (ueMatches >= 4) break
+            }
+        }
+        score += ueMatches * 35
+
+        var teacherMatches = 0
+        for (surname in profile.teacherSurnames) {
+            if (surname.length >= 3 && normIcs.contains(surname)) {
+                teacherMatches++
+                if (teacherMatches >= 4) break
+            }
+        }
+        score += teacherMatches * 15
+
+        val primaryGroup = profile.groups.firstOrNull() ?: groupQuery
+        if (primaryGroup.isNotBlank() && normIcs.contains(normalizeAsciiUpper(primaryGroup))) {
+            score += 30
+        }
+        return score
     }
 
     private fun buildAdeSearchString(query: String): String {
@@ -591,9 +927,13 @@ object AdeGwtExtractor {
         return AdeFolder(id, name, cat, leaves, subfolders)
     }
 
-    private fun extractTraineeCandidatesFromSearch(parsed: GwtParsed, queryGroup: String): List<ResourceCandidate> {
+    private fun extractTraineeCandidatesFromSearch(
+        parsed: GwtParsed,
+        queryGroup: String,
+        profile: TomussStudentProfile
+    ): List<ResourceCandidate> {
         val out = LinkedHashMap<String, ResourceCandidate>()
-        val targetNorm = queryGroup.trim().uppercase(Locale.US)
+        val targetNorm = normalizeAsciiUpper(queryGroup.trim())
 
         fun upsert(id: Int, name: String, score: Int) {
             if (id <= 100) return
@@ -604,7 +944,7 @@ object AdeGwtExtractor {
             }
         }
 
-        fun walk(node: AdeFolder, rootBucket: Int) {
+        fun walk(node: AdeFolder, rootBucket: Int, ancestors: List<String>) {
             val bucket = when (node.id) {
                 -1, -2, -3 -> node.id
                 else -> rootBucket
@@ -612,18 +952,33 @@ object AdeGwtExtractor {
             // Exclude Instructors (-2) and Classrooms (-3)
             if (bucket == -2 || bucket == -3) return
 
+            val nextAncestors = if (node.name.isNotBlank()) ancestors + node.name else ancestors
+            val ancestorNorm = normalizeAsciiUpper(nextAncestors.joinToString(" "))
+            var pathBonus = 0
+            for (kw in profile.departmentKeywords) {
+                if (kw.isNotBlank() && ancestorNorm.contains(normalizeAsciiUpper(kw))) {
+                    pathBonus += 40
+                }
+            }
+            if (!profile.semesterHint.isNullOrBlank() &&
+                ancestorNorm.contains(normalizeAsciiUpper(profile.semesterHint))
+            ) {
+                pathBonus += 25
+            }
+
             for (leaf in node.leaves) {
                 val lid = leaf.id ?: continue
                 if (lid <= 100) continue
-                val leafName = leaf.name.uppercase(Locale.US)
-                var score = if (bucket == -1) 150 else 50
-                if (leafName == targetNorm) score += 120
+                val leafName = normalizeAsciiUpper(leaf.name)
+                var score = (if (bucket == -1) 160 else 50) + pathBonus
+                if (leafName == targetNorm) score += 140
+                else if (Regex("\\b${Regex.escape(targetNorm)}\\b").containsMatchIn(leafName)) score += 100
                 else if (leafName.contains(targetNorm)) score += 70
                 else if (leafName.isEmpty()) score += 40
                 upsert(lid, leaf.name, score)
             }
             for (sub in node.subfolders) {
-                walk(sub, bucket)
+                walk(sub, bucket, nextAncestors)
             }
         }
 
@@ -631,7 +986,7 @@ object AdeGwtExtractor {
             if (!raw.startsWith("{")) continue
             val folder = parseAdeSearchResultFolder(raw)
             if (folder != null) {
-                walk(folder, 0)
+                walk(folder, 0, emptyList())
             }
         }
 
@@ -964,8 +1319,7 @@ object AdeGwtExtractor {
                         if (loc.isNullOrBlank()) {
                             terminalResult = RedirectPageResult(currentUrl, "", hops)
                         } else {
-                            val resolved = resp.request.url.resolve(loc)?.toString()
-                            nextUrl = resolved
+                            nextUrl = resp.request.url.resolve(loc)?.toString()
                         }
                     } else {
                         val body = resp.body?.string() ?: ""

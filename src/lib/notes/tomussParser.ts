@@ -16,6 +16,14 @@ const NON_GRADE_COLUMN_TYPES = new Set([
   'repartiteur', 'répartiteur', 'personnes', 'inscription', 'validation'
 ]);
 
+const ABSENCE_COLUMN_TYPES = new Set(['abst', 'absent', 'prst', 'presence', 'présence']);
+
+const ABSENCE_TITLE_REGEX =
+  /\b(absen[ct]e?s?|abs|abj|abi|assiduit[eé]|pr[eé]sence?s?|injustifi[eé]e?s?|justifi[eé]e?s?|retard?s?)\b/i;
+
+const SPORT_OR_ABSENCE_UE_REGEX =
+  /\b(suaps|sport|handball|football|basket|volley|badminton|tennis|natation|escalade|musculation|fitness|athl[eé]tisme|rugby|danse|boxe|judo|yoga|pilates|absen[ct]e?s?|assiduit[eé])\b/i;
+
 const ADMIN_COLUMN_EXACT_REGEX =
   /^(nom|pr[eé]nom|surname|first[_\s-]?name|last[_\s-]?name|num[eé]ro\s*[eé]tudiant|etu|id_etu|ine|login|mail|email|courriel|groupe|group|groupe\s*td|groupe\s*tp|sous[-_\s]?groupe|demi[-_\s]?groupe|parcours|cursus|photo|image|statut|tiers[-_\s]?temps|am[eé]nagement|commentaire|remarque|observation|inscription|pr[eé]sence|appel|signature|contrat)$/i;
 
@@ -25,6 +33,34 @@ export class SessionExpiredError extends Error {
     this.name = 'SessionExpiredError';
     Object.setPrototypeOf(this, SessionExpiredError.prototype);
   }
+}
+
+export function isTomussPlaceholderUe(ue: Pick<UE, 'id' | 'code' | 'name'>): boolean {
+  const id = (ue.id || '').trim();
+  const code = (ue.code || '').trim();
+  const name = (ue.name || '').trim();
+  return (
+    id === '__UNMATCHED__' ||
+    /^tomuss$/i.test(id) ||
+    /^tomuss$/i.test(code) ||
+    /^tomuss$/i.test(name)
+  );
+}
+
+export function isAbsenceOrAttendanceUe(ue: UE): boolean {
+  if (ue.hasAbsenceSection === true) return true;
+  const code = (ue.code || '').trim();
+  const name = (ue.name || '').trim();
+  const isCoreButResource = /^[RS]\d\.\d{2}/i.test(code);
+  const grades = ue.grades || [];
+  const absenceGradesCount = grades.filter((g) => ABSENCE_TITLE_REGEX.test(g.title || '')).length;
+
+  if (grades.length > 0 && absenceGradesCount === grades.length) return true;
+  if (absenceGradesCount > 0 && !isCoreButResource) return true;
+  if ((SPORT_OR_ABSENCE_UE_REGEX.test(name) || SPORT_OR_ABSENCE_UE_REGEX.test(code)) && !isCoreButResource) {
+    return true;
+  }
+  return false;
 }
 
 export function normalizeSemesterUrl(rawPath: string): string {
@@ -101,6 +137,15 @@ export function parseTomussHtml(html: string): Semester[] {
         ? rawUe.masters.map((m: any) => (Array.isArray(m) ? `${m[0]} ${m[1]}`.trim() : String(m)))
         : [];
 
+      const ueCode = String(rawUe.ue || '');
+      const ueName = String(rawUe.table_title || rawUe.ue || 'Matière');
+      const ueId = ueCode || `ue_${uesList.length}`;
+
+      if (isTomussPlaceholderUe({ id: ueId, code: ueCode, name: ueName })) {
+        continue;
+      }
+
+      let rawHasAbsenceCol = false;
       const grades: Grade[] = [];
       columns.forEach((col: any, idx: number) => {
         if (!col || typeof col !== 'object') return;
@@ -108,6 +153,14 @@ export function parseTomussHtml(html: string): Semester[] {
         const type = String(col.type || '').trim().toLowerCase();
         const title = String(col.title || '').trim();
         const colId = String(col.the_id || '').trim();
+
+        if (
+          ABSENCE_COLUMN_TYPES.has(type) ||
+          ABSENCE_TITLE_REGEX.test(title) ||
+          ABSENCE_TITLE_REGEX.test(colId)
+        ) {
+          rawHasAbsenceCol = true;
+        }
 
         if (NON_GRADE_COLUMN_TYPES.has(type)) return;
         const isAdminCol =
@@ -191,13 +244,29 @@ export function parseTomussHtml(html: string): Semester[] {
         }
       });
 
-      uesList.push({
-        id: rawUe.ue || `ue_${uesList.length}`,
-        code: rawUe.ue || '',
-        name: rawUe.table_title || rawUe.ue || 'Matière',
+      const isCoreButResource = /^[RS]\d\.\d{2}/i.test(ueCode.trim());
+      const isSportOrAbsenceName =
+        SPORT_OR_ABSENCE_UE_REGEX.test(ueName) || SPORT_OR_ABSENCE_UE_REGEX.test(ueCode);
+      const candidateUe: UE = {
+        id: ueId,
+        code: ueCode,
+        name: ueName,
         teachers: masters,
         grades
-      });
+      };
+      const hasAbsenceSection =
+        (rawHasAbsenceCol &&
+          !isCoreButResource &&
+          (grades.length === 0 ||
+            grades.every((g) => ABSENCE_TITLE_REGEX.test(g.title)) ||
+            isSportOrAbsenceName)) ||
+        isAbsenceOrAttendanceUe(candidateUe);
+
+      if (hasAbsenceSection) {
+        candidateUe.hasAbsenceSection = true;
+      }
+
+      uesList.push(candidateUe);
     }
   }
 
@@ -286,13 +355,17 @@ function extractScoreAndDenom(text: string): { numerator: number; denominator: n
   return null;
 }
 
-function extractUeAndTitleFromRss(rawTitle: string, rawDescription: string): {
+function extractUeAndTitleFromRss(
+  rawTitle: string,
+  rawDescription: string,
+  rawLink = ''
+): {
   ueCode: string;
   ueName: string;
   gradeTitle: string;
 } {
   let ueCode = '';
-  let ueName = 'Tomuss';
+  let ueName = '';
   let gradeTitle = rawTitle;
 
   const bracketMatch = rawTitle.match(/^\[([^\]]+)\]\s*(.+)$/);
@@ -316,13 +389,26 @@ function extractUeAndTitleFromRss(rawTitle: string, rawDescription: string): {
     ueName = descUe;
   }
 
+  if (!ueCode) {
+    const tokenMatch = `${rawTitle} ${rawDescription} ${rawLink}`.match(
+      /\b([RS]\d\.\d{2}(?:[-_]\d+)?|LIF[A-Z0-9]{2,6}|UE[A-Z0-9_-]{2,10})\b/i
+    );
+    if (tokenMatch) {
+      ueCode = tokenMatch[1].toUpperCase();
+      ueName = ueCode;
+    }
+  }
+
+  if (/^tomuss$/i.test(ueCode)) ueCode = '';
+  if (/^tomuss$/i.test(ueName)) ueName = '';
+
   // Strip trailing ": 15.5/20" from the grade title for clean display
   gradeTitle = gradeTitle
     .replace(/\s*[:=]\s*-?\d+(?:[.,]\d+)?(?:\s*\/\s*\d+(?:[.,]\d+)?)?\s*$/, '')
     .trim();
 
   return {
-    ueCode: ueCode || ueName,
+    ueCode,
     ueName,
     gradeTitle: gradeTitle || rawTitle
   };
@@ -330,7 +416,8 @@ function extractUeAndTitleFromRss(rawTitle: string, rawDescription: string): {
 
 /**
  * Defensive Tomuss RSS / Atom parser.
- * Ignores malformed entries or broken encodings without throwing.
+ * Ignores malformed entries or broken encodings without throwing,
+ * and never emits a synthetic "Tomuss" placeholder UE.
  */
 export function parseTomussRss(xml: string): Semester[] {
   if (!xml || typeof xml !== 'string') return [];
@@ -349,6 +436,7 @@ export function parseTomussRss(xml: string): Semester[] {
       const block = itemMatches[i];
       const title = extractTagValue(block, 'title');
       const description = extractTagValue(block, 'description') || extractTagValue(block, 'summary');
+      const link = extractTagValue(block, 'link');
       const guid = extractTagValue(block, 'guid') || extractTagValue(block, 'id') || `rss_${i}_${title}`;
       const pubDate =
         extractTagValue(block, 'pubDate') ||
@@ -360,8 +448,8 @@ export function parseTomussRss(xml: string): Semester[] {
       const parsedScore = extractScoreAndDenom(`${title} ${description}`);
       if (!parsedScore) continue;
 
-      const { ueCode, ueName, gradeTitle } = extractUeAndTitleFromRss(title, description);
-      const ueKey = ueCode.toUpperCase();
+      const { ueCode, ueName, gradeTitle } = extractUeAndTitleFromRss(title, description, link);
+      const ueKey = ueCode ? ueCode.toUpperCase() : ueName ? ueName.toUpperCase() : '__UNMATCHED__';
 
       if (!ueMap.has(ueKey)) {
         ueMap.set(ueKey, {
@@ -407,22 +495,58 @@ export function mergeRssIntoSemesters(
   existingSemesters: Semester[],
   rssSemesters: Semester[]
 ): Semester[] {
-  if (!rssSemesters || rssSemesters.length === 0) return existingSemesters;
-  if (!existingSemesters || existingSemesters.length === 0) return rssSemesters;
-
-  const base = existingSemesters.map((s) => ({
+  const cleanExisting = (existingSemesters || []).map((s) => ({
     ...s,
-    ues: s.ues.map((u) => ({ ...u, grades: [...u.grades] }))
+    ues: (s.ues || [])
+      .filter((u) => !isTomussPlaceholderUe(u))
+      .map((u) => ({ ...u, grades: [...u.grades] }))
   }));
 
-  const currentSem = base[0];
+  if (!rssSemesters || rssSemesters.length === 0) return cleanExisting;
+
+  if (cleanExisting.length === 0) {
+    const filteredRssUes = (rssSemesters[0]?.ues || []).filter((u) => !isTomussPlaceholderUe(u));
+    if (filteredRssUes.length === 0) return [];
+    return [
+      {
+        ...rssSemesters[0],
+        ues: filteredRssUes
+      }
+    ];
+  }
+
+  const currentSem = cleanExisting[0];
   const rssUes = rssSemesters[0]?.ues || [];
 
   for (const rUe of rssUes) {
+    if (isTomussPlaceholderUe(rUe)) {
+      // Only update matching grade titles inside already-known subjects; never create a "Tomuss" section
+      for (const rGrade of rUe.grades) {
+        const needle = rGrade.title.trim().toLowerCase();
+        if (!needle) continue;
+        for (const existingUe of currentSem.ues) {
+          const existingIdx = existingUe.grades.findIndex(
+            (g) =>
+              g.id === rGrade.id ||
+              g.title.trim().toLowerCase() === needle
+          );
+          if (existingIdx >= 0) {
+            existingUe.grades[existingIdx] = {
+              ...existingUe.grades[existingIdx],
+              value: rGrade.value,
+              numerator: rGrade.numerator,
+              denominator: rGrade.denominator
+            };
+          }
+        }
+      }
+      continue;
+    }
+
     const targetUe = currentSem.ues.find(
       (u) =>
         (u.code && rUe.code && u.code.toLowerCase() === rUe.code.toLowerCase()) ||
-        u.name.toLowerCase() === rUe.name.toLowerCase()
+        (u.name && rUe.name && u.name.toLowerCase() === rUe.name.toLowerCase())
     );
     if (!targetUe) {
       currentSem.ues.push(rUe);
@@ -447,7 +571,8 @@ export function mergeRssIntoSemesters(
     }
   }
 
-  return base;
+  currentSem.ues = currentSem.ues.filter((u) => !isTomussPlaceholderUe(u));
+  return cleanExisting;
 }
 
 export function countScoredGrades(semesters?: Semester[] | null): number {

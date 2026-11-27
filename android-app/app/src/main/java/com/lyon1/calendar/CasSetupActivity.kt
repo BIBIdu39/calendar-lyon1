@@ -5,6 +5,8 @@ import android.app.Activity
 import android.content.Intent
 import android.graphics.Color
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
@@ -16,7 +18,9 @@ import android.webkit.WebStorage
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Button
+import android.widget.FrameLayout
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.TextView
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
@@ -25,6 +29,7 @@ import com.lyon1.calendar.mail.ImapMailClient
 import com.lyon1.calendar.net.AdeGwtExtractor
 import com.lyon1.calendar.net.FetchResult
 import com.lyon1.calendar.net.Lyon1HttpClient
+import com.lyon1.calendar.net.TomussStudentProfile
 import com.lyon1.calendar.security.DomainPolicy
 import com.lyon1.calendar.security.LocalCacheStore
 import com.lyon1.calendar.security.SafeLog
@@ -39,9 +44,9 @@ import org.json.JSONObject
 
 /**
  * Disposable hardened WebView for 1-click setup via official cas.univ-lyon1.fr.
- * - Extracts Tomuss HTML snapshot + RSS feed URL
- * - Discovers ADE iCal URL cleanly via native GWT-RPC + CAS ticket BEFORE touching ADE in WebView
- * - Falls back to authenticated ADE interactive selection + URL export capture if auto-discovery returns empty
+ * - Extracts Tomuss HTML snapshot + RSS feed URL + student profile (class/formation/group)
+ * - Automatically discovers the student's ADE timetable (GWT-RPC linked resource, group search,
+ *   and silent background WebView CAS fallback) with ZERO manual ADE interaction
  * - Optionally connects Lyon 1 IMAP mail (if EXTRA_ENABLE_MAIL == true, keeps credentials in RAM
  *   just long enough to validate IMAP/TLS and store them inside Android Keystore)
  * - Immediately purges all CAS cookies, cache, history, form data, and WebStorage.
@@ -50,13 +55,16 @@ class CasSetupActivity : AppCompatActivity() {
 
     private var webView: WebView? = null
     private lateinit var statusLabel: TextView
-    private lateinit var skipAdeBtn: Button
+    private lateinit var loadingOverlay: LinearLayout
+    private lateinit var loadingHeadline: TextView
+    private lateinit var loadingDetail: TextView
+    private val mainHandler = Handler(Looper.getMainLooper())
     private val scope = CoroutineScope(Dispatchers.Main + Job())
 
     private enum class Stage {
         TOMUSS,
         ADE_DISCOVERY,
-        ADE_INTERACTIVE,
+        ADE_SILENT_WEBVIEW,
         FINALIZING
     }
 
@@ -69,11 +77,12 @@ class CasSetupActivity : AppCompatActivity() {
 
     private var capturedTomussRss: String? = null
     private var capturedTomussHtml: Boolean = false
-    private var capturedTomussRawHtml: String? = null
+    private var detectedProfile: TomussStudentProfile = TomussStudentProfile()
     private var capturedAdeUrl: String? = null
     private var capturedAdeIcs: String? = null
+    private var silentFallbackStarted = false
     private var isFinishingSetup = false
-    private val probedAdeCandidates = HashSet<String>()
+    private var silentTimeoutRunnable: Runnable? = null
 
     private inner class CasMailConsentBridge {
         @JavascriptInterface
@@ -84,32 +93,6 @@ class CasSetupActivity : AppCompatActivity() {
             if (u.isNotEmpty() && p.isNotEmpty()) {
                 pendingMailUser = u
                 pendingMailPass = p
-            }
-        }
-    }
-
-    private inner class AdeUrlCaptureBridge {
-        @JavascriptInterface
-        fun onAdeUrlCandidate(rawUrl: String?) {
-            if (stage != Stage.ADE_INTERACTIVE || isFinishingSetup) return
-            val normalized = DomainPolicy.normalizeCalendarUrl(rawUrl)
-            if (normalized.isBlank() || !DomainPolicy.isAllowedLyon1Url(normalized)) return
-            if (!probedAdeCandidates.add(normalized)) return
-
-            scope.launch {
-                val ics = withContext(Dispatchers.IO) {
-                    when (val res = Lyon1HttpClient.fetchLyon1Feed(normalized)) {
-                        is FetchResult.Success -> {
-                            if (res.body.contains("BEGIN:VCALENDAR", ignoreCase = true)) res.body else null
-                        }
-                        else -> null
-                    }
-                }
-                if (!ics.isNullOrBlank() && !isFinishingSetup) {
-                    capturedAdeUrl = normalized
-                    capturedAdeIcs = ics
-                    finalizeAndPurge()
-                }
             }
         }
     }
@@ -145,17 +128,6 @@ class CasSetupActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
 
-        skipAdeBtn = Button(this).apply {
-            text = "Passer"
-            textSize = 12.5f
-            visibility = View.GONE
-            setOnClickListener {
-                if (!isFinishingSetup) {
-                    finalizeAndPurge()
-                }
-            }
-        }
-
         val cancelBtn = Button(this).apply {
             text = "Annuler"
             textSize = 12.5f
@@ -165,17 +137,56 @@ class CasSetupActivity : AppCompatActivity() {
         }
 
         topBar.addView(statusLabel)
-        topBar.addView(skipAdeBtn)
         topBar.addView(cancelBtn)
 
-        val wv = WebView(this).apply {
+        val contentFrame = FrameLayout(this).apply {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 0,
                 1f
             )
         }
+
+        val wv = WebView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        }
         webView = wv
+
+        loadingHeadline = TextView(this).apply {
+            text = "Détection automatique en cours…"
+            textSize = 17f
+            setTextColor(Color.parseColor("#09090B"))
+            gravity = Gravity.CENTER
+            setPadding(0, 32, 0, 12)
+        }
+
+        loadingDetail = TextView(this).apply {
+            text = "Analyse de ta classe, de ton groupe et de ton emploi du temps ADE…"
+            textSize = 13f
+            setTextColor(Color.parseColor("#52525B"))
+            gravity = Gravity.CENTER
+            setPadding(48, 0, 48, 0)
+        }
+
+        loadingOverlay = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setBackgroundColor(Color.parseColor("#F6F7F9"))
+            visibility = View.GONE
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+            addView(ProgressBar(this@CasSetupActivity))
+            addView(loadingHeadline)
+            addView(loadingDetail)
+        }
+
+        contentFrame.addView(wv)
+        contentFrame.addView(loadingOverlay)
 
         WebView.setWebContentsDebuggingEnabled(BuildConfig.DEBUG)
         wv.settings.apply {
@@ -197,7 +208,6 @@ class CasSetupActivity : AppCompatActivity() {
         if (enableMailSetup) {
             wv.addJavascriptInterface(CasMailConsentBridge(), "LaDouappCasMail")
         }
-        wv.addJavascriptInterface(AdeUrlCaptureBridge(), "LaDouappAdeCapture")
 
         CookieManager.getInstance().setAcceptCookie(true)
         CookieManager.getInstance().setAcceptThirdPartyCookies(wv, false)
@@ -223,7 +233,7 @@ class CasSetupActivity : AppCompatActivity() {
         }
 
         root.addView(topBar)
-        root.addView(wv)
+        root.addView(contentFrame)
         setContentView(root)
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
@@ -235,12 +245,22 @@ class CasSetupActivity : AppCompatActivity() {
         wv.loadUrl(TOMUSS_LOGIN_URL)
     }
 
+    private fun showLoadingOverlay(headline: String, detail: String) {
+        statusLabel.text = headline
+        loadingHeadline.text = headline
+        loadingDetail.text = detail
+        loadingOverlay.visibility = View.VISIBLE
+        webView?.visibility = View.INVISIBLE
+    }
+
     private fun handlePageFinished(wv: WebView, url: String) {
         val host = android.net.Uri.parse(url).host?.lowercase() ?: return
         if (host.contains("cas.univ-lyon1.fr")) {
-            statusLabel.text = "Connecte-toi sur le portail CAS Lyon 1…"
-            if (enableMailSetup) {
-                attachMailConsentSubmitHook(wv)
+            if (stage == Stage.TOMUSS) {
+                statusLabel.text = "Connecte-toi sur le portail CAS Lyon 1…"
+                if (enableMailSetup) {
+                    attachMailConsentSubmitHook(wv)
+                }
             }
             return
         }
@@ -248,15 +268,19 @@ class CasSetupActivity : AppCompatActivity() {
         when (stage) {
             Stage.TOMUSS -> {
                 if (host == "tomuss.univ-lyon1.fr") {
-                    statusLabel.text = "Récupération Tomuss (notes & flux RSS)…"
+                    statusLabel.text = "Récupération de tes notes et de ta classe…"
                     extractTomussAndProceed(wv)
                 }
             }
             Stage.ADE_DISCOVERY -> Unit
-            Stage.ADE_INTERACTIVE -> {
-                if (host == "edt.univ-lyon1.fr" || host == "adelb.univ-lyon1.fr") {
-                    statusLabel.text = "Sélectionne ton groupe dans ADE puis touche Exporter URL (en bas à gauche)"
-                    attachAdeExportObserver(wv)
+            Stage.ADE_SILENT_WEBVIEW -> {
+                if ((host == "edt.univ-lyon1.fr" || host == "adelb.univ-lyon1.fr") && !silentFallbackStarted) {
+                    silentFallbackStarted = true
+                    mainHandler.postDelayed({
+                        if (!isFinishingSetup && stage == Stage.ADE_SILENT_WEBVIEW) {
+                            extractFromSilentAdeWebView(wv, url)
+                        }
+                    }, 1200L)
                 }
             }
             Stage.FINALIZING -> Unit
@@ -289,49 +313,29 @@ class CasSetupActivity : AppCompatActivity() {
         wv.evaluateJavascript(js, null)
     }
 
-    private fun attachAdeExportObserver(wv: WebView) {
-        val js = """
-            (function() {
-              if (window.__ladouappAdeObserver) return;
-              window.__ladouappAdeObserver = true;
-              var re = /https?:\/\/(?:edt|adelb)\.univ-lyon1\.fr\/jsp\/custom\/modules\/plannings\/(?:anonymous_cal|direct_cal)\.jsp[^\s"'<>]+/i;
-              function emitIfMatch(val) {
-                if (!val || typeof val !== 'string') return;
-                var m = val.replace(/&amp;/g, '&').match(re);
-                if (m && window.LaDouappAdeCapture) {
-                  window.LaDouappAdeCapture.onAdeUrlCandidate(m[0]);
+    private fun collectMergedCasCookies(): String {
+        val cm = CookieManager.getInstance()
+        cm.flush()
+        val urls = listOf(
+            "https://cas.univ-lyon1.fr/cas/login",
+            "https://cas.univ-lyon1.fr/cas/",
+            "https://cas.univ-lyon1.fr/cas",
+            "https://cas.univ-lyon1.fr/"
+        )
+        val merged = LinkedHashMap<String, String>()
+        for (u in urls) {
+            val raw = cm.getCookie(u) ?: continue
+            for (part in raw.split(';')) {
+                val eq = part.indexOf('=')
+                if (eq <= 0) continue
+                val name = part.substring(0, eq).trim()
+                val value = part.substring(eq + 1).trim()
+                if (name.isNotEmpty() && value.isNotEmpty()) {
+                    merged[name] = value
                 }
-              }
-              try {
-                var origOpen = XMLHttpRequest.prototype.open;
-                XMLHttpRequest.prototype.open = function(m, u) {
-                  emitIfMatch(String(u || ''));
-                  return origOpen.apply(this, arguments);
-                };
-              } catch(e) {}
-              try {
-                if (window.fetch) {
-                  var origFetch = window.fetch;
-                  window.fetch = function(input) {
-                    var u = typeof input === 'string' ? input : (input && input.url) || '';
-                    emitIfMatch(String(u));
-                    return origFetch.apply(this, arguments);
-                  };
-                }
-              } catch(e) {}
-              setInterval(function() {
-                try {
-                  var els = document.querySelectorAll('input, textarea, a');
-                  for (var i = 0; i < els.length; i++) {
-                    var v = els[i].value || els[i].href || els[i].textContent || '';
-                    emitIfMatch(v);
-                  }
-                  if (document.body) emitIfMatch(document.body.innerText || '');
-                } catch(e) {}
-              }, 700);
-            })();
-        """.trimIndent()
-        wv.evaluateJavascript(js, null)
+            }
+        }
+        return merged.entries.joinToString("; ") { "${it.key}=${it.value}" }
     }
 
     private fun extractTomussAndProceed(wv: WebView) {
@@ -376,29 +380,37 @@ class CasSetupActivity : AppCompatActivity() {
             if (html.isNotBlank()) {
                 LocalCacheStore(this).writeTomussHtml(html)
                 capturedTomussHtml = true
-                capturedTomussRawHtml = html
+                detectedProfile = AdeGwtExtractor.extractStudentProfileFromTomussHtml(html)
+                val vault = SecureVault(this)
+                detectedProfile.groups.firstOrNull()?.let { vault.studentGroup = it }
+                detectedProfile.formation?.let { vault.studentFormation = it }
             }
             if (rss.isNotBlank() && DomainPolicy.isAllowedLyon1Url(rss)) {
                 capturedTomussRss = rss
             }
 
-            // Transition immediately to ADE_DISCOVERY WITHOUT loading ADE in the WebView yet,
-            // so the CAS service ticket stays unconsumed for AdeGwtExtractor!
             stage = Stage.ADE_DISCOVERY
-            statusLabel.text = "Récupération automatique de ton emploi du temps ADE…"
+            val summaryTag = listOfNotNull(
+                detectedProfile.formation,
+                detectedProfile.groups.firstOrNull()
+            ).joinToString(" · ")
+            showLoadingOverlay(
+                headline = "Synchronisation de ton agenda ADE…",
+                detail = if (summaryTag.isNotBlank()) {
+                    "Profil détecté : $summaryTag\nAttribution automatique de ton emploi du temps…"
+                } else {
+                    "Détection automatique de ta classe, de ton groupe et de ton emploi du temps…"
+                }
+            )
             runNativeAdeDiscovery(wv)
         }
     }
 
     private fun runNativeAdeDiscovery(wv: WebView) {
+        val casCookies = collectMergedCasCookies()
         val cm = CookieManager.getInstance()
-        cm.flush()
-        val casCookies = cm.getCookie("https://cas.univ-lyon1.fr/cas/login")
-            ?: cm.getCookie("https://cas.univ-lyon1.fr/cas/")
-            ?: cm.getCookie("https://cas.univ-lyon1.fr/")
         val edtDirectCookies = cm.getCookie("https://edt.univ-lyon1.fr/direct/index.jsp")
         val edtRootCookies = cm.getCookie("https://edt.univ-lyon1.fr/")
-        val hintGroups = AdeGwtExtractor.extractTomussGroupsFromHtml(capturedTomussRawHtml)
 
         scope.launch {
             val adeResult = withContext(Dispatchers.IO) {
@@ -408,7 +420,8 @@ class CasSetupActivity : AppCompatActivity() {
                     casCookieHeader = casCookies,
                     currentPageUrl = null,
                     currentPageHtml = null,
-                    hintGroups = hintGroups
+                    hintGroups = detectedProfile.groups,
+                    studentProfile = detectedProfile
                 )
             }
 
@@ -419,24 +432,76 @@ class CasSetupActivity : AppCompatActivity() {
                 capturedAdeIcs = adeResult.icsContent
                 finalizeAndPurge()
             } else {
-                // Fallback: open CAS-authenticated ADE Direct inside the disposable WebView
-                // so the student can pick their group & click Exporter URL once (then purged!)
-                stage = Stage.ADE_INTERACTIVE
-                skipAdeBtn.visibility = View.VISIBLE
-                statusLabel.text = "Connexion à ADE… (touche Exporter URL sur ton groupe)"
+                // Silent automatic fallback via hidden WebView CAS -> ADE session (no weird desktop ADE UI shown)
+                stage = Stage.ADE_SILENT_WEBVIEW
+                silentFallbackStarted = false
+                loadingDetail.text = "Authentification silencieuse auprès d’ADE pour finaliser ton emploi du temps…"
+
+                val timeoutTask = Runnable {
+                    if (!isFinishingSetup && stage == Stage.ADE_SILENT_WEBVIEW) {
+                        finalizeAndPurge()
+                    }
+                }
+                silentTimeoutRunnable = timeoutTask
+                mainHandler.postDelayed(timeoutTask, 10_000L)
+
                 wv.loadUrl(AdeGwtExtractor.buildCasServiceUrl(ADE_DIRECT_URL))
             }
         }
+    }
+
+    private fun extractFromSilentAdeWebView(wv: WebView, currentUrl: String) {
+        wv.evaluateJavascript("(function(){ return document.documentElement ? document.documentElement.outerHTML : ''; })();") { rawHtml ->
+            if (isFinishingSetup || stage != Stage.ADE_SILENT_WEBVIEW) return@evaluateJavascript
+            cancelSilentTimeout()
+
+            val html = parseJsString(rawHtml)
+            val cm = CookieManager.getInstance()
+            cm.flush()
+            val edtDirectCookies = cm.getCookie("https://edt.univ-lyon1.fr/direct/index.jsp")
+            val edtRootCookies = cm.getCookie("https://edt.univ-lyon1.fr/")
+            val casCookies = collectMergedCasCookies()
+
+            scope.launch {
+                val adeResult = withContext(Dispatchers.IO) {
+                    AdeGwtExtractor.discoverStudentCalendar(
+                        edtDirectCookieHeader = edtDirectCookies,
+                        edtRootCookieHeader = edtRootCookies,
+                        casCookieHeader = casCookies,
+                        currentPageUrl = currentUrl,
+                        currentPageHtml = html,
+                        hintGroups = detectedProfile.groups,
+                        studentProfile = detectedProfile
+                    )
+                }
+
+                if (!isFinishingSetup) {
+                    if (adeResult != null) {
+                        capturedAdeUrl = adeResult.icsUrl
+                        capturedAdeIcs = adeResult.icsContent
+                    }
+                    finalizeAndPurge()
+                }
+            }
+        }
+    }
+
+    private fun cancelSilentTimeout() {
+        silentTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+        silentTimeoutRunnable = null
     }
 
     private fun finalizeAndPurge() {
         if (isFinishingSetup) return
         isFinishingSetup = true
         stage = Stage.FINALIZING
-        skipAdeBtn.visibility = View.GONE
+        cancelSilentTimeout()
 
         val vault = SecureVault(this)
         vault.authMode = "cas_disposable"
+        detectedProfile.groups.firstOrNull()?.let { vault.studentGroup = it }
+        detectedProfile.formation?.let { vault.studentFormation = it }
+
         if (!capturedAdeUrl.isNullOrBlank()) {
             vault.adeIcalUrl = capturedAdeUrl
             vault.adeExpiredError = false
@@ -457,7 +522,6 @@ class CasSetupActivity : AppCompatActivity() {
         val mailPass = pendingMailPass
         pendingMailUser = null
         pendingMailPass = null
-        capturedTomussRawHtml = null
 
         scope.launch {
             var adeEventsCount = 0
@@ -502,8 +566,8 @@ class CasSetupActivity : AppCompatActivity() {
                 }
 
                 if (enableMailSetup && !mailUser.isNullOrBlank() && !mailPass.isNullOrBlank()) {
-                    statusLabel.post {
-                        statusLabel.text = "Connexion automatique à la messagerie Lyon 1…"
+                    loadingDetail.post {
+                        loadingDetail.text = "Connexion automatique à la messagerie Lyon 1…"
                     }
                     val mailOutcome = ImapMailClient.testAndSaveCredentials(
                         context = this@CasSetupActivity,
@@ -523,6 +587,8 @@ class CasSetupActivity : AppCompatActivity() {
                 put("ok", capturedAdeUrl != null || capturedTomussRss != null || capturedTomussHtml)
                 put("hasAde", !capturedAdeUrl.isNullOrBlank())
                 put("adeEventsCount", adeEventsCount)
+                detectedProfile.groups.firstOrNull()?.let { put("detectedGroup", it) }
+                detectedProfile.formation?.let { put("detectedFormation", it) }
                 put("hasTomussRss", !capturedTomussRss.isNullOrBlank())
                 put("hasTomussSnapshot", capturedTomussHtml)
                 put("mailConnected", mailConnected)
@@ -536,9 +602,9 @@ class CasSetupActivity : AppCompatActivity() {
     private fun abortSetup(message: String) {
         if (isFinishingSetup) return
         isFinishingSetup = true
+        cancelSilentTimeout()
         pendingMailUser = null
         pendingMailPass = null
-        capturedTomussRawHtml = null
         purgeWebViewCompletely()
         val payload = JSONObject().apply {
             put("ok", false)
@@ -554,7 +620,6 @@ class CasSetupActivity : AppCompatActivity() {
             webView?.apply {
                 stopLoading()
                 removeJavascriptInterface("LaDouappCasMail")
-                removeJavascriptInterface("LaDouappAdeCapture")
                 clearCache(true)
                 clearHistory()
                 clearFormData()
@@ -573,9 +638,9 @@ class CasSetupActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        cancelSilentTimeout()
         pendingMailUser = null
         pendingMailPass = null
-        capturedTomussRawHtml = null
         purgeWebViewCompletely()
         try {
             webView?.destroy()

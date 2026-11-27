@@ -332,7 +332,12 @@ export function createCalendarStore() {
     merged.lyon1 = {
       ...merged.lyon1,
       connected: boot.setupComplete,
-      authMode: boot.authMode || (boot.setupComplete ? 'manual' : 'none')
+      authMode: boot.authMode || (boot.setupComplete ? 'manual' : 'none'),
+      formation: boot.studentFormation || merged.lyon1.formation,
+      group: merged.lyon1.group || boot.studentGroup || undefined,
+      detectedGroups: boot.studentGroup
+        ? [...new Set([boot.studentGroup, ...(merged.lyon1.detectedGroups || [])])]
+        : merged.lyon1.detectedGroups
     };
 
     const ts = formatSyncTimestamp(lastSyncMs);
@@ -378,6 +383,8 @@ export function createCalendarStore() {
     error?: string;
     hasAde?: boolean;
     adeEventsCount?: number;
+    detectedGroup?: string;
+    detectedFormation?: string;
     hasTomussRss?: boolean;
     hasTomussSnapshot?: boolean;
     mailConnected?: boolean;
@@ -394,6 +401,8 @@ export function createCalendarStore() {
       error: res.error,
       hasAde: res.hasAde,
       adeEventsCount: res.adeEventsCount,
+      detectedGroup: res.detectedGroup,
+      detectedFormation: res.detectedFormation,
       hasTomussRss: res.hasTomussRss,
       hasTomussSnapshot: res.hasTomussSnapshot,
       mailConnected: res.mailConnected,

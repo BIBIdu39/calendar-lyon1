@@ -419,7 +419,7 @@
       </div>
 
       <div>
-        <div class="text-[10px] font-bold uppercase tracking-wider text-text-muted">Tomuss</div>
+        <div class="text-[10px] font-bold uppercase tracking-wider text-text-muted">Évaluations</div>
         <h2 class="text-lg font-extrabold tracking-tight">Notes en attente</h2>
       </div>
 
@@ -1417,6 +1417,26 @@
               onchange={(e) => {
                 haptic();
                 notesStore.setShowEmptyFilter((e.target as HTMLInputElement).checked);
+              }}
+              class="w-4 h-4 accent-black dark:accent-white"
+            />
+          </label>
+
+          <div class="h-px bg-border-subtle"></div>
+
+          <label class="flex items-center justify-between gap-3 cursor-pointer">
+            <div class="min-w-0">
+              <div class="text-xs font-bold">Sections avec absences (Sport, Options…)</div>
+              <div class="text-[11px] text-text-muted">
+                Afficher les modules d’assiduité ou sport ({notesStore.absenceUes.length} détectée{notesStore.absenceUes.length > 1 ? 's' : ''})
+              </div>
+            </div>
+            <input
+              type="checkbox"
+              checked={notesStore.showAbsenceSections}
+              onchange={(e) => {
+                haptic();
+                notesStore.setShowAbsenceSections((e.target as HTMLInputElement).checked);
               }}
               class="w-4 h-4 accent-black dark:accent-white"
             />

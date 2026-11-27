@@ -10,8 +10,12 @@ object DomainPolicy {
     const val USER_AGENT = "LaDouapp/2.0 (Etudiant Lyon 1; github.com/BIBIdu39/calendar-lyon1)"
     const val GITHUB_RELEASES_API =
         "https://api.github.com/repos/BIBIdu39/calendar-lyon1/releases/latest"
+    const val GITHUB_RELEASES_LIST_API =
+        "https://api.github.com/repos/BIBIdu39/calendar-lyon1/releases?per_page=1"
     const val GITHUB_RELEASES_PREFIX =
         "https://github.com/BIBIdu39/calendar-lyon1/releases/"
+    const val GITHUB_RELEASES_PAGE =
+        "https://github.com/BIBIdu39/calendar-lyon1/releases"
     const val LOCAL_ASSET_ORIGIN = "https://appassets.androidplatform.net"
 
     private val PRIVATE_HOST_REGEX = Regex(
@@ -39,12 +43,13 @@ object DomainPolicy {
     }
 
     fun isAllowedGithubApiUrl(url: String?): Boolean {
-        return url?.trim() == GITHUB_RELEASES_API
+        val raw = url?.trim()
+        return raw == GITHUB_RELEASES_API || raw == GITHUB_RELEASES_LIST_API
     }
 
     fun isAllowedGithubReleaseDownloadUrl(url: String?): Boolean {
         val raw = url?.trim() ?: return false
-        return raw.startsWith(GITHUB_RELEASES_PREFIX)
+        return raw == GITHUB_RELEASES_PAGE || raw.startsWith(GITHUB_RELEASES_PREFIX)
     }
 
     fun isAllowedAssetUrl(url: String?): Boolean {

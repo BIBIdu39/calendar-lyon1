@@ -1181,8 +1181,21 @@
         <div class="rounded-[24px] bg-surface border border-border p-4 space-y-2.5 shadow-sm">
           <div class="flex items-center justify-between gap-2">
             <div class="min-w-0">
-              <div class="text-xs font-bold">LaDouapp v{calendarStore.appVersion}</div>
-              <div class="text-[11px] text-text-muted mt-0.5 leading-relaxed">
+              <div class="flex items-center gap-2">
+                <span class="text-xs font-bold">LaDouapp v{calendarStore.appVersion}</span>
+                {#if updateResult?.status === 'up-to-date'}
+                  <span class="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-500">
+                    À jour
+                  </span>
+                {:else if updateResult?.status === 'apk-available'}
+                  <span class="text-[10px] font-bold px-2 py-0.5 rounded-full bg-indigo-500/15 text-indigo-500">
+                    v{updateResult.latestVersion}
+                  </span>
+                {/if}
+              </div>
+              <div class="text-[11px] mt-0.5 leading-relaxed {updateResult?.status === 'error'
+                ? 'text-rose-500'
+                : 'text-text-muted'}">
                 {updateResult?.message || 'Vérification automatique 1x/jour sur GitHub Releases.'}
               </div>
             </div>
@@ -1190,7 +1203,7 @@
               <button
                 type="button"
                 onclick={() => nativeBridge.openExternalReleaseUrl(updateResult!.downloadUrl!)}
-                class="px-3.5 py-2 rounded-full bg-primary text-primary-fg text-xs font-bold inline-flex items-center gap-1.5 shrink-0"
+                class="px-3.5 py-2 rounded-full bg-primary text-primary-fg text-xs font-bold inline-flex items-center gap-1.5 shrink-0 active:scale-95"
               >
                 <Download size={13} />
                 <span>Installer</span>
@@ -1203,6 +1216,29 @@
                 class="px-3.5 py-2 rounded-full bg-surface-elevated border border-border text-xs font-semibold active:scale-95 disabled:opacity-50 shrink-0"
               >
                 {isCheckingUpdate ? 'Recherche…' : 'Vérifier'}
+              </button>
+            {/if}
+          </div>
+
+          <div class="flex items-center justify-between gap-2 pt-1 border-t border-border-subtle">
+            <button
+              type="button"
+              onclick={() =>
+                nativeBridge.openExternalReleaseUrl(
+                  updateResult?.releasesUrl || 'https://github.com/BIBIdu39/calendar-lyon1/releases'
+                )}
+              class="text-[11px] font-semibold text-text-muted underline hover:text-text"
+            >
+              Voir les versions sur GitHub
+            </button>
+            {#if updateResult?.status === 'apk-available'}
+              <button
+                type="button"
+                onclick={checkForUpdateManual}
+                disabled={isCheckingUpdate}
+                class="text-[11px] font-semibold text-text-muted underline"
+              >
+                Re-vérifier
               </button>
             {/if}
           </div>

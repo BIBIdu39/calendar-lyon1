@@ -14,6 +14,8 @@ export interface NativeBootstrapState {
   mailHost: string;
   mailPort: number;
   mailUsername: string;
+  studentGroup?: string;
+  studentFormation?: string;
   adeIcs: string;
   tomussHtml: string;
   tomussRss: string;
@@ -28,6 +30,8 @@ export interface NativeActionResult {
   cancelled?: boolean;
   hasAde?: boolean;
   adeEventsCount?: number;
+  detectedGroup?: string;
+  detectedFormation?: string;
   hasTomussRss?: boolean;
   hasTomussSnapshot?: boolean;
   mailConnected?: boolean;
@@ -41,9 +45,12 @@ export interface NativeActionResult {
 }
 
 export interface GithubCheckNativeResult {
-  status: 'ok' | 'throttled' | 'error';
+  status: 'ok' | 'up-to-date' | 'throttled' | 'error';
   latestTag?: string;
   downloadUrl?: string;
+  htmlUrl?: string;
+  releaseNotes?: string;
+  releasesUrl?: string;
   message?: string;
 }
 
@@ -166,6 +173,8 @@ export const nativeBridge = {
       mailHost: 'accesbv.univ-lyon1.fr',
       mailPort: 993,
       mailUsername: '',
+      studentGroup: '',
+      studentFormation: '',
       adeIcs: ls?.getItem(DEV_KEYS.ADE_ICS) || '',
       tomussHtml: '',
       tomussRss: '',
@@ -299,7 +308,61 @@ export const nativeBridge = {
     if (getNative()) {
       return callNativeAsync<GithubCheckNativeResult>((n, id) => n.checkGithubUpdate(id, force));
     }
-    return { status: 'throttled', message: 'Vérification disponible sur Android.' };
+    const releasesUrl = 'https://github.com/BIBIdu39/calendar-lyon1/releases';
+    try {
+      const headers = { Accept: 'application/vnd.github+json' };
+      let res = await fetch('https://api.github.com/repos/BIBIdu39/calendar-lyon1/releases/latest', {
+        headers,
+        cache: 'no-store'
+      });
+      if (res.status === 404) {
+        res = await fetch('https://api.github.com/repos/BIBIdu39/calendar-lyon1/releases?per_page=1', {
+          headers,
+          cache: 'no-store'
+        });
+      }
+      if (res.status === 404) {
+        return {
+          status: 'up-to-date',
+          message: 'Aucune release publiée pour le moment sur GitHub.',
+          releasesUrl
+        };
+      }
+      if (!res.ok) {
+        return {
+          status: 'error',
+          message: `API GitHub indisponible (HTTP ${res.status}).`,
+          releasesUrl
+        };
+      }
+      const data = await res.json();
+      const rel = Array.isArray(data) ? data[0] : data;
+      if (!rel) {
+        return {
+          status: 'up-to-date',
+          message: 'Aucune release publiée pour le moment sur GitHub.',
+          releasesUrl
+        };
+      }
+      const tag = String(rel.tag_name || '').replace(/^v/i, '');
+      const apkAsset = Array.isArray(rel.assets)
+        ? rel.assets.find((a: any) => String(a?.name || '').toLowerCase().endsWith('.apk'))
+        : null;
+      return {
+        status: 'ok',
+        latestTag: tag,
+        downloadUrl: apkAsset?.browser_download_url || rel.html_url || `${releasesUrl}/latest`,
+        htmlUrl: rel.html_url || `${releasesUrl}/latest`,
+        releaseNotes: typeof rel.body === 'string' ? rel.body.slice(0, 240) : undefined,
+        releasesUrl
+      };
+    } catch {
+      return {
+        status: 'error',
+        message: 'Impossible de contacter GitHub Releases.',
+        releasesUrl
+      };
+    }
   },
 
   openExternalReleaseUrl(url: string): void {

@@ -5,7 +5,13 @@ import {
   type DepartmentConfig
 } from './iutDepartments';
 import { calculateCompetencies, calculateSemester } from './gradeCalculator';
-import { mergeRssIntoSemesters, parseTomussHtml, parseTomussRss } from './tomussParser';
+import {
+  isAbsenceOrAttendanceUe,
+  isTomussPlaceholderUe,
+  mergeRssIntoSemesters,
+  parseTomussHtml,
+  parseTomussRss
+} from './tomussParser';
 import { decodeQRToProfile, encodeProfileToQR } from './qrShareService';
 import {
   DEFAULT_NOTES_SETTINGS,
@@ -35,6 +41,7 @@ interface PersistedNotesState {
   showAllFilter: boolean;
   showWaitingFilter: boolean;
   showEmptyFilter: boolean;
+  showAbsenceSections: boolean;
   showAveragesTab: boolean;
   hidePendingInAverages: boolean;
   subjectSortOption: SubjectSortOption;
@@ -77,6 +84,7 @@ export function createNotesStore() {
   let showAllFilter = $state(DEFAULT_NOTES_SETTINGS.showAllFilter);
   let showWaitingFilter = $state(DEFAULT_NOTES_SETTINGS.showWaitingFilter);
   let showEmptyFilter = $state(DEFAULT_NOTES_SETTINGS.showEmptyFilter);
+  let showAbsenceSections = $state(DEFAULT_NOTES_SETTINGS.showAbsenceSections);
   let showAveragesTab = $state(DEFAULT_NOTES_SETTINGS.showAveragesTab);
   let hidePendingInAverages = $state(DEFAULT_NOTES_SETTINGS.hidePendingInAverages);
   let subjectSortOption = $state<SubjectSortOption>(DEFAULT_NOTES_SETTINGS.subjectSortOption);
@@ -94,11 +102,20 @@ export function createNotesStore() {
 
   let currentSemester = $derived(semesters[activeSemesterIndex] || semesters[0] || null);
 
-  let rawUes = $derived<UE[]>(currentSemester?.ues || []);
+  let rawUes = $derived<UE[]>(
+    (currentSemester?.ues || []).filter((u) => !isTomussPlaceholderUe(u))
+  );
+
+  let absenceUes = $derived.by<UE[]>(() => {
+    return rawUes.filter((u) => isAbsenceOrAttendanceUe(u));
+  });
 
   let visibleUes = $derived.by<UE[]>(() => {
-    if (!hiddenUeIds || hiddenUeIds.length === 0) return rawUes;
-    return rawUes.filter((u) => !hiddenUeIds.includes(u.id));
+    return rawUes.filter((u) => {
+      if (hiddenUeIds.includes(u.id)) return false;
+      if (!showAbsenceSections && isAbsenceOrAttendanceUe(u)) return false;
+      return true;
+    });
   });
 
   let hiddenUes = $derived.by<UE[]>(() => {
@@ -170,6 +187,7 @@ export function createNotesStore() {
       showAllFilter,
       showWaitingFilter,
       showEmptyFilter,
+      showAbsenceSections,
       showAveragesTab,
       hidePendingInAverages,
       subjectSortOption,
@@ -225,6 +243,10 @@ export function createNotesStore() {
       typeof savedState.showEmptyFilter === 'boolean'
         ? savedState.showEmptyFilter
         : DEFAULT_NOTES_SETTINGS.showEmptyFilter;
+    showAbsenceSections =
+      typeof savedState.showAbsenceSections === 'boolean'
+        ? savedState.showAbsenceSections
+        : DEFAULT_NOTES_SETTINGS.showAbsenceSections;
     showAveragesTab =
       typeof savedState.showAveragesTab === 'boolean'
         ? savedState.showAveragesTab
@@ -250,7 +272,10 @@ export function createNotesStore() {
     if (savedState.selectedParcours) selectedParcours = savedState.selectedParcours;
 
     let builtSemesters: Semester[] = Array.isArray(savedState.cachedSemesters)
-      ? savedState.cachedSemesters
+      ? savedState.cachedSemesters.map((s) => ({
+          ...s,
+          ues: (s.ues || []).filter((u) => !isTomussPlaceholderUe(u))
+        }))
       : [];
 
     if (boot.tomussHtml) {
@@ -271,7 +296,10 @@ export function createNotesStore() {
       }
     }
 
-    semesters = builtSemesters;
+    semesters = builtSemesters.map((s) => ({
+      ...s,
+      ues: (s.ues || []).filter((u) => !isTomussPlaceholderUe(u))
+    }));
 
     if (
       !savedState.selectedDeptId &&
@@ -342,6 +370,11 @@ export function createNotesStore() {
 
   function setShowEmptyFilter(val: boolean) {
     showEmptyFilter = val;
+    persistNotesState();
+  }
+
+  function setShowAbsenceSections(val: boolean) {
+    showAbsenceSections = val;
     persistNotesState();
   }
 
@@ -576,6 +609,7 @@ export function createNotesStore() {
     showAllFilter = DEFAULT_NOTES_SETTINGS.showAllFilter;
     showWaitingFilter = DEFAULT_NOTES_SETTINGS.showWaitingFilter;
     showEmptyFilter = DEFAULT_NOTES_SETTINGS.showEmptyFilter;
+    showAbsenceSections = DEFAULT_NOTES_SETTINGS.showAbsenceSections;
     showAveragesTab = DEFAULT_NOTES_SETTINGS.showAveragesTab;
     hidePendingInAverages = DEFAULT_NOTES_SETTINGS.hidePendingInAverages;
     subjectSortOption = DEFAULT_NOTES_SETTINGS.subjectSortOption;
@@ -611,6 +645,9 @@ export function createNotesStore() {
     get hiddenUes() {
       return hiddenUes;
     },
+    get absenceUes() {
+      return absenceUes;
+    },
     get stats() {
       return stats;
     },
@@ -625,6 +662,9 @@ export function createNotesStore() {
     },
     get showEmptyFilter() {
       return showEmptyFilter;
+    },
+    get showAbsenceSections() {
+      return showAbsenceSections;
     },
     get showAveragesTab() {
       return showAveragesTab;
@@ -707,6 +747,7 @@ export function createNotesStore() {
     setShowAllFilter,
     setShowWaitingFilter,
     setShowEmptyFilter,
+    setShowAbsenceSections,
     setShowAveragesTab,
     setSortOption,
     setHidePendingInAverages,

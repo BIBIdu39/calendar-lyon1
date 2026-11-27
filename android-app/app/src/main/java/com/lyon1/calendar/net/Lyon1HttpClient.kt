@@ -47,7 +47,14 @@ object Lyon1HttpClient {
     }
 
     fun fetchGithubReleaseJson(): FetchResult {
-        val url = DomainPolicy.GITHUB_RELEASES_API
+        val latestRes = executeGithubGet(DomainPolicy.GITHUB_RELEASES_API)
+        if (latestRes is FetchResult.AuthOrFeedExpired && latestRes.statusCode == 404) {
+            return executeGithubGet(DomainPolicy.GITHUB_RELEASES_LIST_API)
+        }
+        return latestRes
+    }
+
+    private fun executeGithubGet(url: String): FetchResult {
         if (!DomainPolicy.isAllowedGithubApiUrl(url)) {
             return FetchResult.NetworkError("URL GitHub non autorisée.")
         }

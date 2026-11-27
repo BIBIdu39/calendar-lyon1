@@ -6,13 +6,16 @@ import {
   parseTomussHtml,
   parseTomussRss,
   mergeRssIntoSemesters,
-  findNewGrades
+  findNewGrades,
+  isTomussPlaceholderUe,
+  isAbsenceOrAttendanceUe
 } from '../src/lib/notes/tomussParser.ts';
 import { calculateSemester, calculateCompetencies } from '../src/lib/notes/gradeCalculator.ts';
 import { IUT_DEPARTMENTS } from '../src/lib/notes/iutDepartments.ts';
 import { validateLyon1FeedUrl, isLyon1Host, normalizeCalendarUrl } from '../src/lib/domain-policy.ts';
 import { encodeProfileToQR, decodeQRToProfile } from '../src/lib/notes/qrShareService.ts';
 import { DEFAULT_NOTES_SETTINGS } from '../src/lib/notes/types.ts';
+import { isNewerSemver } from '../src/lib/updater.ts';
 
 test('Domain policy allows only HTTPS *.univ-lyon1.fr hosts and upgrades http Lyon 1 URLs safely', () => {
   assert.equal(isLyon1Host('edt.univ-lyon1.fr'), true);
@@ -45,6 +48,7 @@ test('DEFAULT_NOTES_SETTINGS matches App_Notes_V6 initial defaults', () => {
   assert.equal(DEFAULT_NOTES_SETTINGS.showAllFilter, false);
   assert.equal(DEFAULT_NOTES_SETTINGS.showWaitingFilter, false);
   assert.equal(DEFAULT_NOTES_SETTINGS.showEmptyFilter, false);
+  assert.equal(DEFAULT_NOTES_SETTINGS.showAbsenceSections, false);
   assert.equal(DEFAULT_NOTES_SETTINGS.showAveragesTab, false);
   assert.equal(DEFAULT_NOTES_SETTINGS.hidePendingInAverages, true);
   assert.equal(DEFAULT_NOTES_SETTINGS.subjectSortOption, 'default');
@@ -52,6 +56,63 @@ test('DEFAULT_NOTES_SETTINGS matches App_Notes_V6 initial defaults', () => {
   assert.equal(DEFAULT_NOTES_SETTINGS.notifDetailMode, 'detailed');
   assert.equal(DEFAULT_NOTES_SETTINGS.hapticsEnabled, true);
   assert.equal(DEFAULT_NOTES_SETTINGS.coefOnboardingDone, false);
+});
+
+test('Tomuss placeholder section is never created and Handball/absence sections are flagged properly', () => {
+  const unprefixedRss = `<?xml version="1.0" encoding="UTF-8"?>
+  <rss version="2.0"><channel>
+    <item>
+      <title>Nouvelle note : DS1 : 15/20</title>
+      <guid>rss-generic-1</guid>
+      <description><![CDATA[Note saisie]]></description>
+    </item>
+  </channel></rss>`;
+
+  const rssParsed = parseTomussRss(unprefixedRss);
+  const mergedEmpty = mergeRssIntoSemesters([], rssParsed);
+  assert.equal(mergedEmpty.length, 0);
+
+  const payload = [
+    ['Semesters', { 'Semestre 1': '/' }],
+    [
+      'Grades',
+      [
+        [
+          {
+            ue: 'R1.01-1',
+            table_title: 'Initiation au développement',
+            masters: [['Alice', 'Martin']],
+            columns: [
+              { the_id: 'c1', title: 'DS 1', type: 'note', minmax: '[0;20]' },
+              { the_id: 'c2', title: 'Présence', type: 'presence' }
+            ],
+            line: [[14], [1]],
+            stats: { c1: { average: 11.5, rank: 8, nr: 60 } }
+          },
+          {
+            ue: 'SUAPS-HANDBALL',
+            table_title: 'Handball',
+            masters: [],
+            columns: [
+              { the_id: 'abs', title: 'Absences', type: 'note', minmax: '[0;10]' }
+            ],
+            line: [[2]],
+            stats: {}
+          }
+        ]
+      ]
+    ]
+  ];
+  const html = `<script>display_update(${JSON.stringify(payload)}, "Top");</script>`;
+  const sems = parseTomussHtml(html);
+  assert.equal(sems[0].ues.length, 2);
+  const devUe = sems[0].ues.find((u) => u.code === 'R1.01-1')!;
+  const handballUe = sems[0].ues.find((u) => u.name === 'Handball')!;
+  assert.equal(isAbsenceOrAttendanceUe(devUe), false);
+  assert.equal(isAbsenceOrAttendanceUe(handballUe), true);
+  assert.equal(isTomussPlaceholderUe({ id: 'Tomuss', code: 'Tomuss', name: 'Tomuss' }), true);
+  assert.equal(isNewerSemver('v2.1.0', '2.0.0'), true);
+  assert.equal(isNewerSemver('2.0.0', '2.0.0'), false);
 });
 
 test('Defensive parseICS parses valid courses and ignores malformed entries', () => {

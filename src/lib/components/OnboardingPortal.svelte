@@ -33,6 +33,8 @@
   let statusSummary = $state<{
     hasAde: boolean;
     adeEventsCount: number;
+    detectedGroup?: string;
+    detectedFormation?: string;
     hasTomuss: boolean;
     mailConnected: boolean;
     mailError?: string;
@@ -52,6 +54,8 @@
     statusSummary = {
       hasAde: Boolean(res.hasAde),
       adeEventsCount: res.adeEventsCount || 0,
+      detectedGroup: res.detectedGroup || calendarStore.preferences.lyon1?.group,
+      detectedFormation: res.detectedFormation || calendarStore.preferences.lyon1?.formation,
       hasTomuss: Boolean(res.hasTomussRss || res.hasTomussSnapshot),
       mailConnected: Boolean(res.mailConnected),
       mailError: res.mailError,
@@ -367,6 +371,14 @@
         </div>
 
         <div class="p-3 rounded-2xl bg-surface-elevated border border-border text-xs space-y-1.5">
+          {#if statusSummary.detectedFormation || statusSummary.detectedGroup}
+            <div class="flex items-center justify-between gap-2">
+              <span class="text-text-muted shrink-0">Classe / Groupe</span>
+              <span class="font-bold text-right truncate">
+                {[statusSummary.detectedFormation, statusSummary.detectedGroup].filter(Boolean).join(' · ')}
+              </span>
+            </div>
+          {/if}
           <div class="flex items-center justify-between">
             <span class="text-text-muted">Agenda ADE</span>
             <span class="font-bold {statusSummary.hasAde ? 'text-emerald-500' : 'text-amber-500'}">

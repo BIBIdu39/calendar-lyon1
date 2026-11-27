@@ -17,6 +17,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import org.json.JSONArray
 import org.json.JSONObject
 
 /**
@@ -50,6 +51,8 @@ class LaDouappBridge(
                 put("mailHost", vault.mailHost)
                 put("mailPort", vault.mailPort)
                 put("mailUsername", vault.mailUsername ?: "")
+                put("studentGroup", vault.studentGroup)
+                put("studentFormation", vault.studentFormation)
                 put("adeIcs", cache.readAdeIcs())
                 put("tomussHtml", cache.readTomussHtml())
                 put("tomussRss", cache.readTomussRss())
@@ -74,6 +77,8 @@ class LaDouappBridge(
                 put("mailHost", SecureVault.DEFAULT_MAIL_HOST)
                 put("mailPort", SecureVault.DEFAULT_MAIL_PORT)
                 put("mailUsername", "")
+                put("studentGroup", "")
+                put("studentFormation", "")
                 put("adeIcs", "")
                 put("tomussHtml", "")
                 put("tomussRss", "")
@@ -264,8 +269,27 @@ class LaDouappBridge(
                 is FetchResult.Success -> {
                     vault.lastUpdateCheckMs = now
                     try {
-                        val rel = JSONObject(res.body)
-                        val tag = rel.optString("tag_name", "").removePrefix("v")
+                        val trimmed = res.body.trim()
+                        val rel: JSONObject? = if (trimmed.startsWith("[")) {
+                            val arr = JSONArray(trimmed)
+                            if (arr.length() > 0) arr.optJSONObject(0) else null
+                        } else {
+                            JSONObject(trimmed)
+                        }
+                        if (rel == null) {
+                            resolveCallback(
+                                reqId,
+                                JSONObject().apply {
+                                    put("status", "up-to-date")
+                                    put("message", "LaDouapp v${BuildConfig.VERSION_NAME} est à jour (aucune release publiée).")
+                                    put("releasesUrl", DomainPolicy.GITHUB_RELEASES_PAGE)
+                                }.toString()
+                            )
+                            return@launch
+                        }
+                        val tag = rel.optString("tag_name", "").removePrefix("v").removePrefix("V")
+                        val htmlUrl = rel.optString("html_url", "${DomainPolicy.GITHUB_RELEASES_PREFIX}latest")
+                        val releaseNotes = rel.optString("body", "").take(240)
                         var apkUrl = ""
                         val assets = rel.optJSONArray("assets")
                         if (assets != null) {
@@ -279,7 +303,7 @@ class LaDouappBridge(
                             }
                         }
                         if (apkUrl.isBlank()) {
-                            apkUrl = "${DomainPolicy.GITHUB_RELEASES_PREFIX}latest"
+                            apkUrl = htmlUrl.ifBlank { "${DomainPolicy.GITHUB_RELEASES_PREFIX}latest" }
                         }
                         resolveCallback(
                             reqId,
@@ -287,14 +311,73 @@ class LaDouappBridge(
                                 put("status", "ok")
                                 put("latestTag", tag)
                                 put("downloadUrl", apkUrl)
+                                put("htmlUrl", htmlUrl)
+                                if (releaseNotes.isNotBlank()) put("releaseNotes", releaseNotes)
+                                put("releasesUrl", DomainPolicy.GITHUB_RELEASES_PAGE)
                             }.toString()
                         )
                     } catch (_: Exception) {
-                        resolveCallback(reqId, JSONObject().put("status", "error").toString())
+                        resolveCallback(
+                            reqId,
+                            JSONObject().apply {
+                                put("status", "error")
+                                put("message", "Réponse GitHub illisible lors de la vérification.")
+                                put("releasesUrl", DomainPolicy.GITHUB_RELEASES_PAGE)
+                            }.toString()
+                        )
                     }
                 }
+                is FetchResult.AuthOrFeedExpired -> {
+                    vault.lastUpdateCheckMs = now
+                    if (res.statusCode == 404) {
+                        resolveCallback(
+                            reqId,
+                            JSONObject().apply {
+                                put("status", "up-to-date")
+                                put("message", "LaDouapp v${BuildConfig.VERSION_NAME} est à jour (aucune release publiée).")
+                                put("releasesUrl", DomainPolicy.GITHUB_RELEASES_PAGE)
+                            }.toString()
+                        )
+                    } else {
+                        resolveCallback(
+                            reqId,
+                            JSONObject().apply {
+                                put("status", "error")
+                                put("message", "API GitHub temporairement limitée (HTTP ${res.statusCode}). Réessaie plus tard.")
+                                put("releasesUrl", DomainPolicy.GITHUB_RELEASES_PAGE)
+                            }.toString()
+                        )
+                    }
+                }
+                is FetchResult.RateLimitedOrServerError -> {
+                    resolveCallback(
+                        reqId,
+                        JSONObject().apply {
+                            put("status", "error")
+                            put("message", "API GitHub temporairement indisponible (HTTP ${res.statusCode}).")
+                            put("releasesUrl", DomainPolicy.GITHUB_RELEASES_PAGE)
+                        }.toString()
+                    )
+                }
+                is FetchResult.NetworkError -> {
+                    resolveCallback(
+                        reqId,
+                        JSONObject().apply {
+                            put("status", "error")
+                            put("message", res.message)
+                            put("releasesUrl", DomainPolicy.GITHUB_RELEASES_PAGE)
+                        }.toString()
+                    )
+                }
                 else -> {
-                    resolveCallback(reqId, JSONObject().put("status", "error").toString())
+                    resolveCallback(
+                        reqId,
+                        JSONObject().apply {
+                            put("status", "error")
+                            put("message", "Impossible de vérifier les mises à jour pour le moment.")
+                            put("releasesUrl", DomainPolicy.GITHUB_RELEASES_PAGE)
+                        }.toString()
+                    )
                 }
             }
         }
