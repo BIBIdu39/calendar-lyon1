@@ -109,7 +109,15 @@ object SyncEngine {
         cache: LocalCacheStore,
         isManual: Boolean
     ): Pair<Boolean, String?> {
-        val url = vault.adeIcalUrl ?: return Pair(false, null)
+        val url = vault.adeIcalUrl
+        if (url.isNullOrBlank()) {
+            val msg = if (isManual) {
+                "Aucun flux ADE configuré. Appuie sur Reconfigurer (CAS ou lien iCal)."
+            } else {
+                null
+            }
+            return Pair(false, msg)
+        }
         val now = System.currentTimeMillis()
         if (!isManual && now < vault.adeBackoffUntil) {
             return Pair(false, null)
@@ -196,14 +204,28 @@ object SyncEngine {
                 if (oldIds.isNotEmpty()) {
                     val added = items.filter { !oldIds.contains(it.key) }
                     if (added.isNotEmpty()) {
-                        val preview = if (added.size == 1) {
-                            added.first().title
+                        val (alertMode, detailMode) = readNotesNotifPreferences(cache)
+                        val channel = when (alertMode) {
+                            "silent" -> NotificationHelper.CHANNEL_NOTES_SILENT
+                            "normal" -> NotificationHelper.CHANNEL_NOTES_NORMAL
+                            else -> NotificationHelper.CHANNEL_NOTES_HIGH
+                        }
+                        val preview = if (detailMode == "discrete") {
+                            if (added.size == 1) {
+                                "Nouvelle note disponible sur Tomuss"
+                            } else {
+                                "${added.size} nouvelles notes disponibles sur Tomuss"
+                            }
                         } else {
-                            "${added.size} nouvelles notes publiées sur Tomuss"
+                            if (added.size == 1) {
+                                added.first().title
+                            } else {
+                                "${added.size} nouvelles notes publiées sur Tomuss"
+                            }
                         }
                         NotificationHelper.notify(
                             context,
-                            NotificationHelper.CHANNEL_NOTES,
+                            channel,
                             2001,
                             "Nouvelle note Tomuss",
                             preview
@@ -470,6 +492,19 @@ object SyncEngine {
             if (m != null) return m.groupValues[1].trim()
         }
         return ""
+    }
+
+    private fun readNotesNotifPreferences(cache: LocalCacheStore): Pair<String, String> {
+        return try {
+            val raw = cache.readNotesStateJson()
+            if (raw.isBlank()) return Pair("high", "detailed")
+            val obj = JSONObject(raw)
+            val alert = obj.optString("notifAlertMode", "high")
+            val detail = obj.optString("notifDetailMode", "detailed")
+            Pair(alert, detail)
+        } catch (_: Exception) {
+            Pair("high", "detailed")
+        }
     }
 
     fun extractRssItemsSafely(xml: String): List<RssItemBrief> {

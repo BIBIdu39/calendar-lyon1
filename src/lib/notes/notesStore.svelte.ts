@@ -7,16 +7,21 @@ import {
 import { calculateCompetencies, calculateSemester } from './gradeCalculator';
 import { mergeRssIntoSemesters, parseTomussHtml, parseTomussRss } from './tomussParser';
 import { decodeQRToProfile, encodeProfileToQR } from './qrShareService';
-import type {
-  CoefficientProfile,
-  CompetencyCalculationResult,
-  Semester,
-  SemesterCalculationResult,
-  SimulatedGrade,
-  UE
+import {
+  DEFAULT_NOTES_SETTINGS,
+  type CoefficientProfile,
+  type CompetencyCalculationResult,
+  type NotifAlertMode,
+  type NotifDetailMode,
+  type Semester,
+  type SemesterCalculationResult,
+  type SimulatedGrade,
+  type SubjectSortOption,
+  type UE
 } from './types';
 
-export type SubjectSortOption = 'default' | 'highest' | 'lowest' | 'alpha' | 'recent';
+export type { SubjectSortOption, NotifAlertMode, NotifDetailMode };
+export { DEFAULT_NOTES_SETTINGS };
 
 interface PersistedNotesState {
   selectedDeptId: string;
@@ -26,8 +31,17 @@ interface PersistedNotesState {
   activeProfileByDept: Record<string, string>;
   simulationsMap: Record<string, SimulatedGrade[]>;
   hiddenUeIds: string[];
-  subjectSortOption: SubjectSortOption;
+  showSearchBar: boolean;
+  showAllFilter: boolean;
+  showWaitingFilter: boolean;
+  showEmptyFilter: boolean;
+  showAveragesTab: boolean;
   hidePendingInAverages: boolean;
+  subjectSortOption: SubjectSortOption;
+  notifAlertMode: NotifAlertMode;
+  notifDetailMode: NotifDetailMode;
+  hapticsEnabled: boolean;
+  coefOnboardingDone: boolean;
   cachedSemesters?: Semester[];
 }
 
@@ -58,8 +72,19 @@ export function createNotesStore() {
   let activeProfileByDept = $state<Record<string, string>>({ info: 'default_official_info' });
   let simulationsMap = $state<Record<string, SimulatedGrade[]>>({});
   let hiddenUeIds = $state<string[]>([]);
-  let subjectSortOption = $state<SubjectSortOption>('default');
-  let hidePendingInAverages = $state(false);
+
+  let showSearchBar = $state(DEFAULT_NOTES_SETTINGS.showSearchBar);
+  let showAllFilter = $state(DEFAULT_NOTES_SETTINGS.showAllFilter);
+  let showWaitingFilter = $state(DEFAULT_NOTES_SETTINGS.showWaitingFilter);
+  let showEmptyFilter = $state(DEFAULT_NOTES_SETTINGS.showEmptyFilter);
+  let showAveragesTab = $state(DEFAULT_NOTES_SETTINGS.showAveragesTab);
+  let hidePendingInAverages = $state(DEFAULT_NOTES_SETTINGS.hidePendingInAverages);
+  let subjectSortOption = $state<SubjectSortOption>(DEFAULT_NOTES_SETTINGS.subjectSortOption);
+  let notifAlertMode = $state<NotifAlertMode>(DEFAULT_NOTES_SETTINGS.notifAlertMode);
+  let notifDetailMode = $state<NotifDetailMode>(DEFAULT_NOTES_SETTINGS.notifDetailMode);
+  let hapticsEnabled = $state(DEFAULT_NOTES_SETTINGS.hapticsEnabled);
+  let coefOnboardingDone = $state(DEFAULT_NOTES_SETTINGS.coefOnboardingDone);
+
   let hasTomussSource = $state(false);
   let tomussExpired = $state(false);
   let lastSyncMs = $state(0);
@@ -141,8 +166,17 @@ export function createNotesStore() {
       activeProfileByDept,
       simulationsMap,
       hiddenUeIds,
-      subjectSortOption,
+      showSearchBar,
+      showAllFilter,
+      showWaitingFilter,
+      showEmptyFilter,
+      showAveragesTab,
       hidePendingInAverages,
+      subjectSortOption,
+      notifAlertMode,
+      notifDetailMode,
+      hapticsEnabled,
+      coefOnboardingDone,
       cachedSemesters: semesters
     };
     nativeBridge.saveNotesState(payload);
@@ -174,12 +208,43 @@ export function createNotesStore() {
     if (Array.isArray(savedState.hiddenUeIds)) {
       hiddenUeIds = savedState.hiddenUeIds;
     }
-    if (savedState.subjectSortOption) {
-      subjectSortOption = savedState.subjectSortOption;
-    }
-    if (typeof savedState.hidePendingInAverages === 'boolean') {
-      hidePendingInAverages = savedState.hidePendingInAverages;
-    }
+
+    showSearchBar =
+      typeof savedState.showSearchBar === 'boolean'
+        ? savedState.showSearchBar
+        : DEFAULT_NOTES_SETTINGS.showSearchBar;
+    showAllFilter =
+      typeof savedState.showAllFilter === 'boolean'
+        ? savedState.showAllFilter
+        : DEFAULT_NOTES_SETTINGS.showAllFilter;
+    showWaitingFilter =
+      typeof savedState.showWaitingFilter === 'boolean'
+        ? savedState.showWaitingFilter
+        : DEFAULT_NOTES_SETTINGS.showWaitingFilter;
+    showEmptyFilter =
+      typeof savedState.showEmptyFilter === 'boolean'
+        ? savedState.showEmptyFilter
+        : DEFAULT_NOTES_SETTINGS.showEmptyFilter;
+    showAveragesTab =
+      typeof savedState.showAveragesTab === 'boolean'
+        ? savedState.showAveragesTab
+        : DEFAULT_NOTES_SETTINGS.showAveragesTab;
+    hidePendingInAverages =
+      typeof savedState.hidePendingInAverages === 'boolean'
+        ? savedState.hidePendingInAverages
+        : DEFAULT_NOTES_SETTINGS.hidePendingInAverages;
+    subjectSortOption = savedState.subjectSortOption || DEFAULT_NOTES_SETTINGS.subjectSortOption;
+    notifAlertMode = savedState.notifAlertMode || DEFAULT_NOTES_SETTINGS.notifAlertMode;
+    notifDetailMode = savedState.notifDetailMode || DEFAULT_NOTES_SETTINGS.notifDetailMode;
+    hapticsEnabled =
+      typeof savedState.hapticsEnabled === 'boolean'
+        ? savedState.hapticsEnabled
+        : DEFAULT_NOTES_SETTINGS.hapticsEnabled;
+    coefOnboardingDone =
+      typeof savedState.coefOnboardingDone === 'boolean'
+        ? savedState.coefOnboardingDone
+        : DEFAULT_NOTES_SETTINGS.coefOnboardingDone;
+
     if (savedState.selectedDeptId) selectedDeptId = savedState.selectedDeptId;
     if (savedState.selectedSemesterId) selectedSemesterId = savedState.selectedSemesterId;
     if (savedState.selectedParcours) selectedParcours = savedState.selectedParcours;
@@ -259,6 +324,32 @@ export function createNotesStore() {
     persistNotesState();
   }
 
+  function setShowSearchBar(val: boolean) {
+    showSearchBar = val;
+    if (!val) searchQuery = '';
+    persistNotesState();
+  }
+
+  function setShowAllFilter(val: boolean) {
+    showAllFilter = val;
+    persistNotesState();
+  }
+
+  function setShowWaitingFilter(val: boolean) {
+    showWaitingFilter = val;
+    persistNotesState();
+  }
+
+  function setShowEmptyFilter(val: boolean) {
+    showEmptyFilter = val;
+    persistNotesState();
+  }
+
+  function setShowAveragesTab(val: boolean) {
+    showAveragesTab = val;
+    persistNotesState();
+  }
+
   function setSortOption(sort: SubjectSortOption) {
     subjectSortOption = sort;
     persistNotesState();
@@ -266,6 +357,26 @@ export function createNotesStore() {
 
   function setHidePendingInAverages(val: boolean) {
     hidePendingInAverages = val;
+    persistNotesState();
+  }
+
+  function setNotifAlertMode(mode: NotifAlertMode) {
+    notifAlertMode = mode;
+    persistNotesState();
+  }
+
+  function setNotifDetailMode(mode: NotifDetailMode) {
+    notifDetailMode = mode;
+    persistNotesState();
+  }
+
+  function setHapticsEnabled(val: boolean) {
+    hapticsEnabled = val;
+    persistNotesState();
+  }
+
+  function setCoefOnboardingDone(val: boolean) {
+    coefOnboardingDone = val;
     persistNotesState();
   }
 
@@ -295,6 +406,25 @@ export function createNotesStore() {
       updatedAt: Date.now()
     };
     profiles = profiles.map((p) => (p.id === current.id ? updated : p));
+    persistNotesState();
+  }
+
+  function setBatchCustomCoefficients(overrides: Record<string, number>) {
+    const current = activeProfile;
+    const cleaned: Record<string, number> = { ...current.customOverrides };
+    for (const [k, v] of Object.entries(overrides)) {
+      const n = Number(v);
+      if (!isNaN(n) && n >= 0 && n <= 100) {
+        cleaned[k] = n;
+      }
+    }
+    const updated: CoefficientProfile = {
+      ...current,
+      customOverrides: cleaned,
+      updatedAt: Date.now()
+    };
+    profiles = profiles.map((p) => (p.id === current.id ? updated : p));
+    coefOnboardingDone = true;
     persistNotesState();
   }
 
@@ -442,6 +572,17 @@ export function createNotesStore() {
     semesters = [];
     simulationsMap = {};
     hiddenUeIds = [];
+    showSearchBar = DEFAULT_NOTES_SETTINGS.showSearchBar;
+    showAllFilter = DEFAULT_NOTES_SETTINGS.showAllFilter;
+    showWaitingFilter = DEFAULT_NOTES_SETTINGS.showWaitingFilter;
+    showEmptyFilter = DEFAULT_NOTES_SETTINGS.showEmptyFilter;
+    showAveragesTab = DEFAULT_NOTES_SETTINGS.showAveragesTab;
+    hidePendingInAverages = DEFAULT_NOTES_SETTINGS.hidePendingInAverages;
+    subjectSortOption = DEFAULT_NOTES_SETTINGS.subjectSortOption;
+    notifAlertMode = DEFAULT_NOTES_SETTINGS.notifAlertMode;
+    notifDetailMode = DEFAULT_NOTES_SETTINGS.notifDetailMode;
+    hapticsEnabled = DEFAULT_NOTES_SETTINGS.hapticsEnabled;
+    coefOnboardingDone = DEFAULT_NOTES_SETTINGS.coefOnboardingDone;
     hasTomussSource = false;
     tomussExpired = false;
     lastSyncMs = 0;
@@ -473,11 +614,38 @@ export function createNotesStore() {
     get stats() {
       return stats;
     },
+    get showSearchBar() {
+      return showSearchBar;
+    },
+    get showAllFilter() {
+      return showAllFilter;
+    },
+    get showWaitingFilter() {
+      return showWaitingFilter;
+    },
+    get showEmptyFilter() {
+      return showEmptyFilter;
+    },
+    get showAveragesTab() {
+      return showAveragesTab;
+    },
     get subjectSortOption() {
       return subjectSortOption;
     },
     get hidePendingInAverages() {
       return hidePendingInAverages;
+    },
+    get notifAlertMode() {
+      return notifAlertMode;
+    },
+    get notifDetailMode() {
+      return notifDetailMode;
+    },
+    get hapticsEnabled() {
+      return hapticsEnabled;
+    },
+    get coefOnboardingDone() {
+      return coefOnboardingDone;
     },
     get selectedDeptId() {
       return selectedDeptId;
@@ -535,12 +703,22 @@ export function createNotesStore() {
     setDepartment,
     setSemesterId,
     setParcours,
+    setShowSearchBar,
+    setShowAllFilter,
+    setShowWaitingFilter,
+    setShowEmptyFilter,
+    setShowAveragesTab,
     setSortOption,
     setHidePendingInAverages,
+    setNotifAlertMode,
+    setNotifDetailMode,
+    setHapticsEnabled,
+    setCoefOnboardingDone,
     hideUe,
     unhideUe,
     restoreAllHiddenUes,
     setCustomCoefficient,
+    setBatchCustomCoefficients,
     setAllCoefficientsToOne,
     resetActiveCoefficients,
     setActiveProfile,

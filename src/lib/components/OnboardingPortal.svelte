@@ -398,6 +398,21 @@
           <span>Ouvrir LaDouapp</span>
           <ArrowRight size={16} />
         </button>
+
+        {#if !statusSummary.hasAde}
+          <button
+            type="button"
+            onclick={() => {
+              errorMsg = null;
+              manualStep = 1;
+              mode = 'manual';
+            }}
+            class="w-full py-2.5 rounded-full bg-surface-elevated border border-border text-xs font-bold flex items-center justify-center gap-1.5 active:scale-95 transition-transform"
+          >
+            <Link2 size={13} />
+            <span>Coller mon lien ADE manuellement</span>
+          </button>
+        {/if}
       </div>
     {/if}
 

@@ -10,10 +10,11 @@ import {
 } from '../src/lib/notes/tomussParser.ts';
 import { calculateSemester, calculateCompetencies } from '../src/lib/notes/gradeCalculator.ts';
 import { IUT_DEPARTMENTS } from '../src/lib/notes/iutDepartments.ts';
-import { validateLyon1FeedUrl, isLyon1Host } from '../src/lib/domain-policy.ts';
+import { validateLyon1FeedUrl, isLyon1Host, normalizeCalendarUrl } from '../src/lib/domain-policy.ts';
 import { encodeProfileToQR, decodeQRToProfile } from '../src/lib/notes/qrShareService.ts';
+import { DEFAULT_NOTES_SETTINGS } from '../src/lib/notes/types.ts';
 
-test('Domain policy allows only HTTPS *.univ-lyon1.fr hosts', () => {
+test('Domain policy allows only HTTPS *.univ-lyon1.fr hosts and upgrades http Lyon 1 URLs safely', () => {
   assert.equal(isLyon1Host('edt.univ-lyon1.fr'), true);
   assert.equal(isLyon1Host('tomuss.univ-lyon1.fr'), true);
   assert.equal(isLyon1Host('evil-univ-lyon1.fr'), false);
@@ -25,11 +26,32 @@ test('Domain policy allows only HTTPS *.univ-lyon1.fr hosts', () => {
     assert.equal(valid.url.startsWith('https://edt.univ-lyon1.fr/'), true);
   }
 
-  const httpRejected = validateLyon1FeedUrl('http://edt.univ-lyon1.fr/test.ics');
-  assert.equal(httpRejected.ok, false);
+  const httpUpgraded = validateLyon1FeedUrl('http://edt.univ-lyon1.fr/test.ics?a=1&amp;b=2');
+  assert.equal(httpUpgraded.ok, true);
+  if (httpUpgraded.ok) {
+    assert.equal(httpUpgraded.url, 'https://edt.univ-lyon1.fr/test.ics?a=1&b=2');
+  }
+
+  assert.equal(normalizeCalendarUrl('http://evil.com/test.ics'), 'http://evil.com/test.ics');
+  const externalHttpRejected = validateLyon1FeedUrl('http://evil.com/test.ics');
+  assert.equal(externalHttpRejected.ok, false);
 
   const externalRejected = validateLyon1FeedUrl('https://evil.com/test.ics');
   assert.equal(externalRejected.ok, false);
+});
+
+test('DEFAULT_NOTES_SETTINGS matches App_Notes_V6 initial defaults', () => {
+  assert.equal(DEFAULT_NOTES_SETTINGS.showSearchBar, false);
+  assert.equal(DEFAULT_NOTES_SETTINGS.showAllFilter, false);
+  assert.equal(DEFAULT_NOTES_SETTINGS.showWaitingFilter, false);
+  assert.equal(DEFAULT_NOTES_SETTINGS.showEmptyFilter, false);
+  assert.equal(DEFAULT_NOTES_SETTINGS.showAveragesTab, false);
+  assert.equal(DEFAULT_NOTES_SETTINGS.hidePendingInAverages, true);
+  assert.equal(DEFAULT_NOTES_SETTINGS.subjectSortOption, 'default');
+  assert.equal(DEFAULT_NOTES_SETTINGS.notifAlertMode, 'high');
+  assert.equal(DEFAULT_NOTES_SETTINGS.notifDetailMode, 'detailed');
+  assert.equal(DEFAULT_NOTES_SETTINGS.hapticsEnabled, true);
+  assert.equal(DEFAULT_NOTES_SETTINGS.coefOnboardingDone, false);
 });
 
 test('Defensive parseICS parses valid courses and ignores malformed entries', () => {

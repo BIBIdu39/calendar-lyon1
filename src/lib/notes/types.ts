@@ -91,3 +91,35 @@ export interface CompetencyCalculationResult {
   validationMessage: string;
   semesterOverallAverage: number | null;
 }
+
+export type SubjectSortOption = 'default' | 'highest' | 'lowest' | 'alpha' | 'recent';
+export type NotifAlertMode = 'high' | 'normal' | 'silent';
+export type NotifDetailMode = 'detailed' | 'discrete';
+
+export interface NotesDisplaySettings {
+  showSearchBar: boolean;
+  showAllFilter: boolean;
+  showWaitingFilter: boolean;
+  showEmptyFilter: boolean;
+  showAveragesTab: boolean;
+  hidePendingInAverages: boolean;
+  subjectSortOption: SubjectSortOption;
+  notifAlertMode: NotifAlertMode;
+  notifDetailMode: NotifDetailMode;
+  hapticsEnabled: boolean;
+  coefOnboardingDone: boolean;
+}
+
+export const DEFAULT_NOTES_SETTINGS: NotesDisplaySettings = {
+  showSearchBar: false,
+  showAllFilter: false,
+  showWaitingFilter: false,
+  showEmptyFilter: false,
+  showAveragesTab: false,
+  hidePendingInAverages: true,
+  subjectSortOption: 'default',
+  notifAlertMode: 'high',
+  notifDetailMode: 'detailed',
+  hapticsEnabled: true,
+  coefOnboardingDone: false
+};

@@ -66,6 +66,7 @@
   let selectedFilter = $state<CourseType | 'ALL'>('ALL');
   let showAddSheet = $state(false);
   let showLoginModal = $state(false);
+  let openNotesSettingsSignal = $state(0);
   let confirmLogoutAll = $state(false);
   let activeTeacherView = $state<string | null>(null);
   let selectedSubjectForColor = $state<string | null>(null);
@@ -127,6 +128,7 @@
   });
 
   function triggerHaptic() {
+    if (!notesStore.hapticsEnabled) return;
     if (typeof navigator !== 'undefined' && 'vibrate' in navigator) {
       try {
         navigator.vibrate(8);
@@ -663,7 +665,22 @@
         {/if}
 
         <div class="flex-1 overflow-y-auto no-scrollbar touch-scroll px-5 pt-1 pb-28 space-y-2.5">
-          {#if dayEvents.length === 0}
+          {#if !calendarStore.hasAdeSource && calendarStore.events.length === 0}
+            <div class="rounded-[24px] bg-surface border border-border p-7 text-center space-y-3 mt-4">
+              <Calendar size={24} class="mx-auto text-text-faint" />
+              <div class="text-sm font-bold">Emploi du temps ADE non configuré</div>
+              <p class="text-xs text-text-muted leading-relaxed">
+                Connecte ton compte CAS Lyon 1 ou colle ton lien iCal ADE pour afficher tes cours.
+              </p>
+              <button
+                type="button"
+                onclick={() => (showLoginModal = true)}
+                class="px-4 py-2.5 rounded-full bg-primary text-primary-fg text-xs font-bold active:scale-95 transition-transform"
+              >
+                Configurer mon emploi du temps
+              </button>
+            </div>
+          {:else if dayEvents.length === 0}
             <div class="rounded-[24px] bg-surface border border-border p-8 text-center space-y-2 mt-4">
               <Sparkles size={22} class="mx-auto text-text-faint" />
               <div class="text-sm font-bold">Aucun cours ce jour</div>
@@ -875,7 +892,22 @@
         </div>
 
         <div class="flex-1 overflow-y-auto no-scrollbar touch-scroll px-5 pb-28 space-y-5">
-          {#if agendaDays.length === 0}
+          {#if !calendarStore.hasAdeSource && calendarStore.events.length === 0}
+            <div class="rounded-[24px] bg-surface border border-border p-7 text-center space-y-3">
+              <Calendar size={24} class="mx-auto text-text-faint" />
+              <div class="text-sm font-bold">Emploi du temps ADE non configuré</div>
+              <p class="text-xs text-text-muted leading-relaxed">
+                Configure ton agenda via CAS ou en collant ton lien iCal ADE.
+              </p>
+              <button
+                type="button"
+                onclick={() => (showLoginModal = true)}
+                class="px-4 py-2.5 rounded-full bg-primary text-primary-fg text-xs font-bold active:scale-95 transition-transform"
+              >
+                Configurer mon emploi du temps
+              </button>
+            </div>
+          {:else if agendaDays.length === 0}
             <div class="rounded-[24px] bg-surface border border-border p-8 text-center text-xs text-text-muted">
               Aucun cours à venir sur les 14 prochains jours.
             </div>
@@ -928,7 +960,10 @@
       {/if}
 
     {:else if mainTab === 'notes'}
-      <NotesTab onRequestReconfigure={() => (showLoginModal = true)} />
+      <NotesTab
+        onRequestReconfigure={() => (showLoginModal = true)}
+        openSettingsSignal={openNotesSettingsSignal}
+      />
 
     {:else if mainTab === 'mail'}
       <MailTab />
@@ -956,8 +991,8 @@
           <div class="p-3 rounded-2xl bg-surface-elevated border border-border text-xs space-y-1">
             <div class="flex items-center justify-between">
               <span class="text-text-muted">Emploi du temps ADE</span>
-              <span class="font-bold {calendarStore.hasAdeSource ? 'text-emerald-500' : 'text-text-faint'}">
-                {calendarStore.hasAdeSource ? 'Actif' : 'Non configuré'}
+              <span class="font-bold {calendarStore.hasAdeSource ? 'text-emerald-500' : 'text-amber-500'}">
+                {calendarStore.hasAdeSource ? `Actif · ${calendarStore.events.length} cours` : 'Non configuré'}
               </span>
             </div>
             <div class="flex items-center justify-between">
@@ -970,6 +1005,26 @@
               <span class="text-text-muted">Stockage des jetons</span>
               <span class="font-bold">Android Keystore</span>
             </div>
+          </div>
+
+          <div class="flex gap-2">
+            <button
+              type="button"
+              onclick={() => (showLoginModal = true)}
+              class="flex-1 py-2.5 rounded-full bg-primary text-primary-fg text-xs font-bold active:scale-95 transition-transform"
+            >
+              Reconfigurer ADE / Tomuss
+            </button>
+            <button
+              type="button"
+              onclick={() => {
+                mainTab = 'notes';
+                openNotesSettingsSignal += 1;
+              }}
+              class="px-3.5 py-2.5 rounded-full bg-surface-elevated border border-border text-xs font-bold active:scale-95 transition-transform"
+            >
+              Réglages Notes
+            </button>
           </div>
 
           {#if profile?.detectedGroups && profile.detectedGroups.length > 0}
@@ -990,14 +1045,6 @@
               </div>
             </div>
           {/if}
-
-          <button
-            type="button"
-            onclick={() => (showLoginModal = true)}
-            class="w-full py-2.5 rounded-full bg-primary text-primary-fg text-xs font-bold active:scale-95 transition-transform"
-          >
-            Reconfigurer ADE / Tomuss
-          </button>
         </div>
 
         <!-- Messagerie indépendante -->

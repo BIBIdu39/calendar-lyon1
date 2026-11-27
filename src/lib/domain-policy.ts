@@ -10,12 +10,25 @@ export function isLyon1Host(hostname: string): boolean {
 }
 
 export function normalizeCalendarUrl(input?: string): string {
-  let url = (input || '').trim().replace(/^["']|["']$/g, '').trim();
+  let url = (input || '')
+    .trim()
+    .replace(/^["']|["']$/g, '')
+    .trim()
+    .replace(/&amp;/gi, '&');
   if (!url) return '';
   if (/^webcal:\/\//i.test(url)) {
     url = url.replace(/^webcal:\/\//i, 'https://');
   } else if (/^webcals:\/\//i.test(url)) {
     url = url.replace(/^webcals:\/\//i, 'https://');
+  } else if (/^http:\/\//i.test(url)) {
+    try {
+      const parsed = new URL(url);
+      if (isLyon1Host(parsed.hostname)) {
+        url = url.replace(/^http:\/\//i, 'https://');
+      }
+    } catch {
+      // Leave invalid URL unchanged
+    }
   }
   return url;
 }

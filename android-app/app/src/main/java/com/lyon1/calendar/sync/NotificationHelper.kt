@@ -16,16 +16,30 @@ import com.lyon1.calendar.MainActivity
 object NotificationHelper {
 
     const val CHANNEL_AGENDA = "ladouapp_agenda"
-    const val CHANNEL_NOTES = "ladouapp_notes"
+    const val CHANNEL_NOTES_HIGH = "ladouapp_notes"
+    const val CHANNEL_NOTES_NORMAL = "ladouapp_notes_normal"
+    const val CHANNEL_NOTES_SILENT = "ladouapp_notes_silent"
+    const val CHANNEL_NOTES = CHANNEL_NOTES_HIGH
     const val CHANNEL_MAIL = "ladouapp_mail"
 
     fun ensureChannels(context: Context) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
         val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
 
+        val silentNotes = NotificationChannel(
+            CHANNEL_NOTES_SILENT,
+            "Notes Tomuss (Silencieux)",
+            NotificationManager.IMPORTANCE_LOW
+        ).apply {
+            setSound(null, null)
+            enableVibration(false)
+        }
+
         val channels = listOf(
             NotificationChannel(CHANNEL_AGENDA, "Agenda & Emploi du temps", NotificationManager.IMPORTANCE_DEFAULT),
-            NotificationChannel(CHANNEL_NOTES, "Notes Tomuss", NotificationManager.IMPORTANCE_HIGH),
+            NotificationChannel(CHANNEL_NOTES_HIGH, "Notes Tomuss", NotificationManager.IMPORTANCE_HIGH),
+            NotificationChannel(CHANNEL_NOTES_NORMAL, "Notes Tomuss (Standard)", NotificationManager.IMPORTANCE_DEFAULT),
+            silentNotes,
             NotificationChannel(CHANNEL_MAIL, "Messagerie Lyon 1", NotificationManager.IMPORTANCE_DEFAULT)
         )
         channels.forEach { nm.createNotificationChannel(it) }
@@ -60,6 +74,12 @@ object NotificationHelper {
             .setStyle(NotificationCompat.BigTextStyle().bigText(body))
             .setAutoCancel(true)
             .setContentIntent(pending)
+
+        if (channelId == CHANNEL_NOTES_SILENT) {
+            builder.setPriority(NotificationCompat.PRIORITY_LOW).setSilent(true)
+        } else if (channelId == CHANNEL_NOTES_HIGH) {
+            builder.setPriority(NotificationCompat.PRIORITY_HIGH)
+        }
 
         try {
             NotificationManagerCompat.from(context).notify(notificationId, builder.build())

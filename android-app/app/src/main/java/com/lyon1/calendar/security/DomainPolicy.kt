@@ -53,11 +53,20 @@ object DomainPolicy {
     }
 
     fun normalizeCalendarUrl(rawInput: String?): String {
-        var url = (rawInput ?: "").trim().trim('"', '\'')
+        var url = (rawInput ?: "").trim().trim('"', '\'').replace("&amp;", "&", ignoreCase = true)
         if (url.startsWith("webcal://", ignoreCase = true)) {
             url = "https://" + url.substring(9)
         } else if (url.startsWith("webcals://", ignoreCase = true)) {
             url = "https://" + url.substring(10)
+        } else if (url.startsWith("http://", ignoreCase = true)) {
+            val host = try {
+                Uri.parse(url).host
+            } catch (_: Exception) {
+                null
+            }
+            if (isAllowedLyon1Host(host)) {
+                url = "https://" + url.substring(7)
+            }
         }
         return url
     }
