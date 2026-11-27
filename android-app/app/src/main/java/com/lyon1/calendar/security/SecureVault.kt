@@ -14,17 +14,35 @@ import androidx.security.crypto.MasterKey
 class SecureVault(private val context: Context) {
 
     private val prefs: SharedPreferences by lazy {
-        val masterKey = MasterKey.Builder(context.applicationContext)
-            .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
-            .build()
+        createOrResetEncryptedPrefs()
+    }
 
-        EncryptedSharedPreferences.create(
-            context.applicationContext,
-            VAULT_FILE_NAME,
-            masterKey,
-            EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
-            EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
-        )
+    private fun createOrResetEncryptedPrefs(): SharedPreferences {
+        val appCtx = context.applicationContext
+        fun openPrefs(): SharedPreferences {
+            val masterKey = MasterKey.Builder(appCtx)
+                .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
+                .build()
+
+            return EncryptedSharedPreferences.create(
+                appCtx,
+                VAULT_FILE_NAME,
+                masterKey,
+                EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+                EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
+            )
+        }
+
+        return try {
+            openPrefs()
+        } catch (_: Exception) {
+            // Recover cleanly if Keystore key or encrypted XML was invalidated after reinstall
+            try {
+                appCtx.deleteSharedPreferences(VAULT_FILE_NAME)
+            } catch (_: Exception) {
+            }
+            openPrefs()
+        }
     }
 
     var adeIcalUrl: String?

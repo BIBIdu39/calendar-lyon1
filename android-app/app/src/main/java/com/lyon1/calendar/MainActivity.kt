@@ -8,6 +8,7 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
@@ -86,12 +87,34 @@ class MainActivity : AppCompatActivity() {
             loadWithOverviewMode = true
         }
 
+        val assetPathHandler = WebViewAssetLoader.PathHandler { rawPath ->
+            val trimmed = rawPath.trimStart('/')
+            if (trimmed.contains("..")) return@PathHandler null
+            val candidates = when {
+                trimmed.isEmpty() || trimmed == "/" -> listOf("index.html")
+                trimmed == "widget" || trimmed == "widget/" -> listOf("widget.html", "widget/index.html")
+                else -> listOf(trimmed)
+            }
+            for (candidate in candidates) {
+                try {
+                    val stream = assets.open(candidate)
+                    val mime = guessMimeType(candidate)
+                    val encoding = if (isTextMime(mime)) "UTF-8" else null
+                    return@PathHandler WebResourceResponse(mime, encoding, stream)
+                } catch (_: Exception) {
+                    // Try next candidate
+                }
+            }
+            null
+        }
+
         val assetLoader = WebViewAssetLoader.Builder()
-            .addPathHandler("/", WebViewAssetLoader.AssetsPathHandler(this))
+            .addPathHandler("/", assetPathHandler)
             .build()
 
         bridge = LaDouappBridge(this, webView)
         webView.addJavascriptInterface(bridge, "LaDouappNative")
+        webView.webChromeClient = WebChromeClient()
 
         webView.webViewClient = object : WebViewClient() {
             override fun shouldInterceptRequest(
@@ -136,8 +159,33 @@ class MainActivity : AppCompatActivity() {
         if (savedInstanceState != null) {
             webView.restoreState(savedInstanceState)
         } else {
-            webView.loadUrl("${DomainPolicy.LOCAL_ASSET_ORIGIN}/index.html")
+            webView.loadUrl("${DomainPolicy.LOCAL_ASSET_ORIGIN}/")
         }
+    }
+
+    private fun guessMimeType(path: String): String {
+        val lower = path.lowercase()
+        return when {
+            lower.endsWith(".html") -> "text/html"
+            lower.endsWith(".js") || lower.endsWith(".mjs") -> "application/javascript"
+            lower.endsWith(".css") -> "text/css"
+            lower.endsWith(".json") || lower.endsWith(".webmanifest") -> "application/json"
+            lower.endsWith(".svg") -> "image/svg+xml"
+            lower.endsWith(".png") -> "image/png"
+            lower.endsWith(".jpg") || lower.endsWith(".jpeg") -> "image/jpeg"
+            lower.endsWith(".webp") -> "image/webp"
+            lower.endsWith(".woff2") -> "font/woff2"
+            lower.endsWith(".woff") -> "font/woff"
+            lower.endsWith(".ics") -> "text/calendar"
+            else -> "application/octet-stream"
+        }
+    }
+
+    private fun isTextMime(mime: String): Boolean {
+        return mime.startsWith("text/") ||
+            mime == "application/javascript" ||
+            mime == "application/json" ||
+            mime == "image/svg+xml"
     }
 
     fun launchCasSetup(onComplete: (String) -> Unit) {
