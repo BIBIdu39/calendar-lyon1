@@ -87,7 +87,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         val assetLoader = WebViewAssetLoader.Builder()
-            .addPathHandler("/", WebViewAssetLoader.AssetsPathHandler(this, "www"))
+            .addPathHandler("/", WebViewAssetLoader.AssetsPathHandler(this))
             .build()
 
         bridge = LaDouappBridge(this, webView)
