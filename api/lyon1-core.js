@@ -1,0 +1,1683 @@
+// @ts-nocheck
+// Core server-side connector for Université Claude Bernard Lyon 1 (CAS + ADE Direct Planning + Tomuss)
+// Stateless: credentials are forwarded directly over HTTPS to cas.univ-lyon1.fr and never stored server-side.
+
+const USER_AGENT =
+  'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36';
+
+const CAS_LOGIN_URL = 'https://cas.univ-lyon1.fr/cas/login';
+const EDT_DIRECT_INDEX_URL = 'https://edt.univ-lyon1.fr/direct/index.jsp';
+const EDT_MYPLANNING_URL = 'https://edt.univ-lyon1.fr/direct/myplanning.jsp';
+const EDT_PORTAL_URL = 'https://edt.univ-lyon1.fr/portal/index.html';
+const EDT_GWT_BASE = 'https://edt.univ-lyon1.fr/direct/gwtdirectplanning/';
+const TOMUSS_URL = 'https://tomuss.univ-lyon1.fr/';
+
+const PRIVATE_IP_OR_HOST_RE =
+  /^(localhost|127\.|10\.|192\.168\.|169\.254\.|0\.0\.0\.0|172\.(1[6-9]|2\d|3[0-1])\.|\[?::1\]?|\[?fe80:|\[?fc00:|\[?fd)/i;
+
+export function isLyon1Host(hostname) {
+  const h = (hostname || '').toLowerCase();
+  return h === 'univ-lyon1.fr' || h.endsWith('.univ-lyon1.fr');
+}
+
+export function validateExternalCalendarUrl(rawUrl, requireLyon1 = false) {
+  let urlStr = String(rawUrl || '').trim();
+  if (urlStr.startsWith('webcal://')) urlStr = urlStr.replace(/^webcal:\/\//i, 'https://');
+  if (urlStr.startsWith('webcals://')) urlStr = urlStr.replace(/^webcals:\/\//i, 'https://');
+
+  let parsed;
+  try {
+    parsed = new URL(urlStr);
+  } catch {
+    throw new Error('URL de calendrier invalide.');
+  }
+
+  if (parsed.protocol !== 'https:') {
+    throw new Error('Seules les URLs HTTPS sécurisées sont autorisées.');
+  }
+
+  const host = parsed.hostname.toLowerCase();
+  if (PRIVATE_IP_OR_HOST_RE.test(host) || host.endsWith('.local') || host.endsWith('.internal')) {
+    throw new Error('Adresse hôte interdite par la politique de sécurité.');
+  }
+
+  if (requireLyon1 && !isLyon1Host(host)) {
+    throw new Error('Seuls les serveurs officiels univ-lyon1.fr peuvent recevoir une session authentifiée.');
+  }
+
+  return parsed.toString();
+}
+
+function normalizeCookiePath(path) {
+  if (!path || path === '/') return '/';
+  const trimmed = String(path).trim();
+  if (!trimmed || trimmed === '/') return '/';
+  return trimmed.replace(/\/+$/, '') || '/';
+}
+
+// Path-aware CookieJar so edt.univ-lyon1.fr JSESSIONID cookies for /direct, /portal, and /jsp never clobber each other!
+class CookieJar {
+  constructor(initial = []) {
+    // Array of { domain, path, name, value }
+    this.entries = [];
+    if (Array.isArray(initial)) {
+      this.entries = initial
+        .filter((c) => c && c.domain && c.name && c.value)
+        .map((c) => ({
+          domain: String(c.domain).toLowerCase().replace(/^\./, ''),
+          path: normalizeCookiePath(c.path),
+          name: String(c.name),
+          value: String(c.value)
+        }));
+    } else if (initial && typeof initial === 'object') {
+      // Backwards-compatible with old { domain: { name: value } } format
+      for (const [domain, cookies] of Object.entries(initial)) {
+        if (cookies && typeof cookies === 'object') {
+          for (const [name, value] of Object.entries(cookies)) {
+            if (typeof value === 'string') {
+              this.setCookie(domain, '/', name, value);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  setCookie(domain, path, name, value) {
+    const d = String(domain).toLowerCase().replace(/^\./, '');
+    const p = normalizeCookiePath(path);
+    const idx = this.entries.findIndex((c) => c.domain === d && c.path === p && c.name === name);
+    if (!value || value === '""') {
+      if (idx >= 0) this.entries.splice(idx, 1);
+      return;
+    }
+    if (idx >= 0) {
+      this.entries[idx].value = value;
+    } else {
+      this.entries.push({ domain: d, path: p, name, value });
+    }
+  }
+
+  clearCookiesFor(domain, pathPrefix = null) {
+    const d = String(domain).toLowerCase().replace(/^\./, '');
+    const normPrefix = pathPrefix ? normalizeCookiePath(pathPrefix) : null;
+    this.entries = this.entries.filter((c) => {
+      if (c.domain !== d) return true;
+      if (!normPrefix) return false;
+      return !(c.path === normPrefix || c.path.startsWith(normPrefix + '/'));
+    });
+  }
+
+  capture(urlStr, headers) {
+    let parsed;
+    try {
+      parsed = new URL(urlStr);
+    } catch {
+      return;
+    }
+    const setCookies =
+      typeof headers.getSetCookie === 'function'
+        ? headers.getSetCookie()
+        : headers.get('set-cookie')
+          ? [headers.get('set-cookie')]
+          : [];
+
+    for (const raw of setCookies) {
+      if (!raw) continue;
+      const parts = raw.split(';').map((p) => p.trim());
+      const [nameVal, ...attrs] = parts;
+      const eqIdx = nameVal.indexOf('=');
+      if (eqIdx <= 0) continue;
+      const name = nameVal.slice(0, eqIdx).trim();
+      const value = nameVal.slice(eqIdx + 1).trim();
+
+      let domain = parsed.hostname;
+      let path = '/';
+      let expired = false;
+      for (const attr of attrs) {
+        const lower = attr.toLowerCase();
+        if (lower.startsWith('domain=')) {
+          domain = attr.slice(7).trim().replace(/^\./, '');
+        } else if (lower.startsWith('path=')) {
+          path = attr.slice(5).trim() || '/';
+        } else if (lower === 'max-age=0' || lower.includes('expires=thu, 01 jan 1970')) {
+          expired = true;
+        }
+      }
+
+      this.setCookie(domain, path, name, expired ? '' : value);
+    }
+  }
+
+  headerFor(urlStr) {
+    let parsed;
+    try {
+      parsed = new URL(urlStr);
+    } catch {
+      return '';
+    }
+    const host = parsed.hostname.toLowerCase();
+    const pathname = parsed.pathname || '/';
+
+    // Prefer more specific paths first (RFC 6265)
+    const matching = this.entries
+      .filter((c) => {
+        const hostOk = host === c.domain || host.endsWith('.' + c.domain);
+        const pathOk =
+          c.path === '/' || pathname === c.path || pathname.startsWith(c.path + '/');
+        return hostOk && pathOk;
+      })
+      .sort((a, b) => b.path.length - a.path.length);
+
+    // Deduplicate by cookie name keeping the most specific path match
+    const seen = new Set();
+    const pairs = [];
+    for (const c of matching) {
+      if (!seen.has(c.name)) {
+        seen.add(c.name);
+        pairs.push(`${c.name}=${c.value}`);
+      }
+    }
+    return pairs.join('; ');
+  }
+
+  hasCookie(name) {
+    return this.entries.some((c) => c.name === name);
+  }
+
+  toJSON() {
+    return this.entries;
+  }
+}
+
+async function fetchWithRedirects(jar, url, options = {}, maxHops = 10) {
+  let currentUrl = url;
+  let currentMethod = options.method || 'GET';
+  let currentBody = options.body;
+  let currentHeaders = { ...(options.headers || {}) };
+  const hops = [];
+
+  for (let hop = 0; hop < maxHops; hop++) {
+    hops.push(currentUrl);
+    const cookieHeader = jar.headerFor(currentUrl);
+    const headers = {
+      'User-Agent': USER_AGENT,
+      Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+      'Accept-Language': 'fr-FR,fr;q=0.9,en;q=0.8',
+      ...currentHeaders
+    };
+    if (cookieHeader) headers.Cookie = cookieHeader;
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 12000);
+    let res;
+    try {
+      res = await fetch(currentUrl, {
+        method: currentMethod,
+        headers,
+        body: currentMethod === 'GET' || currentMethod === 'HEAD' ? undefined : currentBody,
+        redirect: 'manual',
+        signal: controller.signal
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+
+    jar.capture(currentUrl, res.headers);
+
+    if (res.status >= 300 && res.status < 400) {
+      const loc = res.headers.get('location');
+      if (!loc) return { res, url: currentUrl, text: '', hops };
+      currentUrl = new URL(loc, currentUrl).toString();
+      if (res.status === 301 || res.status === 302 || res.status === 303) {
+        currentMethod = 'GET';
+        currentBody = undefined;
+        delete currentHeaders['Content-Type'];
+        delete currentHeaders['Origin'];
+      }
+      continue;
+    }
+
+    const text = await res.text();
+    return { res, url: currentUrl, text, hops };
+  }
+
+  throw new Error('Trop de redirections lors de la connexion au portail Lyon 1.');
+}
+
+// Cached GWT Direct Planning configuration (auto-refreshed every 30 min from live Lyon 1 ADE)
+let gwtConfigCache = {
+  fetchedAt: 0,
+  permutation: '16F5CC902B1A55BF567E5E1F1B02C0D1',
+  myPlanningStrong: 'E3E2173A11FF04C6E8A538A7E7A002AF',
+  directPlanningStrong: 'AF8E80FD952FAE1F1E1D64FCA0763541',
+  webClientStrong: '5EB99F51B592E97DD3B5315B286394D6'
+};
+
+async function getGwtConfig() {
+  if (Date.now() - gwtConfigCache.fetchedAt < 30 * 60 * 1000) {
+    return gwtConfigCache;
+  }
+  try {
+    const r = await fetch(EDT_GWT_BASE + 'gwtdirectplanning.nocache.js', {
+      headers: { 'User-Agent': USER_AGENT }
+    });
+    if (r.ok) {
+      const txt = await r.text();
+      const perm = txt.match(/['"]([A-F0-9]{32})['"]/)?.[1];
+      if (perm) {
+        const r2 = await fetch(EDT_GWT_BASE + perm + '.cache.html', {
+          headers: { 'User-Agent': USER_AGENT }
+        });
+        if (r2.ok) {
+          const js = await r2.text();
+          const mp = js.match(/'MyPlanningClientServiceProxy','([A-F0-9]{32})'/)?.[1];
+          const dp = js.match(/'DirectPlanningServiceProxy','([A-F0-9]{32})'/)?.[1];
+          const wc = js.match(/'WebClientServiceProxy','([A-F0-9]{32})'/)?.[1];
+          gwtConfigCache = {
+            fetchedAt: Date.now(),
+            permutation: perm,
+            myPlanningStrong: mp || gwtConfigCache.myPlanningStrong,
+            directPlanningStrong: dp || gwtConfigCache.directPlanningStrong,
+            webClientStrong: wc || gwtConfigCache.webClientStrong
+          };
+        }
+      }
+    }
+  } catch {
+    // Keep verified fallbacks
+  }
+  return gwtConfigCache;
+}
+
+const GWT_B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_$';
+function encodeGwtLong(num) {
+  let n = BigInt(num || 0);
+  if (n === 0n) return 'A';
+  let out = '';
+  while (n > 0n) {
+    out = GWT_B64[Number(n & 63n)] + out;
+    n >>= 6n;
+  }
+  return out;
+}
+
+export function parseGwtResponse(text) {
+  if (!text || !text.startsWith('//OK[')) return null;
+  try {
+    const inner = text.slice(4);
+    const tableMatch = inner.match(/,(\[(?:"(?:\\.|[^"\\])*"(?:,"(?:\\.|[^"\\])*")*)?\]),\d+,\d+\]$/);
+    // GWT RPC encodes JS escapes like \x3D (=), \x27 ('), \x26 (&), \' which are valid JS but invalid JSON
+    const rawTable = tableMatch ? tableMatch[1] : null;
+    const jsonSafeTable = rawTable
+      ? rawTable.replace(/\\(\\|x([0-9a-fA-F]{2})|')/g, (m, esc, hex) => {
+          if (esc === '\\') return '\\\\';
+          if (hex) return `\\u00${hex}`;
+          if (esc === "'") return "'";
+          return m;
+        })
+      : null;
+    const stringTable = jsonSafeTable ? JSON.parse(jsonSafeTable) : [];
+    const prefixNumsStr = tableMatch ? inner.slice(1, inner.length - tableMatch[0].length) : inner.slice(1, -1);
+    const tokens = prefixNumsStr ? prefixNumsStr.split(',').map((t) => t.trim()) : [];
+    return { raw: text, tokens, stringTable };
+  } catch {
+    return null;
+  }
+}
+
+async function callGwtRpc(jar, proxyName, payload, referer = EDT_DIRECT_INDEX_URL) {
+  const cfg = await getGwtConfig();
+  const url = EDT_GWT_BASE + proxyName;
+  const cookieHeader = jar.headerFor(url);
+  const headers = {
+    'User-Agent': USER_AGENT,
+    'Content-Type': 'text/x-gwt-rpc; charset=UTF-8',
+    'X-GWT-Permutation': cfg.permutation,
+    'X-GWT-Module-Base': EDT_GWT_BASE,
+    Origin: 'https://edt.univ-lyon1.fr',
+    Referer: referer
+  };
+  if (cookieHeader) headers.Cookie = cookieHeader;
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 12000);
+  try {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers,
+      body: payload,
+      signal: controller.signal
+    });
+    jar.capture(url, res.headers);
+    const text = await res.text();
+    return { status: res.status, text, parsed: parseGwtResponse(text) };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// ============================================================================
+// Exact ADE Direct Planning custom wire-format parser (sG/wG/tG/yG/uG/UM/ZM/dN/yP/rP)
+// Matches decompiled 16F5CC902B1A55BF567E5E1F1B02C0D1.cache.html
+// ============================================================================
+
+function adeReadHeader(str, cur) {
+  if (str[cur.i] !== '{') {
+    throw new Error(`Expected '{' at ${cur.i}`);
+  }
+  cur.i += 1;
+  let db = false;
+  if (str[cur.i] === '}') {
+    db = true;
+    cur.i += 1;
+  }
+  return db;
+}
+
+function adeReadQuotedRaw(str, cur) {
+  if (str[cur.i] !== '"') {
+    throw new Error(`Expected '"' at ${cur.i}`);
+  }
+  const start = cur.i + 1;
+  const end = str.indexOf('"', start);
+  if (end === -1) {
+    throw new Error(`Unterminated '"' at ${cur.i}`);
+  }
+  cur.i = end + 1;
+  return str.slice(start, end);
+}
+
+function adeReadInt(str, cur) {
+  const raw = adeReadQuotedRaw(str, cur);
+  if (raw === '') return null;
+  const n = parseInt(raw, 10);
+  return Number.isNaN(n) ? null : n;
+}
+
+function adeReadBool(str, cur) {
+  const raw = adeReadQuotedRaw(str, cur);
+  if (raw === '') return null;
+  return raw.toLowerCase() === 'true';
+}
+
+function adeReadDouble(str, cur) {
+  const raw = adeReadQuotedRaw(str, cur);
+  if (raw === '') return null;
+  const n = parseFloat(raw);
+  return Number.isNaN(n) ? null : n;
+}
+
+function adeReadString(str, cur) {
+  const raw = adeReadQuotedRaw(str, cur);
+  return raw.replace(/&quot;/g, '"');
+}
+
+function adeReadCount(str, cur) {
+  if (str[cur.i] !== '[') {
+    throw new Error(`Expected '[' at ${cur.i}`);
+  }
+  const close = str.indexOf(']', cur.i + 1);
+  if (close === -1) {
+    throw new Error(`Unterminated '[' at ${cur.i}`);
+  }
+  const n = parseInt(str.slice(cur.i + 1, close), 10);
+  cur.i = close + 1;
+  return Number.isNaN(n) ? 0 : n;
+}
+
+// LJ: PJ/QJ field {type, key, label, value, p, u}
+function adeReadField(str, cur) {
+  adeReadHeader(str, cur);
+  const type = adeReadString(str, cur);
+  const key = adeReadString(str, cur);
+  const label = adeReadString(str, cur);
+  const value = adeReadString(str, cur);
+  const p = adeReadBool(str, cur);
+  const u = adeReadBool(str, cur);
+  return { type, key, label, value, p, u };
+}
+
+// UM: WM resource/folder base
+function adeReadResourceBase(str, cur) {
+  adeReadHeader(str, cur);
+  const id = adeReadInt(str, cur); // a.k
+  const isFolder = Boolean(adeReadBool(str, cur)); // a.n
+  const j = adeReadInt(str, cur);
+  const f = adeReadInt(str, cur);
+  const r = adeReadInt(str, cur);
+  const g = adeReadInt(str, cur);
+  const p = adeReadInt(str, cur);
+  const o = Boolean(adeReadBool(str, cur));
+  const fieldCount = adeReadCount(str, cur);
+  const fields = [];
+  for (let i = 0; i < fieldCount; i++) {
+    fields.push(adeReadField(str, cur));
+  }
+  const category = adeReadString(str, cur); // a.q (in ADE search results, this holds the resource/folder display name!)
+  const nameField =
+    fields.find((fld) => /^name$/i.test(fld.key)) ||
+    fields.find((fld) => fld.value && fld.value.trim().length > 0);
+  const name = (nameField?.value || category || '').trim();
+  return { id, isFolder, j, f, r, g, p, o, fields, category, name };
+}
+
+// ZM: $M search result leaf
+function adeReadSearchLeaf(str, cur) {
+  const base = adeReadResourceBase(str, cur);
+  const extraCount = adeReadCount(str, cur);
+  const extraIds = [];
+  for (let i = 0; i < extraCount; i++) {
+    extraIds.push(adeReadInt(str, cur));
+  }
+  return { ...base, extraIds };
+}
+
+// dN: gN SearchResultFolder (recursive!)
+function adeReadSearchFolder(str, cur) {
+  const base = adeReadResourceBase(str, cur);
+  const leafCount = adeReadCount(str, cur);
+  const leaves = [];
+  for (let i = 0; i < leafCount; i++) {
+    leaves.push(adeReadSearchLeaf(str, cur));
+  }
+  const subCount = adeReadCount(str, cur);
+  const subfolders = [];
+  for (let i = 0; i < subCount; i++) {
+    subfolders.push(adeReadSearchFolder(str, cur));
+  }
+  return { ...base, leaves, subfolders };
+}
+
+export function parseAdeSearchResultFolder(rawStr) {
+  if (!rawStr || typeof rawStr !== 'string' || !rawStr.startsWith('{')) {
+    return null;
+  }
+  try {
+    const cur = { i: 0 };
+    return adeReadSearchFolder(rawStr, cur);
+  } catch {
+    return null;
+  }
+}
+
+// yP: AP tree resource node (method4getChildren item)
+function adeReadTreeNode(str, cur) {
+  const base = adeReadResourceBase(str, cur);
+  const a = adeReadString(str, cur);
+  const b = adeReadInt(str, cur);
+  const d = adeReadInt(str, cur);
+  const cCount = adeReadCount(str, cur);
+  for (let i = 0; i < cCount; i++) {
+    // QO
+    adeReadHeader(str, cur);
+    adeReadInt(str, cur); // g
+    adeReadString(str, cur); // j
+    adeReadBool(str, cur); // i
+    adeReadString(str, cur); // b
+    adeReadInt(str, cur); // a
+    adeReadDouble(str, cur); // o
+    adeReadDouble(str, cur); // p
+    adeReadBool(str, cur); // f
+    // aR
+    adeReadHeader(str, cur);
+    adeReadString(str, cur);
+    adeReadString(str, cur);
+    adeReadInt(str, cur); // n
+    adeReadString(str, cur); // c
+    adeReadString(str, cur); // d
+    adeReadString(str, cur); // e
+  }
+  const eCount = adeReadCount(str, cur);
+  for (let i = 0; i < eCount; i++) {
+    // IR
+    adeReadHeader(str, cur);
+    adeReadInt(str, cur); // d
+    adeReadString(str, cur); // e
+    adeReadInt(str, cur); // a
+    adeReadBool(str, cur); // b
+    adeReadBool(str, cur); // c
+  }
+  return { ...base, extraA: a, extraB: b, extraD: d };
+}
+
+// rP: bQ tree children response (method4getChildren return value!)
+export function parseAdeTreeChildren(rawStr) {
+  if (!rawStr || typeof rawStr !== 'string' || !rawStr.startsWith('{')) {
+    return null;
+  }
+  try {
+    const cur = { i: 0 };
+    adeReadHeader(rawStr, cur);
+    adeReadQuotedRaw(rawStr, cur); // a.d (long)
+    const parent = adeReadTreeNode(rawStr, cur);
+    const childCount = adeReadCount(rawStr, cur);
+    const children = [];
+    for (let i = 0; i < childCount; i++) {
+      children.push(adeReadTreeNode(rawStr, cur));
+    }
+    const hasMore = Boolean(adeReadBool(rawStr, cur));
+    return { parent, children, hasMore };
+  } catch {
+    return null;
+  }
+}
+
+function escapeAdeString(val) {
+  return String(val ?? '').replace(/"/g, '&quot;');
+}
+
+// zP: serialize an AP tree node to pass into method4getChildren
+function serializeAdeTreeNode(node) {
+  const k = node?.id ?? -100;
+  const n = node?.isFolder ?? true;
+  const j = node?.j ?? -1;
+  const f = node?.f ?? -1;
+  const r = node?.r ?? -1;
+  const g = node?.g ?? -1;
+  const p = node?.p ?? 0;
+  const o = node?.o ?? false;
+  const q = escapeAdeString(node?.category ?? '');
+  const a = escapeAdeString(node?.extraA ?? '');
+  const b = node?.extraB ?? 0;
+  const d = node?.extraD ?? 0;
+  return `{"${k}""${n}""${j}""${f}""${r}""${g}""${p}""${o}"[0]"${q}""${a}""${b}""${d}"[0][0]`;
+}
+
+// ============================================================================
+// ADE GWT Session Establishment (Q3b -> method39isSsoConnected -> R3b -> P3b)
+// ============================================================================
+
+function extractTicketFromPageResult(pageRes) {
+  const urlsToInspect = [pageRes?.url, ...(pageRes?.hops || [])].filter(Boolean);
+  for (const u of urlsToInspect) {
+    try {
+      const parsed = new URL(u);
+      const ticket = parsed.searchParams.get('ticket');
+      if (ticket) {
+        return { ticket, search: parsed.search || `?ticket=${ticket}` };
+      }
+    } catch {
+      // Ignore malformed URL
+    }
+  }
+  return { ticket: null, search: null };
+}
+
+function extractProjectsFromGwtProjectList(parsed) {
+  if (!parsed) return [];
+  const { tokens, stringTable } = parsed;
+  const projects = [];
+  const projTypeIdx = stringTable.findIndex((s) => s.includes('rpc.data.Project/')) + 1;
+
+  if (projTypeIdx > 0) {
+    for (let i = 0; i < tokens.length; i++) {
+      if (Number(tokens[i]) === projTypeIdx) {
+        // GWT reads right-to-left: oR reads b.a (int id), b.b (String name), bool
+        const idNum = Number(tokens[i - 1]);
+        const nameIdx = Number(tokens[i - 2]);
+        const name =
+          Number.isInteger(nameIdx) && nameIdx >= 1 && nameIdx <= stringTable.length
+            ? stringTable[nameIdx - 1]
+            : '';
+        if (Number.isInteger(idNum) && idNum >= 0 && idNum < 10000) {
+          projects.push({ id: String(idNum), name });
+        }
+      }
+    }
+  }
+
+  return projects;
+}
+
+function extractProjectsFromLoginResponse(parsed) {
+  if (!parsed) return [];
+  const { tokens, stringTable } = parsed;
+  const projects = [];
+  const ppIdx = stringTable.findIndex((s) => s.includes('ProjectParameter/')) + 1;
+  if (ppIdx > 0) {
+    for (let i = 0; i < tokens.length; i++) {
+      if (Number(tokens[i]) === ppIdx) {
+        // Scan nearby tokens for small integer projectId and year-like string name
+        let name = '';
+        for (let j = Math.max(0, i - 14); j < i; j++) {
+          const idx = Number(tokens[j]);
+          if (Number.isInteger(idx) && idx >= 1 && idx <= stringTable.length) {
+            const s = stringTable[idx - 1];
+            if (s && !s.startsWith('com.') && !s.startsWith('java.') && s.length >= 2) {
+              name = s;
+            }
+          }
+        }
+        for (let j = Math.max(0, i - 14); j < i; j++) {
+          const val = tokens[j];
+          if (/^\d{1,3}$/.test(val)) {
+            const num = Number(val);
+            if (num >= 0 && num <= 200 && num !== ppIdx) {
+              if (!projects.some((p) => p.id === String(num))) {
+                projects.push({ id: String(num), name });
+                break;
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  return projects;
+}
+
+function buildDirectLoginPayload(cfg, clientIdToken, opts) {
+  const {
+    a = '0',
+    d = '1',
+    e = '1',
+    loc = 'en',
+    search = null,
+    ticket = null,
+    proxy = 'WebClientServiceProxy'
+  } = opts;
+  const isWebClient = proxy === 'WebClientServiceProxy';
+  const strongName = isWebClient ? cfg.webClientStrong : cfg.myPlanningStrong;
+  const serviceIface = isWebClient
+    ? 'com.adesoft.gwt.core.client.rpc.WebClientServiceProxy'
+    : 'com.adesoft.gwt.directplan.client.rpc.MyPlanningClientServiceProxy';
+
+  const strings = [
+    EDT_GWT_BASE, // 1
+    strongName, // 2
+    serviceIface, // 3
+    'method1login', // 4
+    'J', // 5
+    'com.adesoft.gwt.core.client.rpc.data.LoginRequest/3705388826', // 6
+    'java.lang.String/2004016611', // 7
+    'com.adesoft.gwt.directplan.client.rpc.data.DirectLoginRequest/635437471', // 8
+    '', // 9
+    loc // 10
+  ];
+
+  let jIdx = '0';
+  let kIdx = '0';
+  if (search) {
+    strings.push(search);
+    jIdx = String(strings.length);
+  }
+  if (ticket) {
+    strings.push(ticket);
+    kIdx = String(strings.length);
+  }
+
+  return [
+    '7', '0', String(strings.length),
+    ...strings,
+    '1', '2', '3', '4', '3', '5', '6', '7',
+    clientIdToken,
+    '8', a, '0', '0', d, e, '9', '9', '-1', jIdx, kIdx,
+    '10', ''
+  ].join('|');
+}
+
+async function callLoadProject(jar, cfg, clientIdToken, projectId, referer) {
+  const safeId = /^\d{1,6}$/.test(String(projectId)) ? String(projectId) : '1';
+  // Exact P3b call: WebClientServiceProxy.method6loadProject(clientId, projectId, false)
+  const wcPayload = [
+    '7', '0', '7',
+    EDT_GWT_BASE,
+    cfg.webClientStrong,
+    'com.adesoft.gwt.core.client.rpc.WebClientServiceProxy',
+    'method6loadProject',
+    'J', 'I', 'Z',
+    '1', '2', '3', '4', '3', '5', '6', '7',
+    clientIdToken, safeId, '0', ''
+  ].join('|');
+  await callGwtRpc(jar, 'WebClientServiceProxy', wcPayload, referer);
+
+  // Also DirectPlanningServiceProxy.method13loadProject(clientId, projectId, true)
+  const dpPayload = [
+    '7', '0', '7',
+    EDT_GWT_BASE,
+    cfg.directPlanningStrong,
+    'com.adesoft.gwt.directplan.client.rpc.DirectPlanningServiceProxy',
+    'method13loadProject',
+    'J', 'I', 'Z',
+    '1', '2', '3', '4', '3', '5', '6', '7',
+    clientIdToken, safeId, '1', ''
+  ].join('|');
+  await callGwtRpc(jar, 'DirectPlanningServiceProxy', dpPayload, referer);
+}
+
+async function checkIsSsoConnected(jar, cfg, clientIdToken, referer) {
+  const payload = [
+    '7', '0', '5',
+    EDT_GWT_BASE,
+    cfg.webClientStrong,
+    'com.adesoft.gwt.core.client.rpc.WebClientServiceProxy',
+    'method39isSsoConnected',
+    'J',
+    '1', '2', '3', '4', '1', '5',
+    clientIdToken, ''
+  ].join('|');
+  const res = await callGwtRpc(jar, 'WebClientServiceProxy', payload, referer);
+  return Boolean(res.parsed && res.parsed.tokens[0] === '1');
+}
+
+// Establish an authenticated ADE GWT Direct Planning session on /direct/index.jsp or /direct/myplanning.jsp
+async function gwtEstablishSession(jar, projectId = '1', targetPageUrl = EDT_DIRECT_INDEX_URL, initialPageRes = null) {
+  const cfg = await getGwtConfig();
+  const safeProj = /^\d{1,6}$/.test(String(projectId)) ? String(projectId) : '1';
+
+  let pageRes = initialPageRes || (await fetchWithRedirects(jar, targetPageUrl));
+  if (pageRes.url.includes('cas.univ-lyon1.fr/cas/login')) {
+    return { ok: false, stage: 'cas_expired', detail: 'redirected_to_cas' };
+  }
+
+  let clientIdToken = encodeGwtLong(Date.now());
+  let { ticket, search } = extractTicketFromPageResult(pageRes);
+  let isSso = await checkIsSsoConnected(jar, cfg, clientIdToken, pageRes.url);
+
+  // Self-heal stale /direct JSESSIONID: wipe /direct cookie while keeping CAS TGC, then re-visit to get fresh ticket/session!
+  if (!isSso && !ticket && jar.hasCookie('TGC')) {
+    jar.clearCookiesFor('edt.univ-lyon1.fr', '/direct');
+    pageRes = await fetchWithRedirects(jar, targetPageUrl);
+    if (pageRes.url.includes('cas.univ-lyon1.fr/cas/login')) {
+      return { ok: false, stage: 'cas_expired', detail: 'tgc_expired_on_refresh' };
+    }
+    ({ ticket, search } = extractTicketFromPageResult(pageRes));
+    clientIdToken = encodeGwtLong(Date.now() + 1);
+    isSso = await checkIsSsoConnected(jar, cfg, clientIdToken, pageRes.url);
+  }
+
+  // Pair each ADE Direct page with its exact CAS-configured login proxy:
+  //   /direct/index.jsp      -> WebClientServiceProxy.method1login
+  //   /direct/myplanning.jsp -> MyPlanningClientServiceProxy.method1login
+  const isMyPlanning = targetPageUrl.toLowerCase().includes('myplanning');
+  const primaryProxy = isMyPlanning ? 'MyPlanningClientServiceProxy' : 'WebClientServiceProxy';
+  const secondaryProxy = isMyPlanning ? 'WebClientServiceProxy' : 'MyPlanningClientServiceProxy';
+
+  const loginVariants = [];
+  if (isSso) {
+    loginVariants.push({ proxy: primaryProxy, a: '0', d: '1', e: '1', loc: 'en' });
+    loginVariants.push({ proxy: secondaryProxy, a: '0', d: '1', e: '1', loc: 'en' });
+  }
+  if (ticket) {
+    loginVariants.push({ proxy: primaryProxy, a: '0', d: '1', e: '0', loc: 'en', search, ticket });
+    loginVariants.push({ proxy: secondaryProxy, a: '0', d: '1', e: '0', loc: 'en', search, ticket });
+  }
+  if (!isSso) {
+    loginVariants.push({ proxy: primaryProxy, a: '0', d: '1', e: '1', loc: 'en' });
+    loginVariants.push({ proxy: secondaryProxy, a: '0', d: '1', e: '1', loc: 'en' });
+  }
+
+  let loginOk = false;
+  let loginParsed = null;
+  let lastLoginMsg = '';
+
+  for (const v of loginVariants) {
+    const loginPayload = buildDirectLoginPayload(cfg, clientIdToken, v);
+    const loginRes = await callGwtRpc(jar, v.proxy, loginPayload, pageRes.url);
+    if (loginRes.parsed) {
+      const errStr = loginRes.parsed.stringTable.find(
+        (s) =>
+          !s.startsWith('com.adesoft.') &&
+          /^Msg(InvalidLogin|LoginError|NoProject|SessionExpired)/i.test(s)
+      );
+      if (!errStr) {
+        loginOk = true;
+        loginParsed = loginRes.parsed;
+        break;
+      }
+      lastLoginMsg = errStr;
+    } else if (loginRes.text) {
+      lastLoginMsg = loginRes.text.slice(0, 80);
+    }
+  }
+
+  if (!loginOk) {
+    return {
+      ok: false,
+      stage: 'gwt_sso_rejected',
+      detail: `sso=${isSso},ticket=${Boolean(ticket)},msg=${lastLoginMsg || 'none'}`
+    };
+  }
+
+  // Discover available projects from MyPlanningLoginReponse AND WebClientServiceProxy.method4getProjectList
+  let discoveredProjects = extractProjectsFromLoginResponse(loginParsed);
+  try {
+    const projListPayload = [
+      '7', '0', '5',
+      EDT_GWT_BASE,
+      cfg.webClientStrong,
+      'com.adesoft.gwt.core.client.rpc.WebClientServiceProxy',
+      'method4getProjectList',
+      'J',
+      '1', '2', '3', '4', '1', '5',
+      clientIdToken, ''
+    ].join('|');
+    const projRes = await callGwtRpc(jar, 'WebClientServiceProxy', projListPayload, pageRes.url);
+    if (projRes.parsed) {
+      const fromList = extractProjectsFromGwtProjectList(projRes.parsed);
+      for (const p of fromList) {
+        if (!discoveredProjects.some((x) => x.id === p.id)) {
+          discoveredProjects.push(p);
+        }
+      }
+    }
+  } catch {
+    // Keep projects from login response
+  }
+
+  // Order projects: current academic year first, then requested safeProj, then the rest
+  const now = new Date();
+  const acadStartYear = now.getMonth() >= 7 ? now.getFullYear() : now.getFullYear() - 1;
+  const yearTag = `${acadStartYear}-${acadStartYear + 1}`;
+  const orderedProjectIds = [];
+  const pushProj = (id) => {
+    if (id != null && /^\d{1,6}$/.test(String(id)) && !orderedProjectIds.includes(String(id))) {
+      orderedProjectIds.push(String(id));
+    }
+  };
+  for (const p of discoveredProjects) {
+    if (p.name && p.name.includes(yearTag)) pushProj(p.id);
+  }
+  pushProj(safeProj);
+  for (const p of discoveredProjects) pushProj(p.id);
+
+  const activeProjectId = orderedProjectIds[0] || safeProj;
+  await callLoadProject(jar, cfg, clientIdToken, activeProjectId, pageRes.url);
+
+  // Auto-discover student's own linked resource ID
+  let linkedResourceId = null;
+  try {
+    const linkedPayload = [
+      '7', '0', '5',
+      EDT_GWT_BASE,
+      cfg.directPlanningStrong,
+      'com.adesoft.gwt.directplan.client.rpc.DirectPlanningServiceProxy',
+      'method16getLinkedResource',
+      'J',
+      '1', '2', '3', '4', '1', '5',
+      clientIdToken, ''
+    ].join('|');
+    const linkedRes = await callGwtRpc(jar, 'DirectPlanningServiceProxy', linkedPayload, pageRes.url);
+    if (linkedRes.parsed) {
+      const idTok = linkedRes.parsed.tokens.find((t) => /^\d{3,7}$/.test(t) && Number(t) > 100);
+      if (idTok) linkedResourceId = idTok;
+    }
+  } catch {
+    // Non-blocking
+  }
+
+  return {
+    ok: true,
+    clientIdToken,
+    projectId: activeProjectId,
+    projectIds: orderedProjectIds,
+    discoveredProjects,
+    linkedResourceId,
+    targetPageUrl: pageRes.url,
+    isSso,
+    usedTicket: Boolean(ticket)
+  };
+}
+
+// ============================================================================
+// Dual-Engine Instructor Lookup:
+//   1) method12searchResource (parsed via exact parseAdeSearchResultFolder!)
+//   2) method4getChildren resource tree walk (parsed via exact parseAdeTreeChildren!)
+// ============================================================================
+
+function normalizeText(str) {
+  return String(str || '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9\s-]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function buildAdeSearchString(query) {
+  const escaped = escapeAdeString(String(query || '').trim());
+  return `[1]{"StringField""NAME""""${escaped}""false""true""true""true""2147483647""false"[0]"CONTAINS""false""false""0"`;
+}
+
+function scoreResourceCandidate(item, teacherName, ancestorPath = []) {
+  const targetNorm = normalizeText(teacherName);
+  const nameParts = targetNorm.split(/[\s-]+/).filter((p) => p.length >= 2);
+  const itemNameNorm = normalizeText(item.name || '');
+  const categoryNorm = normalizeText(item.category || '');
+  const pathNorm = normalizeText(ancestorPath.join(' '));
+  const allFieldValuesNorm = normalizeText((item.fields || []).map((f) => f.value).join(' '));
+
+  let score = 0;
+
+  // Category / folder signal
+  const isInstructor =
+    categoryNorm.includes('instructor') ||
+    categoryNorm.includes('enseignant') ||
+    categoryNorm.includes('prof') ||
+    /instruct|enseign|prof|intervenant/.test(pathNorm);
+  if (isInstructor) score += 120;
+
+  if (
+    categoryNorm.includes('classroom') ||
+    categoryNorm.includes('salle') ||
+    categoryNorm.includes('trainee') ||
+    categoryNorm.includes('etudiant') ||
+    categoryNorm.includes('equipment')
+  ) {
+    score -= 45;
+  }
+
+  // Name matching
+  if (itemNameNorm === targetNorm) {
+    score += 100;
+  } else if (nameParts.length >= 2) {
+    const reversed = [...nameParts].reverse().join(' ');
+    if (itemNameNorm === reversed) score += 95;
+  }
+
+  let matchedWords = 0;
+  for (const part of nameParts) {
+    const wordRe = new RegExp(`\\b${part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`);
+    if (wordRe.test(itemNameNorm)) {
+      score += 45;
+      matchedWords += 1;
+    } else if (itemNameNorm.includes(part)) {
+      score += 28;
+      matchedWords += 1;
+    } else if (allFieldValuesNorm.includes(part)) {
+      score += 18;
+      matchedWords += 1;
+    }
+  }
+
+  // In ADE method12searchResource, the server already filtered by NAME CONTAINS query
+  // and returns leaves with empty fields ([0]) and empty q ("") — only their exact resource ID + folder (-2 = Instructors)!
+  if (!itemNameNorm && !allFieldValuesNorm) {
+    return {
+      score: isInstructor ? 200 : score + 60,
+      isInstructor,
+      matchedWords: 1
+    };
+  }
+
+  // Require at least one name part match when names ARE present
+  if (matchedWords === 0) score -= 80;
+  if (nameParts.length >= 2 && matchedWords === nameParts.length) score += 35;
+
+  if (/\b(salle|amphi|but|g\d+s\d+|r\d+\.\d+)\b/i.test(itemNameNorm)) {
+    score -= 30;
+  }
+
+  return { score, isInstructor, matchedWords };
+}
+
+export function extractResourceCandidatesFromGwt(parsed, teacherName) {
+  if (!parsed) return [];
+  const { stringTable } = parsed;
+  const candidateMap = new Map(); // id -> { id, name, category, score, isInstructor, matchedWords }
+
+  const upsert = (entry) => {
+    const idStr = String(entry.id);
+    if (!/^\d{1,7}$/.test(idStr) || Number(idStr) <= 0) return;
+    const prev = candidateMap.get(idStr);
+    if (!prev || entry.score > prev.score) {
+      candidateMap.set(idStr, { ...entry, id: idStr });
+    }
+  };
+
+  // Source 1 (PRIMARY): Exact ADE SearchResultFolder (`gN`) serialized string inside stringTable!
+  for (const raw of stringTable) {
+    if (typeof raw !== 'string' || !raw.startsWith('{')) continue;
+    const folder = parseAdeSearchResultFolder(raw);
+    if (folder) {
+      const walk = (node, ancestors) => {
+        // ADE built-in root category IDs: -2 = Instructors, -1 = Trainees, -3 = Classrooms
+        const folderTag =
+          node.id === -2
+            ? 'instructor'
+            : node.id === -1
+              ? 'trainee'
+              : node.id === -3
+                ? 'classroom'
+                : node.name || node.category || '';
+        const nextAncestors = folderTag ? [...ancestors, folderTag] : ancestors;
+        for (const leaf of node.leaves || []) {
+          if (leaf.id != null && leaf.id > 0) {
+            const { score, isInstructor, matchedWords } = scoreResourceCandidate(leaf, teacherName, nextAncestors);
+            upsert({
+              id: leaf.id,
+              name: leaf.name,
+              category: leaf.category || node.category || '',
+              score,
+              isInstructor,
+              matchedWords
+            });
+          }
+        }
+        for (const sub of node.subfolders || []) {
+          walk(sub, nextAncestors);
+        }
+      };
+      walk(folder, []);
+    }
+
+    // Source 2 (RESILIENT FALLBACK): Regex scan on ADE `{...}` wire string in case of minor ADE field differences
+    if (candidateMap.size === 0) {
+      const leafRe = /\{"(\d{2,7})""(false|true)"[^[]{0,160}\[\d+\](?:\{[^"]{0,40}"[^"]*""[^"]*""[^"]*""[^"]*""[^"]*""[^"]*"\s*)*?"([^"]*)"/g;
+      let m;
+      while ((m = leafRe.exec(raw)) !== null) {
+        const id = m[1];
+        const isFolder = m[2] === 'true';
+        const category = m[3] || '';
+        const chunk = m[0];
+        const nameMatch = chunk.match(/"NAME""[^"]*""([^"]+)"/i);
+        const name = nameMatch ? nameMatch[1].replace(/&quot;/g, '"') : '';
+        if (!isFolder && name) {
+          const { score, isInstructor, matchedWords } = scoreResourceCandidate(
+            { id: Number(id), name, category, fields: [{ key: 'NAME', value: name }] },
+            teacherName,
+            []
+          );
+          upsert({ id, name, category, score, isInstructor, matchedWords });
+        }
+      }
+    }
+  }
+
+  return [...candidateMap.values()]
+    .filter((c) => c.matchedWords > 0 && c.score > 0)
+    .sort((a, b) => b.score - a.score);
+}
+
+async function callGetTreeChildren(jar, cfg, clientIdToken, nodeObj, referer) {
+  const nodeStr = serializeAdeTreeNode(nodeObj);
+  const payload = [
+    '7', '0', '9',
+    EDT_GWT_BASE,
+    cfg.directPlanningStrong,
+    'com.adesoft.gwt.directplan.client.rpc.DirectPlanningServiceProxy',
+    'method4getChildren',
+    'J',
+    'java.lang.String/2004016611',
+    'com.adesoft.gwt.directplan.client.ui.tree.TreeResourceConfig/2234901663',
+    nodeStr,
+    'com.adesoft.gwt.directplan.client.ui.tree.TreeResourceConfig/2234901663',
+    '1', '2', '3', '4', '3', '5', '6', '7',
+    clientIdToken,
+    '8',
+    '9', '0', '0', '0', '0', '0', '0', '0', ''
+  ].join('|');
+
+  const res = await callGwtRpc(jar, 'DirectPlanningServiceProxy', payload, referer);
+  if (!res.parsed) return { rawErr: (res.text || '').slice(0, 70) };
+  for (const s of res.parsed.stringTable) {
+    if (typeof s === 'string' && s.startsWith('{')) {
+      const parsedTree = parseAdeTreeChildren(s);
+      if (parsedTree) return parsedTree;
+      return { rawErr: 'parseTreeFail:' + s.slice(0, 60) };
+    }
+  }
+  return { rawErr: 'noTreeStr:' + (res.text || '').slice(0, 60) };
+}
+
+async function gwtWalkTreeForInstructor(jar, cfg, gwtSession, teacherName) {
+  const rootRes = await callGetTreeChildren(
+    jar,
+    cfg,
+    gwtSession.clientIdToken,
+    { id: -100, isFolder: true, j: -1 },
+    gwtSession.targetPageUrl
+  );
+  if (!rootRes || !rootRes.children || !rootRes.children.length) {
+    return { candidates: [], rootFolders: [], treeErr: rootRes?.rawErr || 'empty_root' };
+  }
+
+  const rootFolders = rootRes.children.map((c) => c.name || c.category || String(c.id)).filter(Boolean);
+  const instructorRoots = rootRes.children.filter((c) => {
+    const cat = normalizeText(c.category);
+    const nm = normalizeText(c.name);
+    return (
+      cat.includes('instructor') ||
+      cat.includes('enseignant') ||
+      /instruct|enseign|prof|intervenant/.test(nm)
+    );
+  });
+
+  if (instructorRoots.length === 0) {
+    return { candidates: [], rootFolders };
+  }
+
+  const targetNorm = normalizeText(teacherName);
+  const nameParts = targetNorm.split(/[\s-]+/).filter((p) => p.length >= 2);
+  const surnameFirstChar = (nameParts[0] || targetNorm)[0] || '';
+  const candidates = [];
+
+  // Prioritize folders matching surname initial or IUT/Informatique
+  const queue = instructorRoots.map((node) => ({ node, depth: 0, priority: 100 }));
+  const visited = new Set();
+  let requests = 0;
+  const MAX_REQUESTS = 10;
+  const deadline = Date.now() + 3500;
+
+  while (queue.length > 0 && requests < MAX_REQUESTS && Date.now() < deadline) {
+    queue.sort((a, b) => b.priority - a.priority);
+    const { node, depth } = queue.shift();
+    if (visited.has(node.id)) continue;
+    visited.add(node.id);
+    requests += 1;
+
+    const childRes = await callGetTreeChildren(jar, cfg, gwtSession.clientIdToken, node, gwtSession.targetPageUrl);
+    if (!childRes || !childRes.children) continue;
+
+    for (const child of childRes.children) {
+      if (!child.isFolder) {
+        const { score, matchedWords } = scoreResourceCandidate(child, teacherName, ['instructor', node.name]);
+        if (matchedWords > 0 && score >= 140) {
+          candidates.push({
+            id: String(child.id),
+            name: child.name,
+            category: child.category || 'instructor',
+            score,
+            isInstructor: true,
+            matchedWords
+          });
+        }
+      } else if (depth < 3) {
+        const fn = normalizeText(child.name);
+        let prio = 10 - depth * 2;
+        // Alphabetical bucket check (e.g. "L", "L-M", "K - N", "LA - LZ")
+        const rangeMatch = fn.match(/^([a-z])\s*[-à]\s*([a-z])$/);
+        if (rangeMatch && surnameFirstChar) {
+          if (surnameFirstChar >= rangeMatch[1] && surnameFirstChar <= rangeMatch[2]) prio += 80;
+          else prio -= 50;
+        } else if (fn.length === 1 && surnameFirstChar) {
+          if (fn === surnameFirstChar) prio += 90;
+          else prio -= 50;
+        } else if (/\b(iut|info|doua|tous|all|permanent|vacataire|enseignant)\b/.test(fn)) {
+          prio += 35;
+        }
+        queue.push({ node: child, depth: depth + 1, priority: prio });
+      }
+    }
+
+    if (candidates.some((c) => c.score >= 220)) break;
+  }
+
+  candidates.sort((a, b) => b.score - a.score);
+  return { candidates, rootFolders };
+}
+
+async function verifyInstructorCandidateIcs(jar, cand, projectIds, teacherName) {
+  const words = normalizeText(teacherName).split(/[\s-]+/).filter((w) => w.length >= 2);
+  const surname = words[0] || normalizeText(teacherName);
+
+  for (const projId of projectIds) {
+    const icsUrl = buildAdeIcsUrl(cand.id, projId);
+    try {
+      const icsRes = await fetchWithRedirects(jar, icsUrl, {
+        headers: { Accept: 'text/calendar, text/plain, */*' }
+      });
+      if (icsRes.text && icsRes.text.toUpperCase().includes('BEGIN:VCALENDAR')) {
+        const normIcs = normalizeText(icsRes.text);
+        const hasEvents = icsRes.text.toUpperCase().includes('BEGIN:VEVENT');
+        const surnameInIcs = surname && normIcs.includes(surname);
+        // Accept if ICS contains events and either mentions surname OR ADE explicitly confirmed this is an instructor leaf matching the name
+        if (hasEvents && (surnameInIcs || (cand.isInstructor && cand.matchedWords >= 1))) {
+          return { resourceId: cand.id, projectId: projId, calendarUrl: icsUrl, icsContent: icsRes.text };
+        }
+      }
+    } catch {
+      // Try next projectId
+    }
+  }
+  return null;
+}
+
+async function gwtSearchInstructorResourceId(jar, gwtSession, teacherName) {
+  const cfg = await getGwtConfig();
+  const clean = String(teacherName || '').trim();
+  if (!clean) return { found: null, diag: 'empty_name' };
+
+  const words = clean.split(/\s+/).filter((w) => w.length >= 2);
+  // Lyon 1 ADE stores instructors as "NOM PRENOM" -> try full name, then NOM, then PRENOM
+  const queries = [...new Set([clean, words[0], words[words.length - 1]].filter(Boolean))];
+  const projectIdsToTry = gwtSession.projectIds?.length ? gwtSession.projectIds : [gwtSession.projectId || '1'];
+
+  let totalRawCandidates = 0;
+  let rootFoldersSeen = [];
+  let lastSearchRaw = '';
+  let lastTreeErr = '';
+
+  for (const projId of projectIdsToTry.slice(0, 3)) {
+    if (projId !== gwtSession.projectId) {
+      await callLoadProject(jar, cfg, gwtSession.clientIdToken, projId, gwtSession.targetPageUrl);
+      gwtSession.projectId = projId;
+    }
+
+    // Strategy 1: DirectPlanningServiceProxy.method12searchResource (parsed via exact SearchResultFolder parser)
+    for (const q of queries) {
+      const searchStr = buildAdeSearchString(q);
+      const payload = [
+        '7', '0', '7',
+        EDT_GWT_BASE,
+        cfg.directPlanningStrong,
+        'com.adesoft.gwt.directplan.client.rpc.DirectPlanningServiceProxy',
+        'method12searchResource',
+        'J',
+        'java.lang.String/2004016611',
+        searchStr,
+        '1', '2', '3', '4', '2', '5', '6',
+        gwtSession.clientIdToken,
+        '7', ''
+      ].join('|');
+
+      const res = await callGwtRpc(jar, 'DirectPlanningServiceProxy', payload, gwtSession.targetPageUrl);
+      if (!lastSearchRaw) {
+        lastSearchRaw = res.parsed
+          ? (res.parsed.stringTable[0] || res.text || '').slice(0, 320)
+          : (res.text || 'no_resp').slice(0, 120);
+      }
+      if (!res.parsed) continue;
+
+      const candidates = extractResourceCandidatesFromGwt(res.parsed, clean);
+      totalRawCandidates += candidates.length;
+      for (const cand of candidates.slice(0, 6)) {
+        const verified = await verifyInstructorCandidateIcs(jar, cand, [projId, ...projectIdsToTry.filter((p) => p !== projId)], clean);
+        if (verified) return { found: verified, diag: 'search_ok' };
+      }
+    }
+
+    // Strategy 2: Walk the ADE resource tree via method4getChildren (root -> Instructeurs/Enseignants)
+    try {
+      const treeResult = await gwtWalkTreeForInstructor(jar, cfg, gwtSession, clean);
+      if (treeResult.treeErr && !lastTreeErr) lastTreeErr = treeResult.treeErr;
+      if (treeResult.rootFolders.length > 0) {
+        rootFoldersSeen = treeResult.rootFolders;
+      }
+      totalRawCandidates += treeResult.candidates.length;
+      for (const cand of treeResult.candidates.slice(0, 5)) {
+        const verified = await verifyInstructorCandidateIcs(jar, cand, [projId, ...projectIdsToTry.filter((p) => p !== projId)], clean);
+        if (verified) return { found: verified, diag: 'tree_ok' };
+      }
+    } catch (err) {
+      if (!lastTreeErr) lastTreeErr = err?.message || 'tree_ex';
+    }
+  }
+
+  return {
+    found: null,
+    diag: `proj=[${projectIdsToTry.join(',')}],cand=${totalRawCandidates},sr=${lastSearchRaw},tr=${lastTreeErr || rootFoldersSeen.slice(0, 4).join(',')}`,
+    rootFolders: rootFoldersSeen
+  };
+}
+
+function getAcademicDateBounds() {
+  const now = new Date();
+  const year = now.getMonth() >= 7 ? now.getFullYear() : now.getFullYear() - 1;
+  return {
+    firstDate: `${year}-08-18`,
+    lastDate: `${year + 1}-08-01`
+  };
+}
+
+export function buildAdeIcsUrl(resourceIds, projectId = '1') {
+  const { firstDate, lastDate } = getAcademicDateBounds();
+  const resParam = Array.isArray(resourceIds) ? resourceIds.join(',') : String(resourceIds);
+  return `https://edt.univ-lyon1.fr/jsp/custom/modules/plannings/anonymous_cal.jsp?resources=${encodeURIComponent(
+    resParam
+  )}&projectId=${encodeURIComponent(projectId)}&calType=ical&firstDate=${firstDate}&lastDate=${lastDate}`;
+}
+
+function extractHiddenInput(html, name) {
+  const regex = new RegExp(
+    `<input[^>]*name=["']${name}["'][^>]*value=["']([^"']+)["']|<input[^>]*value=["']([^"']+)["'][^>]*name=["']${name}["']`,
+    'i'
+  );
+  const m = html.match(regex);
+  return m ? m[1] || m[2] : null;
+}
+
+function extractAdeHints(html) {
+  const hints = {
+    resourceIds: [],
+    projectId: '1',
+    icsUrl: null,
+    groups: []
+  };
+  if (!html) return hints;
+
+  const calMatch = html.match(
+    /https?:\/\/(?:edt|adelb)\.univ-lyon1\.fr\/jsp\/custom\/modules\/plannings\/(?:anonymous_cal|direct_cal)\.jsp[^\s"'<>]+/i
+  );
+  if (calMatch) {
+    hints.icsUrl = calMatch[0].replace(/&amp;/g, '&');
+  }
+
+  const resMatches = [...html.matchAll(/resources=([0-9,]+)/gi)];
+  for (const m of resMatches) {
+    m[1].split(',').forEach((id) => {
+      if (id && !hints.resourceIds.includes(id)) hints.resourceIds.push(id);
+    });
+  }
+
+  const projMatch = html.match(/projectId=(\d+)/i);
+  if (projMatch) hints.projectId = projMatch[1];
+
+  const groupMatches = [
+    ...html.matchAll(/\b(G\d+S\d+[A-Z]?|BUT\s*[1-3][A-Z0-9\s-]{0,12}|L[1-3]\s+[A-ZÉÈÊ]{3,15}|M[1-2]\s+[A-ZÉÈÊ]{3,15})\b/g)
+  ];
+  const uniqueGroups = new Set();
+  for (const gm of groupMatches) {
+    const clean = gm[1].trim();
+    if (clean.length >= 3 && clean.length <= 24) uniqueGroups.add(clean);
+  }
+  hints.groups = [...uniqueGroups].slice(0, 12);
+
+  return hints;
+}
+
+function extractTomussProfile(html) {
+  const profile = {
+    displayName: null,
+    formation: null,
+    groups: [],
+    ueCodes: []
+  };
+  if (!html) return profile;
+
+  const nameMatch =
+    html.match(/"(?:full_?name|display_?name|nom_complet)"\s*:\s*"([^"]+)"/i) ||
+    html.match(/display_name\s*=\s*["']([^"']+)["']/i) ||
+    html.match(/<span[^>]*class="[^"]*user[^"]*"[^>]*>([^<]{3,50})<\/span>/i);
+  if (nameMatch) profile.displayName = nameMatch[1].trim();
+
+  const ueMatches = [...html.matchAll(/\b([RS]\d\.\d{2}|LIF[A-Z0-9]{2,6}|UE[A-Z0-9-]{2,10})\b/g)];
+  profile.ueCodes = [...new Set(ueMatches.map((m) => m[1]))].slice(0, 20);
+
+  const grpMatches = [...html.matchAll(/\b(G\d+S\d+[A-Z]?|G\d+[A-Z]?|TP[A-Z0-9]{1,3}|TD\s*\d+)\b/g)];
+  profile.groups = [...new Set(grpMatches.map((m) => m[1]))].slice(0, 10);
+
+  if (profile.ueCodes.some((c) => c.startsWith('R1.') || c.startsWith('S1.'))) {
+    profile.formation = 'BUT Informatique — Semestre 1';
+  } else if (profile.ueCodes.some((c) => c.startsWith('R2.') || c.startsWith('S2.'))) {
+    profile.formation = 'BUT Informatique — Semestre 2';
+  } else if (profile.ueCodes.some((c) => c.startsWith('R3.') || c.startsWith('S3.'))) {
+    profile.formation = 'BUT Informatique — Semestre 3';
+  } else if (profile.ueCodes.some((c) => c.startsWith('LIF'))) {
+    profile.formation = 'Licence Informatique — Lyon 1';
+  }
+
+  return profile;
+}
+
+function formatUsernameFallback(username) {
+  const clean = (username || '').trim();
+  if (clean.includes('.')) {
+    return clean
+      .split('.')
+      .map((p) => p.charAt(0).toUpperCase() + p.slice(1).toLowerCase())
+      .join(' ');
+  }
+  return clean.toUpperCase();
+}
+
+export async function authenticateLyon1(username, password) {
+  if (!username || !password) {
+    return { ok: false, status: 400, error: 'Identifiant et mot de passe requis.' };
+  }
+
+  const jar = new CookieJar();
+  // Authenticate directly against edt.univ-lyon1.fr/direct/index.jsp (classic ADE Direct Planning consultation view!)
+  const loginUrl = `${CAS_LOGIN_URL}?service=${encodeURIComponent(EDT_DIRECT_INDEX_URL)}`;
+
+  const initPage = await fetchWithRedirects(jar, loginUrl);
+  const execution = extractHiddenInput(initPage.text, 'execution');
+  if (!execution) {
+    return {
+      ok: false,
+      status: 502,
+      error: "Impossible d'initialiser le portail CAS de Lyon 1 (jeton execution introuvable)."
+    };
+  }
+
+  const formBody = new URLSearchParams({
+    username: username.trim(),
+    password,
+    execution,
+    _eventId: 'submit',
+    geolocation: ''
+  }).toString();
+
+  const authResult = await fetchWithRedirects(jar, initPage.url, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/x-www-form-urlencoded',
+      Origin: 'https://cas.univ-lyon1.fr',
+      Referer: initPage.url
+    },
+    body: formBody
+  });
+
+  const stayedOnCas = authResult.url.includes('cas.univ-lyon1.fr/cas/login');
+  const hasCasError =
+    /invalid credentials|identifiant ou mot de passe|authentication failed|loginErrorsPanel|errormessage/i.test(
+      authResult.text
+    );
+  const hasTgc = jar.hasCookie('TGC');
+
+  if ((stayedOnCas && !hasTgc) || (stayedOnCas && hasCasError)) {
+    return {
+      ok: false,
+      status: 401,
+      error: 'Identifiant ou mot de passe Lyon 1 incorrect. Vérifiez votre compte SESAME (ex: p1234567).'
+    };
+  }
+
+  const adeHints = extractAdeHints(authResult.text);
+
+  // Establish ADE Direct Planning GWT session on /direct/index.jsp right away using authResult (preserving any CAS ?ticket=ST-...)
+  try {
+    const gwtSess = await gwtEstablishSession(jar, adeHints.projectId || '1', EDT_DIRECT_INDEX_URL, authResult);
+    if (gwtSess?.ok) {
+      if (gwtSess.projectId) adeHints.projectId = gwtSess.projectId;
+      if (gwtSess.linkedResourceId && !adeHints.resourceIds.includes(gwtSess.linkedResourceId)) {
+        adeHints.resourceIds.unshift(gwtSess.linkedResourceId);
+      }
+    }
+  } catch {
+    // Non-blocking
+  }
+
+  // Also check /portal/index.html with the unlocked CAS TGC
+  try {
+    const portalRes = await fetchWithRedirects(jar, EDT_PORTAL_URL);
+    const portalHints = extractAdeHints(portalRes.text);
+    if (!adeHints.icsUrl && portalHints.icsUrl) adeHints.icsUrl = portalHints.icsUrl;
+    for (const id of portalHints.resourceIds) {
+      if (!adeHints.resourceIds.includes(id)) adeHints.resourceIds.push(id);
+    }
+  } catch {
+    // Non-blocking
+  }
+
+  // Query Tomuss via unlocked CAS TGC to discover exact display name, formation & student groups
+  let tomussProfile = { displayName: null, formation: null, groups: [], ueCodes: [] };
+  try {
+    const tomussRes = await fetchWithRedirects(jar, TOMUSS_URL);
+    if (!tomussRes.url.includes('cas.univ-lyon1.fr')) {
+      tomussProfile = extractTomussProfile(tomussRes.text);
+    }
+  } catch {
+    // Non-blocking
+  }
+
+  const detectedGroups = [...new Set([...tomussProfile.groups, ...adeHints.groups])];
+  let calendarUrl = adeHints.icsUrl;
+  if (!calendarUrl && adeHints.resourceIds.length > 0) {
+    calendarUrl = buildAdeIcsUrl(adeHints.resourceIds, adeHints.projectId);
+  }
+
+  let icsContent = null;
+  if (calendarUrl) {
+    try {
+      const icsRes = await fetchWithRedirects(jar, calendarUrl, {
+        headers: { Accept: 'text/calendar, text/plain, */*' }
+      });
+      if (icsRes.text && icsRes.text.toUpperCase().includes('BEGIN:VCALENDAR')) {
+        icsContent = icsRes.text;
+      }
+    } catch {
+      // Non-blocking
+    }
+  }
+
+  return {
+    ok: true,
+    status: 200,
+    user: {
+      username: username.trim(),
+      displayName: tomussProfile.displayName || formatUsernameFallback(username),
+      formation: tomussProfile.formation || 'Université Claude Bernard Lyon 1',
+      group: detectedGroups[0] || null,
+      detectedGroups,
+      ueCodes: tomussProfile.ueCodes,
+      projectId: adeHints.projectId || '1',
+      resourceIds: adeHints.resourceIds
+    },
+    calendarUrl,
+    icsContent,
+    session: jar.toJSON()
+  };
+}
+
+export async function fetchTeacherSchedule(teacherName, sessionData, projectId = '1', directResourceId = null) {
+  const jar = new CookieJar(sessionData || []);
+  const safeProjectId = /^\d{1,6}$/.test(String(projectId || '1')) ? String(projectId || '1') : '1';
+  const safeDirectId =
+    directResourceId && /^[0-9,]{1,64}$/.test(String(directResourceId).trim())
+      ? String(directResourceId).trim()
+      : null;
+
+  // Case 1: Direct ADE resource ID already known for this professor
+  if (safeDirectId) {
+    const url = buildAdeIcsUrl(safeDirectId, safeProjectId);
+    try {
+      const r = await fetchWithRedirects(jar, url, {
+        headers: { Accept: 'text/calendar, text/plain, */*' }
+      });
+      if (r.text && r.text.toUpperCase().includes('BEGIN:VCALENDAR')) {
+        return {
+          ok: true,
+          source: 'ade',
+          teacherName,
+          resourceId: safeDirectId,
+          projectId: safeProjectId,
+          calendarUrl: url,
+          icsContent: r.text
+        };
+      }
+    } catch {
+      // Fall through
+    }
+  }
+
+  // Case 2: Use unlocked Lyon 1 CAS session across classic ADE Direct Planning views
+  const cleanName = String(teacherName || '').trim().slice(0, 120);
+  const hasSession = jar.entries.length > 0;
+  let lastStage = hasSession ? 'init' : 'no_session';
+  let lastDetail = '';
+  let seenRootFolders = [];
+
+  if (cleanName && hasSession) {
+    const targetViews = [EDT_DIRECT_INDEX_URL, EDT_MYPLANNING_URL];
+    for (const targetUrl of targetViews) {
+      try {
+        const gwtSess = await gwtEstablishSession(jar, safeProjectId, targetUrl);
+        if (!gwtSess || !gwtSess.ok) {
+          lastStage = gwtSess?.stage || 'gwt_sso_rejected';
+          lastDetail = gwtSess?.detail || '';
+          if (lastStage === 'cas_expired') break;
+          continue;
+        }
+        lastStage = 'gwt_searching';
+        const searchOut = await gwtSearchInstructorResourceId(jar, gwtSess, cleanName);
+        if (searchOut.found) {
+          return {
+            ok: true,
+            source: 'ade',
+            teacherName: cleanName,
+            resourceId: searchOut.found.resourceId,
+            projectId: searchOut.found.projectId || gwtSess.projectId,
+            calendarUrl: searchOut.found.calendarUrl,
+            icsContent: searchOut.found.icsContent,
+            session: jar.toJSON()
+          };
+        }
+        lastStage = 'teacher_not_matched';
+        lastDetail = searchOut.diag || '';
+        if (searchOut.rootFolders?.length) {
+          seenRootFolders = searchOut.rootFolders;
+        }
+        // If ADE Direct already searched & saw the Instructeurs folder without matching, don't duplicate on myplanning
+        if (seenRootFolders.some((f) => /instruct|enseign|prof|intervenant/i.test(normalizeText(f)))) {
+          break;
+        }
+      } catch (err) {
+        lastStage = 'gwt_error';
+        lastDetail = err?.message ? String(err.message).slice(0, 80) : 'exception';
+      }
+    }
+  }
+
+  // Case 3: Graceful fallback with clear diagnostic hint
+  let hint;
+  if (lastStage === 'no_session') {
+    hint = 'Connecte-toi avec ton compte CAS Lyon 1 pour déverrouiller la recherche des professeurs sur ADE.';
+  } else if (lastStage === 'cas_expired') {
+    hint = 'Ta session CAS Lyon 1 a expiré — appuie sur Reconnecter pour réactiver l’accès ADE.';
+  } else if (lastStage === 'gwt_sso_rejected') {
+    hint = `Session ADE Direct refusée (${lastDetail || 'reconnecter'}) — appuie sur Reconnecter ou lie l’ID ADE.`;
+  } else if (
+    lastStage === 'teacher_not_matched' &&
+    seenRootFolders.length > 0 &&
+    !seenRootFolders.some((f) => /instruct|enseign|prof|intervenant/i.test(normalizeText(f)))
+  ) {
+    hint = `ADE Direct connecté (dossiers visibles : ${seenRootFolders.join(', ')}) — le rôle étudiant n’expose pas le dossier Enseignants sur /direct. Tu peux lier l’ID ADE du prof.`;
+  } else if (lastStage === 'teacher_not_matched') {
+    hint = `« ${cleanName} » introuvable sur ADE (${lastDetail || 'aucun résultat'}). Tu peux lier son ID ADE manuellement.`;
+  } else {
+    hint = `Serveur ADE indisponible (${lastDetail || lastStage}). Réessaie ou lie l’ID ADE.`;
+  }
+
+  return {
+    ok: true,
+    source: 'local',
+    teacherName: cleanName,
+    resourceId: null,
+    icsContent: null,
+    hint,
+    session: jar.entries.length > 0 ? jar.toJSON() : undefined
+  };
+}
+
+export async function fetchAuthenticatedIcs(targetUrl, sessionData) {
+  let safeUrl;
+  try {
+    safeUrl = validateExternalCalendarUrl(targetUrl, false);
+  } catch (err) {
+    return { ok: false, error: err?.message || 'URL refusée par la politique de sécurité.' };
+  }
+
+  const targetHost = new URL(safeUrl).hostname;
+  const jar = new CookieJar(isLyon1Host(targetHost) ? sessionData || [] : []);
+
+  const res = await fetchWithRedirects(jar, safeUrl, {
+    headers: { Accept: 'text/calendar, text/plain, */*' }
+  });
+  if (res.text && res.text.toUpperCase().includes('BEGIN:VCALENDAR')) {
+    return { ok: true, icsContent: res.text };
+  }
+  return { ok: false, error: 'Le serveur universitaire n’a pas retourné un fichier iCalendar (.ics) valide.' };
+}

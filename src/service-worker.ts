@@ -18,11 +18,20 @@ sw.addEventListener('install', (event: ExtendableEvent) => {
 	event.waitUntil(addFilesToCache());
 });
 
+// Allow the app's "Rechercher une mise à jour" button to activate a freshly downloaded version immediately
+// without touching IndexedDB or localStorage (preserving the user's connected Lyon 1 session!).
+sw.addEventListener('message', (event: ExtendableMessageEvent) => {
+	if (event.data && event.data.type === 'SKIP_WAITING') {
+		sw.skipWaiting();
+	}
+});
+
 sw.addEventListener('activate', (event: ExtendableEvent) => {
 	async function deleteOldCaches() {
 		for (const key of await caches.keys()) {
 			if (key !== CACHE) await caches.delete(key);
 		}
+		await sw.clients.claim();
 	}
 	event.waitUntil(deleteOldCaches());
 });
@@ -30,9 +39,20 @@ sw.addEventListener('activate', (event: ExtendableEvent) => {
 sw.addEventListener('fetch', (event: FetchEvent) => {
 	if (event.request.method !== 'GET') return;
 
+	const url = new URL(event.request.url);
+
+	// Security: never intercept or cache /api/* routes or cross-origin requests
+	if (url.origin !== sw.location.origin || url.pathname.startsWith('/api/')) {
+		return;
+	}
+
 	async function respond(): Promise<Response> {
-		const url = new URL(event.request.url);
 		const cache = await caches.open(CACHE);
+
+		// Always fetch version.json fresh from network so online update checks detect new releases immediately
+		if (url.pathname.endsWith('/version.json') || url.pathname === '/service-worker.js') {
+			return fetch(event.request, { cache: 'no-store' });
+		}
 
 		if (ASSETS.includes(url.pathname)) {
 			const cachedResponse = await cache.match(url.pathname);

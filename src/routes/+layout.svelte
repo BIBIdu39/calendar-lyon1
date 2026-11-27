@@ -19,16 +19,11 @@
 
 	function applyTheme(theme: string) {
 		if (typeof document !== 'undefined') {
-			document.documentElement.setAttribute('data-theme', theme);
-			const themeColors: Record<string, string> = {
-				dark: '#09090b',
-				pitch: '#000000',
-				slate: '#0a0f1d',
-				light: '#f8fafc'
-			};
+			const normalized = theme === 'dark' ? 'dark' : 'light';
+			document.documentElement.setAttribute('data-theme', normalized);
 			const meta = document.getElementById('meta-theme-color');
 			if (meta) {
-				meta.setAttribute('content', themeColors[theme] || '#09090b');
+				meta.setAttribute('content', normalized === 'dark' ? '#09090b' : '#f6f7f9');
 			}
 		}
 	}
@@ -38,11 +33,11 @@
 		window.addEventListener('resize', checkMobile);
 
 		calendarStore.loadPreferences().then(() => {
-			if (calendarStore.preferences.url) {
+			if (calendarStore.preferences.lyon1?.connected && calendarStore.preferences.url) {
 				calendarStore.syncEvents();
 			}
 		});
-		
+
 		applyTheme(calendarStore.preferences.theme);
 
 		return () => {
@@ -88,44 +83,24 @@
 	}
 </script>
 
-<div class="h-dvh w-screen flex flex-col select-none overflow-hidden bg-background">
-	<!-- Custom Desktop Titlebar (Hidden on Mobile/Android) -->
-	{#if !isMobile}
-		<div class="h-9 flex items-center justify-between px-3 shrink-0 border-b border-border/50 bg-surface/80 backdrop-blur-md z-50">
+<div class="h-dvh w-screen flex flex-col select-none overflow-hidden bg-background text-text">
+	{#if !isMobile && isTauri()}
+		<div class="h-9 flex items-center justify-between px-3 shrink-0 border-b border-border bg-surface/80 backdrop-blur-md z-50">
 			<div data-tauri-drag-region class="flex-1 h-full flex items-center gap-2 cursor-grab active:cursor-grabbing">
-				<div class="w-2.5 h-2.5 rounded-full bg-primary shadow-sm shadow-primary/50"></div>
-				<div class="text-xs font-semibold tracking-wide text-text/80">
-					Calendar
-				</div>
+				<div class="w-2 h-2 rounded-full bg-text"></div>
+				<div class="text-xs font-semibold tracking-wide text-text-muted">Calendar · Lyon 1</div>
 			</div>
-			{#if isTauri()}
 			<div class="flex items-center gap-1 z-10 shrink-0">
-				<button 
-					type="button"
-					onclick={minimizeWindow} 
-					class="h-7 w-8 inline-flex items-center justify-center rounded hover:bg-surface text-text/70 hover:text-text transition-colors cursor-pointer"
-					title="Minimiser"
-				>
+				<button type="button" onclick={minimizeWindow} class="h-7 w-8 inline-flex items-center justify-center rounded-lg hover:bg-surface-elevated text-text-muted hover:text-text transition-colors" title="Minimiser">
 					<Minus size={13} />
 				</button>
-				<button 
-					type="button"
-					onclick={toggleMaximizeWindow} 
-					class="h-7 w-8 inline-flex items-center justify-center rounded hover:bg-surface text-text/70 hover:text-text transition-colors cursor-pointer"
-					title="Agrandir / Restaurer"
-				>
+				<button type="button" onclick={toggleMaximizeWindow} class="h-7 w-8 inline-flex items-center justify-center rounded-lg hover:bg-surface-elevated text-text-muted hover:text-text transition-colors" title="Agrandir">
 					<Square size={11} />
 				</button>
-				<button 
-					type="button"
-					onclick={closeWindow} 
-					class="h-7 w-8 inline-flex items-center justify-center rounded hover:bg-rose-600 hover:text-white text-text/70 transition-colors cursor-pointer"
-					title="Fermer"
-				>
+				<button type="button" onclick={closeWindow} class="h-7 w-8 inline-flex items-center justify-center rounded-lg hover:bg-rose-600 hover:text-white text-text-muted transition-colors" title="Fermer">
 					<X size={13} />
 				</button>
 			</div>
-			{/if}
 		</div>
 	{/if}
 
