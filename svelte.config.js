@@ -11,6 +11,7 @@ const config = {
   },
 
   kit: {
+    appDir: 'app',
     adapter: adapter(),
     serviceWorker: {
       register: false

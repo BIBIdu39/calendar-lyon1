@@ -100,7 +100,10 @@ class MainActivity : AppCompatActivity() {
                     val stream = assets.open(candidate)
                     val mime = guessMimeType(candidate)
                     val encoding = if (isTextMime(mime)) "UTF-8" else null
-                    return@PathHandler WebResourceResponse(mime, encoding, stream)
+                    val headers = mapOf(
+                        "Access-Control-Allow-Origin" to DomainPolicy.LOCAL_ASSET_ORIGIN
+                    )
+                    return@PathHandler WebResourceResponse(mime, encoding, 200, "OK", headers, stream)
                 } catch (_: Exception) {
                     // Try next candidate
                 }
