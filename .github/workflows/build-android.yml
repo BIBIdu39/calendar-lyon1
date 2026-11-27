@@ -1,7 +1,7 @@
 name: Build Android APK
 
 on:
-  workflow_dispatch: # Permet de lancer la compilation en 1 clic depuis l'onglet Actions sur GitHub
+  workflow_dispatch:
   push:
     branches:
       - main
@@ -20,44 +20,31 @@ jobs:
       - name: Setup Java JDK 17
         uses: actions/setup-java@v4
         with:
-          distribution: 'zulu'
+          distribution: 'temurin'
           java-version: '17'
 
       - name: Setup Android SDK
         uses: android-actions/setup-android@v3
 
-      - name: Install Android NDK & Build Tools
+      - name: Copy app icon to Android mipmap
         run: |
-          sdkmanager "ndk;26.1.10909125" "build-tools;34.0.0" "platforms;android-34"
-          echo "NDK_HOME=$ANDROID_HOME/ndk/26.1.10909125" >> $GITHUB_ENV
+          mkdir -p android-app/app/src/main/res/mipmap-xxxhdpi
+          cp static/icon-512.png android-app/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
         with:
-          node-version: 20
-          cache: npm
+          gradle-version: 8.7
 
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+      - name: Build installable Android APK
+        working-directory: android-app
+        run: gradle assembleDebug
 
-      - name: Rust cache
-        uses: swatinem/rust-cache@v2
-        with:
-          workspaces: './src-tauri -> target'
-
-      - name: Install npm dependencies
-        run: npm install
-
-      - name: Initialize Tauri Android
-        run: npx tauri android init --ci --skip-targets-install
-
-      - name: Build Android APK (Unsigned Release)
-        run: npx tauri android build --apk
+      - name: Rename APK
+        run: cp android-app/app/build/outputs/apk/debug/app-debug.apk Calendar-Lyon1.apk
 
       - name: Upload APK to Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: Calendar-Android-APK
-          path: src-tauri/gen/android/app/build/outputs/apk/**/*.apk
+          name: Calendar-Lyon1-APK
+          path: Calendar-Lyon1.apk
