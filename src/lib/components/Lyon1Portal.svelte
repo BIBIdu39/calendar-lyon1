@@ -9,8 +9,6 @@
     CheckCircle2,
     AlertCircle,
     ArrowRight,
-    Link2,
-    Sparkles,
     X
   } from 'lucide-svelte';
 
@@ -27,8 +25,6 @@
   let password = $state('');
   let showPassword = $state(false);
   let errorMsg = $state<string | null>(null);
-  let showManual = $state(false);
-  let manualUrl = $state(calendarStore.preferences.url || '');
   let statusText = $state('Connexion sécurisée au portail CAS Lyon 1…');
 
   let selectedGroup = $state(calendarStore.preferences.lyon1?.group || '');
@@ -69,17 +65,6 @@
     if (selectedGroup) {
       await calendarStore.setStudentGroup(selectedGroup);
     }
-    onDone?.();
-  }
-
-  async function handleManualConnect(e: Event) {
-    e.preventDefault();
-    await calendarStore.connectManualOrDemo('manual', manualUrl.trim());
-    onDone?.();
-  }
-
-  async function handleDemoMode() {
-    await calendarStore.connectManualOrDemo('demo');
     onDone?.();
   }
 </script>
@@ -183,57 +168,6 @@
         <p class="text-[11px] text-text-faint text-center leading-relaxed">
           Connexion directe HTTPS vers <span class="font-mono">cas.univ-lyon1.fr</span>. Ton mot de passe n’est jamais enregistré.
         </p>
-      </div>
-
-      <!-- Secondary Options (Manual ADE link or Demo) -->
-      <div class="space-y-2.5">
-        {#if !showManual}
-          <div class="flex items-center justify-center gap-4 text-xs font-semibold text-text-muted">
-            <button
-              type="button"
-              onclick={() => (showManual = true)}
-              class="inline-flex items-center gap-1.5 hover:text-text transition-colors"
-            >
-              <Link2 size={13} />
-              <span>Coller un lien ADE</span>
-            </button>
-            <span class="opacity-30">•</span>
-            <button
-              type="button"
-              onclick={handleDemoMode}
-              class="inline-flex items-center gap-1.5 hover:text-text transition-colors"
-            >
-              <Sparkles size={13} />
-              <span>Continuer sans compte</span>
-            </button>
-          </div>
-        {:else}
-          <form onsubmit={handleManualConnect} class="bg-surface border border-border rounded-[24px] p-4 space-y-2.5">
-            <div class="text-xs font-bold">Lien iCal ADE Lyon 1</div>
-            <input
-              type="url"
-              bind:value={manualUrl}
-              required
-              placeholder="https://edt.univ-lyon1.fr/jsp/custom/..."
-              class="w-full px-3.5 py-2.5 rounded-2xl bg-surface-elevated border border-border text-xs font-mono outline-none"
-            />
-            <div class="flex gap-2">
-              <button
-                type="submit"
-                class="flex-1 py-2.5 rounded-full bg-primary text-primary-fg text-xs font-bold active:scale-95 transition-transform"
-              >
-                Importer
-              </button>
-              <button
-                type="button"
-                onclick={() => (showManual = false)}
-                class="px-4 py-2.5 rounded-full bg-surface-elevated text-xs font-semibold text-text-muted"
-              >
-                Annuler
-              </button>
-            </div>
-          </form>
-        {/if}
       </div>
     {:else if step === 'detecting'}
       <!-- Loading & Auto-detection state -->

@@ -9,7 +9,6 @@ import type {
 } from './types';
 import { parseICS } from './parser';
 import { isTauri, invoke } from '@tauri-apps/api/core';
-import { DEFAULT_RAW_ICS } from './default-data';
 import {
   saveSecureSession,
   loadSecureSession,
@@ -19,8 +18,7 @@ import {
   loadVaultIcs
 } from './vault';
 
-export const WORKING_LYON1_URL =
-  'https://edt.univ-lyon1.fr/jsp/custom/modules/plannings/anonymous_cal.jsp?resources=47168,12102&projectId=1&calType=ical&firstDate=2026-08-18&lastDate=2027-08-01';
+export const WORKING_LYON1_URL = '';
 
 export const TEACHER_GRADIENTS: Record<
   TeacherGradientId,
@@ -335,15 +333,6 @@ function getInitialIcsEvents(): CourseEvent[] {
     console.warn('Erreur lecture cache initial :', e);
   }
 
-  if (DEFAULT_RAW_ICS) {
-    try {
-      const parsed = parseICS(DEFAULT_RAW_ICS);
-      if (parsed.length > 0) return parsed;
-    } catch (e) {
-      console.warn('Erreur parsing DEFAULT_RAW_ICS :', e);
-    }
-  }
-
   return [];
 }
 
@@ -526,6 +515,7 @@ export function createCalendarStore() {
 
   async function syncEvents() {
     const cleanUrl = normalizeCalendarUrl(preferences.url || '');
+    if (!cleanUrl) return;
     loading = true;
     error = null;
 
@@ -663,8 +653,17 @@ export function createCalendarStore() {
   }
 
   async function logoutLyon1() {
-    decryptedSession = {};
+    decryptedSession = [];
+    icsEvents = [];
+    preferences.url = '';
     preferences.lyon1 = { ...defaultLyon1, connected: false };
+    try {
+      if (typeof localStorage !== 'undefined') {
+        localStorage.removeItem('cal_events_cache');
+        localStorage.removeItem('calendar_cache');
+        localStorage.removeItem('cached_events');
+      }
+    } catch {}
     await savePreferences();
   }
 
