@@ -1,5 +1,6 @@
 <script lang="ts">
   import { mailStore } from '$lib/mail/mailStore.svelte';
+  import type { MailMessage } from '$lib/mail/types';
   import {
     Mail,
     Lock,
@@ -10,10 +11,14 @@
     Search,
     X,
     LogOut,
-    ChevronRight,
     AlertCircle,
-    ArrowLeft
+    ArrowLeft,
+    MoreVertical,
+    CheckCheck
   } from 'lucide-svelte';
+
+  type MailCategory = 'cours' | 'campus' | 'admin' | null;
+  type MailFilter = 'all' | 'unread' | 'cours' | 'campus' | 'admin';
 
   let hostInput = $state(mailStore.host || 'accesbv.univ-lyon1.fr');
   let portInput = $state(String(mailStore.port || 993));
@@ -22,15 +27,174 @@
   let showPassword = $state(false);
   let showAdvanced = $state(false);
 
+  let activeFilter = $state<MailFilter>('all');
+  let showOverflowMenu = $state(false);
+  let searchInputEl = $state<HTMLInputElement | null>(null);
+
+  const filterChips: { key: MailFilter; label: string }[] = [
+    { key: 'all', label: 'Tous' },
+    { key: 'unread', label: 'Non lus' },
+    { key: 'cours', label: 'Cours / Profs' },
+    { key: 'campus', label: 'Campus' },
+    { key: 'admin', label: 'Administration' }
+  ];
+
+  const AVATAR_PALETTES = [
+    'bg-purple-200/85 text-purple-800 dark:bg-purple-500/25 dark:text-purple-200',
+    'bg-emerald-200/80 text-emerald-800 dark:bg-emerald-500/25 dark:text-emerald-200',
+    'bg-sky-200/85 text-sky-800 dark:bg-sky-500/25 dark:text-sky-200',
+    'bg-amber-200/85 text-amber-800 dark:bg-amber-500/25 dark:text-amber-200',
+    'bg-rose-200/85 text-rose-800 dark:bg-rose-500/25 dark:text-rose-200',
+    'bg-indigo-200/85 text-indigo-800 dark:bg-indigo-500/25 dark:text-indigo-200'
+  ];
+
+  function categorizeMail(msg: MailMessage): MailCategory {
+    const haystack = `${msg.from} ${msg.subject} ${msg.snippet}`.toLowerCase();
+    if (
+      /\b(situation\.campus|campus|\[etudiants\]|\[étudiants\]|\[pr[eé]sident\]|crous|suaps|bde|association|conf[eé]rence|enqu[eê]te|biblioth[eè]que|bu\s+sciences|[eé]v[eé]nement)\b/i.test(
+        haystack
+      )
+    ) {
+      return 'campus';
+    }
+    if (
+      /\b(scolarit[eé]|inscription|bourse|attestation|certificat|convention|stage|secr[eé]tariat|administrat|izly|carte\s+[eé]tudiant|paiement|relev[eé]\s+de\s+notes|dipl[oô]me)\b/i.test(
+        haystack
+      )
+    ) {
+      return 'admin';
+    }
+    if (
+      /\b(moodle|tomuss|ade|emploi\s+du\s+temps|cours|tp\b|td\b|cm\b|ds\b|sa[eé]|examen|partiel|note|rendu|devoir|enseignant|professeur|iut|d[eé]partement|univ-lyon1\.fr)\b/i.test(
+        haystack
+      )
+    ) {
+      return 'cours';
+    }
+    return null;
+  }
+
+  function categoryBadgeLabel(cat: MailCategory): string {
+    if (cat === 'campus') return 'Campus';
+    if (cat === 'cours') return 'Cours';
+    if (cat === 'admin') return 'Admin';
+    return '';
+  }
+
+  function isMoodleOrSystemAvatar(msg: MailMessage): boolean {
+    const text = `${msg.from} ${msg.subject}`.toLowerCase();
+    return (
+      text.includes('moodle') ||
+      text.includes('mail delivery') ||
+      text.includes('mailer-daemon') ||
+      text.includes('undelivered mail')
+    );
+  }
+
+  function getInitials(from: string): string {
+    const clean = (from || '')
+      .replace(/<[^>]+>/g, '')
+      .replace(/["'()]/g, '')
+      .trim();
+    if (!clean) return '?';
+    // Handle email-like sender "situation.campus" or "prenom.nom@..."
+    const localPart = clean.includes('@') ? clean.split('@')[0] : clean;
+    const words = localPart.split(/[\s._-]+/).filter((w) => w.length > 0);
+    if (words.length >= 2) {
+      return `${words[0][0]}${words[1][0]}`.toUpperCase();
+    }
+    return localPart.slice(0, 2).toUpperCase();
+  }
+
+  function getAvatarPalette(from: string): string {
+    let hash = 0;
+    for (let i = 0; i < from.length; i++) {
+      hash = from.charCodeAt(i) + ((hash << 5) - hash);
+    }
+    return AVATAR_PALETTES[Math.abs(hash) % AVATAR_PALETTES.length];
+  }
+
+  function formatLastUpdateSubtitle(): string {
+    if (mailStore.loading) return 'Mise à jour en cours…';
+    if (!mailStore.lastSyncMs || mailStore.lastSyncMs <= 0) return 'Messagerie Lyon 1';
+    const d = new Date(mailStore.lastSyncMs);
+    return `Mis à jour à ${d.toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' })}`;
+  }
+
+  function isSameCalendarDay(a: Date, b: Date): boolean {
+    return (
+      a.getFullYear() === b.getFullYear() &&
+      a.getMonth() === b.getMonth() &&
+      a.getDate() === b.getDate()
+    );
+  }
+
+  function formatRowDate(iso: string): string {
+    try {
+      const d = new Date(iso);
+      if (isNaN(d.getTime())) return '';
+      const now = new Date();
+      const yesterday = new Date(now);
+      yesterday.setDate(now.getDate() - 1);
+      const timeStr = d.toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' });
+      if (isSameCalendarDay(d, yesterday)) {
+        return `Hier, ${timeStr}`;
+      }
+      const dateStr = d.toLocaleDateString('fr-FR', { day: 'numeric', month: 'short' });
+      return `${dateStr}, ${timeStr}`;
+    } catch {
+      return '';
+    }
+  }
+
+  function getDateSectionLabel(iso: string): string {
+    try {
+      const d = new Date(iso);
+      if (isNaN(d.getTime())) return 'Autres';
+      const now = new Date();
+      if (isSameCalendarDay(d, now)) return 'Aujourd’hui';
+      const yesterday = new Date(now);
+      yesterday.setDate(now.getDate() - 1);
+      if (isSameCalendarDay(d, yesterday)) return 'Hier';
+      const diffDays = Math.floor((now.getTime() - d.getTime()) / 86_400_000);
+      if (diffDays < 7 && diffDays >= 0) return 'Cette semaine';
+      const monthLabel = d.toLocaleDateString('fr-FR', { month: 'long', year: 'numeric' });
+      return monthLabel.charAt(0).toUpperCase() + monthLabel.slice(1);
+    } catch {
+      return 'Autres';
+    }
+  }
+
   let filteredMessages = $derived.by(() => {
     const q = mailStore.searchQuery.trim().toLowerCase();
-    if (!q) return mailStore.messages;
-    return mailStore.messages.filter(
-      (m) =>
-        m.subject.toLowerCase().includes(q) ||
-        m.from.toLowerCase().includes(q) ||
-        m.snippet.toLowerCase().includes(q)
-    );
+    return mailStore.messages.filter((m) => {
+      if (activeFilter === 'unread' && mailStore.isMessageRead(m)) return false;
+      if (activeFilter === 'cours' || activeFilter === 'campus' || activeFilter === 'admin') {
+        if (categorizeMail(m) !== activeFilter) return false;
+      }
+      if (q) {
+        return (
+          m.subject.toLowerCase().includes(q) ||
+          m.from.toLowerCase().includes(q) ||
+          m.snippet.toLowerCase().includes(q)
+        );
+      }
+      return true;
+    });
+  });
+
+  let groupedMessages = $derived.by(() => {
+    const groups: { label: string; items: MailMessage[] }[] = [];
+    for (const msg of filteredMessages) {
+      const label = getDateSectionLabel(msg.dateIso);
+      const last = groups[groups.length - 1];
+      if (last && last.label === label) {
+        last.items.push(msg);
+      } else {
+        groups.push({ label, items: [msg] });
+      }
+    }
+    return groups;
   });
 
   async function handleConnect(e: Event) {
@@ -47,19 +211,21 @@
     }
   }
 
-  function formatMailDate(iso: string): string {
-    try {
-      const d = new Date(iso);
-      if (isNaN(d.getTime())) return '';
-      return d.toLocaleDateString('fr-FR', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' });
-    } catch {
-      return '';
-    }
+  function focusSearch() {
+    searchInputEl?.focus();
   }
 </script>
 
-<div class="flex-1 flex flex-col overflow-hidden">
+<div class="flex-1 flex flex-col overflow-hidden bg-background">
   {#if !mailStore.configured}
+    <!-- Header even before login -->
+    <header class="px-5 pt-4 pb-2 flex items-center justify-between shrink-0">
+      <div>
+        <h1 class="text-[26px] font-bold tracking-tight leading-tight">Mails</h1>
+        <div class="text-xs text-text-muted mt-0.5">Messagerie Lyon 1</div>
+      </div>
+    </header>
+
     <div class="flex-1 overflow-y-auto no-scrollbar touch-scroll px-5 pb-28 flex items-center justify-center">
       <div class="w-full max-w-sm rounded-[28px] bg-surface border border-border p-5 shadow-sm space-y-4 my-auto">
         <div class="flex items-center gap-3">
@@ -173,119 +339,275 @@
     </div>
 
   {:else if mailStore.selectedMessage}
-    <!-- Message Reader View -->
+    <!-- ================= MESSAGE READER VIEW ================= -->
     {@const msg = mailStore.selectedMessage}
-    <div class="flex-1 flex flex-col overflow-hidden px-5 pb-24">
-      <div class="flex items-center justify-between gap-2 pb-3 shrink-0">
+    {@const cat = categorizeMail(msg)}
+    {@const isMoodle = isMoodleOrSystemAvatar(msg)}
+    <div class="flex-1 flex flex-col overflow-hidden bg-surface">
+      <div class="px-5 pt-4 pb-3 flex items-center justify-between gap-2 border-b border-border-subtle shrink-0">
         <button
           type="button"
           onclick={() => (mailStore.selectedMessage = null)}
-          class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-surface border border-border text-xs font-bold active:scale-95"
+          class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-surface-elevated border border-border text-xs font-bold active:scale-95"
         >
           <ArrowLeft size={14} />
-          <span>Boîte de réception</span>
+          <span>Mails</span>
         </button>
-        <span class="text-[11px] text-text-muted tabular-nums">{formatMailDate(msg.dateIso)}</span>
+        <span class="text-xs text-text-muted tabular-nums">{formatRowDate(msg.dateIso)}</span>
       </div>
 
-      <div class="flex-1 overflow-y-auto no-scrollbar touch-scroll rounded-[24px] bg-surface border border-border p-4 space-y-3 shadow-sm">
-        <div>
-          <h2 class="text-base font-bold leading-snug">{msg.subject}</h2>
-          <div class="text-xs text-text-muted mt-1">{msg.from}</div>
+      <div class="flex-1 overflow-y-auto no-scrollbar touch-scroll px-5 py-4 pb-28 space-y-4">
+        <div class="flex items-start gap-3">
+          {#if isMoodle}
+            <div class="w-11 h-11 rounded-full bg-surface-elevated border border-border-subtle flex items-center justify-center shrink-0">
+              <svg viewBox="0 0 32 32" class="w-6 h-6" aria-hidden="true">
+                <path d="M5 23V14.5c0-2.1 1.4-3.5 3.4-3.5 1.5 0 2.6.7 3.2 1.8.8-1.1 2-1.8 3.5-1.8 2.4 0 3.9 1.5 3.9 4V23h-3.1v-7.2c0-1.3-.6-2.1-1.7-2.1-1.1 0-1.8.8-1.8 2.1V23H9.3v-7.2c0-1.3-.6-2.1-1.7-2.1-1.1 0-1.7.8-1.7 2.1V23H5z" fill="#ea7b15" />
+                <path d="M3.5 11.2 11.2 8l6.8 2.9-6.8 2.8-7.7-2.5z" fill="#27272a" />
+                <path d="M5.2 12v3.2" stroke="#27272a" stroke-width="1.3" stroke-linecap="round" />
+              </svg>
+            </div>
+          {:else}
+            <div class="w-11 h-11 rounded-full flex items-center justify-center text-sm font-semibold shrink-0 {getAvatarPalette(msg.from)}">
+              {getInitials(msg.from)}
+            </div>
+          {/if}
+
+          <div class="min-w-0 flex-1">
+            <div class="flex items-center gap-2 flex-wrap">
+              <span class="text-sm font-bold truncate">{msg.from}</span>
+              {#if cat}
+                <span class="px-1.5 py-0.5 rounded-md bg-blue-500/15 text-blue-600 dark:text-blue-400 text-[10px] font-semibold">
+                  {categoryBadgeLabel(cat)}
+                </span>
+              {/if}
+            </div>
+            <h2 class="text-base font-bold leading-snug mt-1">{msg.subject}</h2>
+          </div>
         </div>
-        <div class="pt-3 border-t border-border-subtle text-xs leading-relaxed whitespace-pre-wrap break-words select-text">
+
+        <div class="pt-3 border-t border-border-subtle text-[13.5px] leading-relaxed whitespace-pre-wrap break-words select-text text-text/90">
           {msg.body || msg.snippet || '(Message vide)'}
         </div>
       </div>
     </div>
 
   {:else}
-    <!-- Inbox List -->
-    <div class="px-5 pb-2.5 flex items-center gap-2 shrink-0">
-      <div class="relative flex-1">
-        <Search size={14} class="absolute left-3.5 top-1/2 -translate-y-1/2 text-text-faint pointer-events-none" />
+    <!-- ================= MAILS INBOX HEADER ================= -->
+    <header class="px-5 pt-4 pb-2.5 flex items-start justify-between gap-3 shrink-0 relative z-20">
+      <div class="min-w-0">
+        <h1 class="text-[26px] font-bold tracking-tight leading-tight">Mails</h1>
+        <div class="text-xs text-text-muted mt-0.5 flex items-center gap-1.5">
+          {#if mailStore.loading}
+            <Loader2 size={11} class="animate-spin shrink-0" />
+          {/if}
+          <span>{formatLastUpdateSubtitle()}</span>
+        </div>
+      </div>
+
+      <div class="flex items-center gap-1 pt-1 shrink-0">
+        <button
+          type="button"
+          onclick={focusSearch}
+          title="Rechercher un mail"
+          aria-label="Rechercher un mail"
+          class="w-9 h-9 rounded-full flex items-center justify-center text-text hover:bg-surface-elevated active:scale-95 transition-all"
+        >
+          <Search size={20} strokeWidth={2} />
+        </button>
+
+        <div class="relative">
+          <button
+            type="button"
+            onclick={() => (showOverflowMenu = !showOverflowMenu)}
+            title="Plus d'options"
+            aria-label="Plus d'options"
+            class="w-9 h-9 rounded-full flex items-center justify-center text-text hover:bg-surface-elevated active:scale-95 transition-all"
+          >
+            <MoreVertical size={20} strokeWidth={2} />
+          </button>
+
+          {#if showOverflowMenu}
+            <button
+              type="button"
+              aria-label="Fermer le menu"
+              onclick={() => (showOverflowMenu = false)}
+              class="fixed inset-0 z-30"
+            ></button>
+            <div class="absolute right-0 top-10 w-52 rounded-2xl bg-surface border border-border shadow-xl py-1.5 z-40 text-xs">
+              <button
+                type="button"
+                disabled={mailStore.loading}
+                onclick={() => {
+                  showOverflowMenu = false;
+                  mailStore.syncMail();
+                }}
+                class="w-full px-3.5 py-2.5 text-left flex items-center gap-2.5 hover:bg-surface-elevated font-semibold disabled:opacity-50"
+              >
+                <RefreshCw size={14} class={mailStore.loading ? 'animate-spin' : ''} />
+                <span>Actualiser les mails</span>
+              </button>
+              <button
+                type="button"
+                onclick={() => {
+                  showOverflowMenu = false;
+                  mailStore.markAllAsRead();
+                }}
+                class="w-full px-3.5 py-2.5 text-left flex items-center gap-2.5 hover:bg-surface-elevated font-semibold"
+              >
+                <CheckCheck size={14} />
+                <span>Tout marquer comme lu</span>
+              </button>
+              <div class="my-1 border-t border-border-subtle"></div>
+              <button
+                type="button"
+                onclick={() => {
+                  showOverflowMenu = false;
+                  mailStore.disconnect();
+                }}
+                class="w-full px-3.5 py-2.5 text-left flex items-center gap-2.5 hover:bg-rose-500/10 text-rose-500 font-semibold"
+              >
+                <LogOut size={14} />
+                <span>Déconnecter la boîte mail</span>
+              </button>
+            </div>
+          {/if}
+        </div>
+      </div>
+    </header>
+
+    <!-- ================= SEARCH BAR ================= -->
+    <div class="px-5 pb-3 shrink-0">
+      <div class="relative">
+        <Search size={16} class="absolute left-3.5 top-1/2 -translate-y-1/2 text-text-muted pointer-events-none" />
         <input
+          bind:this={searchInputEl}
           type="text"
           bind:value={mailStore.searchQuery}
-          placeholder="Rechercher un mail…"
-          class="w-full h-9 pl-9 pr-8 rounded-full bg-surface border border-border text-xs outline-none focus:border-text/40"
+          placeholder="Rechercher un mail..."
+          class="w-full h-10 pl-10 pr-9 rounded-full bg-surface-elevated/80 border border-border text-[13.5px] placeholder:text-text-muted outline-none focus:border-text/30 transition-colors"
         />
         {#if mailStore.searchQuery}
           <button
             type="button"
             onclick={() => (mailStore.searchQuery = '')}
-            class="absolute right-3 top-1/2 -translate-y-1/2 text-text-faint"
+            aria-label="Effacer la recherche"
+            class="absolute right-3 top-1/2 -translate-y-1/2 text-text-muted hover:text-text"
           >
-            <X size={13} />
+            <X size={15} />
           </button>
         {/if}
       </div>
+    </div>
 
-      <button
-        type="button"
-        onclick={() => mailStore.syncMail()}
-        disabled={mailStore.loading}
-        title="Actualiser les mails"
-        class="w-9 h-9 rounded-full bg-surface border border-border flex items-center justify-center shrink-0 active:scale-95 disabled:opacity-50"
-      >
-        <RefreshCw size={15} class={mailStore.loading ? 'animate-spin' : ''} />
-      </button>
-
-      <button
-        type="button"
-        onclick={() => mailStore.disconnect()}
-        title="Déconnecter les mails"
-        class="w-9 h-9 rounded-full bg-rose-500/12 text-rose-500 flex items-center justify-center shrink-0 active:scale-95"
-      >
-        <LogOut size={15} />
-      </button>
+    <!-- ================= CATEGORY FILTER CHIPS ================= -->
+    <div class="px-5 pb-3 flex items-center gap-2 overflow-x-auto no-scrollbar shrink-0">
+      {#each filterChips as chip}
+        {@const isSelected = activeFilter === chip.key}
+        <button
+          type="button"
+          onclick={() => (activeFilter = chip.key)}
+          class="px-3.5 py-1.5 rounded-full text-[12.5px] shrink-0 transition-all active:scale-95 {isSelected
+            ? chip.key === 'all'
+              ? 'bg-text/12 text-text font-semibold border border-transparent'
+              : 'bg-blue-500/18 text-blue-600 dark:text-blue-400 font-semibold border border-transparent'
+            : 'bg-transparent text-text/85 font-medium border border-border'}"
+        >
+          {chip.label}
+        </button>
+      {/each}
     </div>
 
     {#if mailStore.error}
-      <div class="mx-5 mb-2 px-3 py-2 rounded-2xl bg-rose-500/10 border border-rose-500/25 text-rose-500 text-xs flex items-center justify-between gap-2 shrink-0">
+      <div class="mx-5 mb-2.5 px-3 py-2 rounded-2xl bg-rose-500/10 border border-rose-500/25 text-rose-500 text-xs flex items-center justify-between gap-2 shrink-0">
         <span class="truncate">{mailStore.error}</span>
-        <button type="button" onclick={() => (mailStore.error = null)}>
+        <button type="button" onclick={() => (mailStore.error = null)} aria-label="Fermer l'erreur">
           <X size={13} />
         </button>
       </div>
     {/if}
 
-    <div class="flex-1 overflow-y-auto no-scrollbar touch-scroll px-5 pb-28 space-y-2">
-      {#if filteredMessages.length === 0}
-        <div class="rounded-[24px] bg-surface border border-border p-7 text-center text-xs text-text-muted">
-          Aucun message en cache local.
+    <!-- ================= GROUPED INBOX LIST ================= -->
+    <div class="flex-1 overflow-y-auto no-scrollbar touch-scroll pb-28">
+      {#if groupedMessages.length === 0}
+        <div class="mx-5 mt-4 rounded-[24px] bg-surface border border-border p-8 text-center space-y-2">
+          <Mail size={24} class="mx-auto text-text-faint" />
+          <div class="text-sm font-bold">
+            {mailStore.searchQuery || activeFilter !== 'all'
+              ? 'Aucun mail correspondant'
+              : 'Aucun message en cache local'}
+          </div>
+          <p class="text-xs text-text-muted">
+            {mailStore.searchQuery || activeFilter !== 'all'
+              ? 'Essaie un autre filtre ou mot-clé.'
+              : 'Appuie sur ⋮ puis Actualiser pour récupérer tes mails.'}
+          </p>
         </div>
       {:else}
-        {#each filteredMessages as msg (msg.uid)}
-          {@const isRead = mailStore.isMessageRead(msg)}
-          <button
-            type="button"
-            onclick={() => mailStore.openMessage(msg)}
-            class="w-full text-left rounded-[20px] bg-surface border border-border p-3.5 shadow-sm flex items-center justify-between gap-3 active:scale-[0.98] transition-transform"
-          >
-            <div class="min-w-0 flex-1 space-y-1">
-              <div class="flex items-center justify-between gap-2">
-                <div class="flex items-center gap-2 min-w-0">
-                  {#if !isRead}
-                    <span class="w-2 h-2 rounded-full bg-blue-500 shrink-0"></span>
+        {#each groupedMessages as group (group.label)}
+          <div class="px-5 py-1.5 text-xs font-medium text-text-muted bg-surface-elevated/75 border-y border-border-subtle">
+            {group.label}
+          </div>
+
+          <div class="bg-surface divide-y divide-border-subtle">
+            {#each group.items as msg (msg.uid)}
+              {@const isRead = mailStore.isMessageRead(msg)}
+              {@const cat = categorizeMail(msg)}
+              {@const isMoodle = isMoodleOrSystemAvatar(msg)}
+
+              <button
+                type="button"
+                onclick={() => mailStore.openMessage(msg)}
+                class="w-full text-left px-5 py-3.5 flex items-start gap-3.5 active:bg-surface-elevated/80 transition-colors"
+              >
+                <!-- Left Circular Avatar -->
+                {#if isMoodle}
+                  <div class="w-11 h-11 rounded-full bg-surface-elevated border border-border-subtle flex items-center justify-center shrink-0 mt-0.5">
+                    <svg viewBox="0 0 32 32" class="w-6 h-6" aria-hidden="true">
+                      <path d="M5 23V14.5c0-2.1 1.4-3.5 3.4-3.5 1.5 0 2.6.7 3.2 1.8.8-1.1 2-1.8 3.5-1.8 2.4 0 3.9 1.5 3.9 4V23h-3.1v-7.2c0-1.3-.6-2.1-1.7-2.1-1.1 0-1.8.8-1.8 2.1V23H9.3v-7.2c0-1.3-.6-2.1-1.7-2.1-1.1 0-1.7.8-1.7 2.1V23H5z" fill="#ea7b15" />
+                      <path d="M3.5 11.2 11.2 8l6.8 2.9-6.8 2.8-7.7-2.5z" fill="#27272a" />
+                      <path d="M5.2 12v3.2" stroke="#27272a" stroke-width="1.3" stroke-linecap="round" />
+                    </svg>
+                  </div>
+                {:else}
+                  <div class="w-11 h-11 rounded-full flex items-center justify-center text-sm font-semibold shrink-0 mt-0.5 {getAvatarPalette(msg.from)}">
+                    {getInitials(msg.from)}
+                  </div>
+                {/if}
+
+                <!-- Message Metadata & Preview -->
+                <div class="min-w-0 flex-1 space-y-0.5">
+                  <div class="flex items-center justify-between gap-2">
+                    <div class="flex items-center gap-1.5 min-w-0 flex-1">
+                      {#if !isRead}
+                        <span class="w-2 h-2 rounded-full bg-blue-500 shrink-0"></span>
+                      {/if}
+                      <span class="text-[14px] truncate {isRead ? 'font-normal text-text/90' : 'font-semibold text-text'}">
+                        {msg.from}
+                      </span>
+                      {#if cat && (activeFilter === 'all' || activeFilter === 'unread')}
+                        <span class="px-1.5 py-0.5 rounded-md bg-blue-500/15 text-blue-600 dark:text-blue-400 text-[10px] font-semibold shrink-0 leading-none">
+                          {categoryBadgeLabel(cat)}
+                        </span>
+                      {/if}
+                    </div>
+                    <span class="text-[11.5px] text-text-muted shrink-0 tabular-nums">
+                      {formatRowDate(msg.dateIso)}
+                    </span>
+                  </div>
+
+                  <div class="text-[13.5px] leading-snug truncate {isRead ? 'font-semibold text-text/90' : 'font-bold text-text'}">
+                    {msg.subject}
+                  </div>
+
+                  {#if msg.snippet}
+                    <div class="text-[12.5px] text-text-muted truncate">
+                      {msg.snippet}
+                    </div>
                   {/if}
-                  <span class="text-xs truncate {isRead ? 'font-medium text-text-muted' : 'font-bold text-text'}">
-                    {msg.from}
-                  </span>
                 </div>
-                <span class="text-[10px] text-text-faint shrink-0 tabular-nums">
-                  {formatMailDate(msg.dateIso)}
-                </span>
-              </div>
-              <div class="text-xs truncate {isRead ? 'font-semibold' : 'font-extrabold'}">
-                {msg.subject}
-              </div>
-              {#if msg.snippet}
-                <div class="text-[11px] text-text-muted truncate">{msg.snippet}</div>
-              {/if}
-            </div>
-            <ChevronRight size={15} class="text-text-faint shrink-0" />
-          </button>
+              </button>
+            {/each}
+          </div>
         {/each}
       {/if}
     </div>

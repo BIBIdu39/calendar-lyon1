@@ -780,6 +780,7 @@
   class="flex flex-col h-full w-full max-w-4xl mx-auto bg-background text-text overflow-hidden relative"
 >
   <!-- ================= TOP HEADER ================= -->
+  {#if mainTab !== 'mail'}
   <header class="px-5 pt-3.5 pb-2.5 flex items-center justify-between shrink-0 gap-3 z-20">
     <button
       type="button"
@@ -844,6 +845,7 @@
       {/if}
     </div>
   </header>
+  {/if}
 
   <!-- Discreet GitHub Release Banner -->
   {#if updateResult?.status === 'apk-available' && updateResult.downloadUrl && !updateBannerDismissed}
@@ -1922,7 +1924,7 @@
       {#if mailStore.unreadCount > 0 && mainTab !== 'mail'}
         <span class="w-2 h-2 rounded-full bg-blue-500 absolute top-1.5 right-2"></span>
       {/if}
-      {#if mainTab === 'mail'}<span class="text-xs">Mail</span>{/if}
+      {#if mainTab === 'mail'}<span class="text-xs">Mails</span>{/if}
     </button>
 
     <button

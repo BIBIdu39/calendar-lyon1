@@ -111,6 +111,11 @@ export function createMailStore() {
     return msg.seen || locallyReadUids.includes(msg.uid);
   }
 
+  function markAllAsRead() {
+    const allUids = messages.map((m) => m.uid);
+    locallyReadUids = [...new Set([...locallyReadUids, ...allUids])];
+  }
+
   function clearAllLocal() {
     configured = false;
     username = '';
@@ -171,6 +176,7 @@ export function createMailStore() {
     disconnect,
     openMessage,
     isMessageRead,
+    markAllAsRead,
     clearAllLocal
   };
 }
