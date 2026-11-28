@@ -83,6 +83,8 @@
 
   let touchStartX = 0;
   let touchStartY = 0;
+  let weekSwipeStartX = 0;
+  let weekSwipeStartY = 0;
 
   function openTeacherWeekView(teacherName: string) {
     triggerHaptic();
@@ -208,18 +210,22 @@
     return Array.from({ length: count }).map((_, i) => addDays(monday, i));
   });
 
+  let rouletteAnchorMonday = $state(startOfWeek(getEffectiveToday(), { weekStartsOn: 1 }));
+
   let rouletteDays = $derived.by(() => {
-    const baseMonday = startOfWeek(currentDate, { weekStartsOn: 1 });
-    const days: { date: Date; isWeekStart: boolean; weekNum: number }[] = [];
-    for (let w = -2; w <= 6; w++) {
+    const baseMonday = rouletteAnchorMonday;
+    const days: { date: Date; key: string; isWeekStart: boolean; weekNum: number }[] = [];
+    for (let w = -6; w <= 14; w++) {
       const mon = addDays(baseMonday, w * 7);
       const sat = addDays(mon, 5);
       const hasSat = (eventsByDayKey.get(format(sat, 'yyyy-MM-dd'))?.length ?? 0) > 0;
       const count = hasSat ? 6 : 5;
       const wNum = getAcademicWeek(mon);
       for (let d = 0; d < count; d++) {
+        const dt = addDays(mon, d);
         days.push({
-          date: addDays(mon, d),
+          date: dt,
+          key: format(dt, 'yyyy-MM-dd'),
           isWeekStart: d === 0,
           weekNum: wNum
         });
@@ -235,20 +241,231 @@
       if (!isSameDay(snapped, currentDate)) {
         currentDate = snapped;
       }
+      rouletteAnchorMonday = startOfWeek(snapped, { weekStartsOn: 1 });
     }
   });
 
   let rouletteContainer = $state<HTMLDivElement | null>(null);
+  let rouletteIndicatorX = $state(0);
+  let rouletteIndicatorLiftY = $state(0);
+  let rouletteIndicatorScaleX = $state(1);
+  let rouletteIndicatorScaleY = $state(1);
+  let rouletteDetached = $state(false);
+  let rouletteReady = $state(false);
+  let rouletteVisualActiveKey = $state(format(getEffectiveToday(), 'yyyy-MM-dd'));
+
+  let rouletteLockedX = 0;
+  let rouletteIsUserScrolling = false;
+  let rouletteProgrammaticScroll = false;
+  let rouletteScrollSettleTimer: ReturnType<typeof setTimeout> | null = null;
+  let rouletteProgrammaticTimer: ReturnType<typeof setTimeout> | null = null;
+  let rouletteLastMounted = false;
+
+  function findRoulettePill(dayKey: string): HTMLElement | null {
+    if (!rouletteContainer) return null;
+    return rouletteContainer.querySelector(`[data-day-key="${dayKey}"]`) as HTMLElement | null;
+  }
+
+  function centerRouletteOnKey(dayKey: string, animate: boolean) {
+    if (!rouletteContainer) return;
+    const el = findRoulettePill(dayKey);
+    if (!el) return;
+
+    const targetLeft = el.offsetLeft;
+    const targetScrollLeft = Math.max(
+      0,
+      targetLeft + el.offsetWidth / 2 - rouletteContainer.clientWidth / 2
+    );
+
+    if (rouletteProgrammaticTimer) {
+      clearTimeout(rouletteProgrammaticTimer);
+      rouletteProgrammaticTimer = null;
+    }
+
+    if (!animate || !rouletteReady) {
+      rouletteProgrammaticScroll = true;
+      rouletteContainer.scrollLeft = targetScrollLeft;
+      rouletteLockedX = targetLeft;
+      rouletteIndicatorX = targetLeft;
+      rouletteIndicatorLiftY = 0;
+      rouletteIndicatorScaleX = 1;
+      rouletteIndicatorScaleY = 1;
+      rouletteDetached = false;
+      rouletteVisualActiveKey = dayKey;
+      rouletteReady = true;
+      rouletteProgrammaticTimer = setTimeout(() => {
+        rouletteProgrammaticScroll = false;
+      }, 60);
+      return;
+    }
+
+    // Detach animation: lift off the previous day, glide to the new day, then lock onto it
+    rouletteProgrammaticScroll = true;
+    rouletteDetached = true;
+    rouletteIndicatorLiftY = -4;
+    rouletteIndicatorScaleX = 1.09;
+    rouletteIndicatorScaleY = 1.05;
+    rouletteVisualActiveKey = dayKey;
+
+    requestAnimationFrame(() => {
+      rouletteIndicatorX = targetLeft;
+      rouletteContainer?.scrollTo({ left: targetScrollLeft, behavior: 'smooth' });
+    });
+
+    rouletteProgrammaticTimer = setTimeout(() => {
+      rouletteLockedX = targetLeft;
+      rouletteIndicatorX = targetLeft;
+      rouletteIndicatorLiftY = 0;
+      rouletteIndicatorScaleX = 1;
+      rouletteIndicatorScaleY = 1;
+      rouletteDetached = false;
+      rouletteProgrammaticScroll = false;
+    }, 260);
+  }
+
+  function findNearestRoulettePill(): { el: HTMLElement; key: string; dist: number } | null {
+    if (!rouletteContainer) return null;
+    const centerInContent = rouletteContainer.scrollLeft + rouletteContainer.clientWidth / 2;
+    const pills = rouletteContainer.querySelectorAll<HTMLElement>('[data-day-key]');
+    let bestEl: HTMLElement | null = null;
+    let bestKey = '';
+    let bestDist = Infinity;
+
+    for (const pill of pills) {
+      const pillCenter = pill.offsetLeft + pill.offsetWidth / 2;
+      const dist = Math.abs(pillCenter - centerInContent);
+      if (dist < bestDist) {
+        bestDist = dist;
+        bestEl = pill;
+        bestKey = pill.dataset.dayKey || '';
+      }
+    }
+    return bestEl && bestKey ? { el: bestEl, key: bestKey, dist: bestDist } : null;
+  }
+
+  function handleRouletteTouchStart(e: TouchEvent) {
+    e.stopPropagation();
+    rouletteIsUserScrolling = true;
+    rouletteProgrammaticScroll = false;
+    if (rouletteProgrammaticTimer) {
+      clearTimeout(rouletteProgrammaticTimer);
+      rouletteProgrammaticTimer = null;
+    }
+  }
+
+  function handleRouletteTouchEnd(e: TouchEvent) {
+    e.stopPropagation();
+    scheduleRouletteSettle(110);
+  }
+
+  function scheduleRouletteSettle(delayMs = 110) {
+    if (rouletteScrollSettleTimer) clearTimeout(rouletteScrollSettleTimer);
+    rouletteScrollSettleTimer = setTimeout(() => {
+      rouletteIsUserScrolling = false;
+      if (!rouletteContainer || rouletteProgrammaticScroll) return;
+      const nearest = findNearestRoulettePill();
+      if (!nearest) return;
+
+      const matched = rouletteDays.find((d) => d.key === nearest.key);
+      if (matched && !isSameDay(matched.date, currentDate)) {
+        currentDate = matched.date;
+      }
+
+      const targetLeft = nearest.el.offsetLeft;
+      const targetScrollLeft = Math.max(
+        0,
+        targetLeft + nearest.el.offsetWidth / 2 - rouletteContainer.clientWidth / 2
+      );
+
+      // Snap precisely into center and lock the black square onto the chosen day
+      if (Math.abs(rouletteContainer.scrollLeft - targetScrollLeft) > 1.5) {
+        rouletteProgrammaticScroll = true;
+        rouletteContainer.scrollTo({ left: targetScrollLeft, behavior: 'smooth' });
+        rouletteProgrammaticTimer = setTimeout(() => {
+          rouletteProgrammaticScroll = false;
+        }, 200);
+      }
+
+      rouletteLockedX = targetLeft;
+      rouletteIndicatorX = targetLeft;
+      rouletteIndicatorLiftY = 0;
+      rouletteIndicatorScaleX = 1;
+      rouletteIndicatorScaleY = 1;
+      rouletteDetached = false;
+      rouletteVisualActiveKey = nearest.key;
+
+      // Quietly re-anchor window if near the edges after settling
+      const idx = rouletteDays.findIndex((d) => d.key === nearest.key);
+      if (idx !== -1 && (idx < 10 || idx > rouletteDays.length - 10)) {
+        rouletteAnchorMonday = startOfWeek(currentDate, { weekStartsOn: 1 });
+        requestAnimationFrame(() => centerRouletteOnKey(nearest.key, false));
+      }
+    }, delayMs);
+  }
+
+  function handleRouletteScroll() {
+    if (!rouletteContainer || rouletteProgrammaticScroll) return;
+
+    const centerSlotX = rouletteContainer.scrollLeft + rouletteContainer.clientWidth / 2 - 30;
+    const distFromLocked = centerSlotX - rouletteLockedX;
+
+    if (Math.abs(distFromLocked) < 24) {
+      // Phase 1: magnetic pull as the black square begins to unhook from the previous day
+      rouletteDetached = true;
+      rouletteIndicatorX = rouletteLockedX + distFromLocked * 0.45;
+      rouletteIndicatorLiftY = -1.5;
+      rouletteIndicatorScaleX = 1.05;
+      rouletteIndicatorScaleY = 0.96;
+    } else {
+      // Phase 2: detached and gliding smoothly in the center slot while days roll underneath
+      rouletteDetached = true;
+      rouletteIndicatorX = centerSlotX;
+      rouletteIndicatorLiftY = -4;
+      rouletteIndicatorScaleX = 1.08;
+      rouletteIndicatorScaleY = 1.05;
+    }
+
+    const nearest = findNearestRoulettePill();
+    if (nearest && nearest.key !== rouletteVisualActiveKey) {
+      rouletteVisualActiveKey = nearest.key;
+      triggerHaptic();
+      const matched = rouletteDays.find((d) => d.key === nearest.key);
+      if (matched && !isSameDay(matched.date, currentDate)) {
+        currentDate = matched.date;
+      }
+    }
+
+    scheduleRouletteSettle(120);
+  }
+
+  function selectRouletteDay(day: Date) {
+    triggerHaptic();
+    const key = format(day, 'yyyy-MM-dd');
+    currentDate = day;
+    centerRouletteOnKey(key, true);
+  }
 
   $effect(() => {
     const activeKey = format(currentDate, 'yyyy-MM-dd');
-    if (mainTab !== 'agenda' || agendaView !== 'day' || !rouletteContainer) return;
+    const isVisible = mainTab === 'agenda' && agendaView === 'day' && Boolean(rouletteContainer);
+    if (!isVisible) {
+      rouletteLastMounted = false;
+      return;
+    }
+    if (rouletteIsUserScrolling) return;
+
+    // Ensure activeKey is inside the rouletteDays window
+    const inWindow = rouletteDays.some((d) => d.key === activeKey);
+    if (!inWindow) {
+      rouletteAnchorMonday = startOfWeek(currentDate, { weekStartsOn: 1 });
+      return;
+    }
+
+    const shouldAnimate = rouletteLastMounted && rouletteReady && rouletteVisualActiveKey !== activeKey;
+    rouletteLastMounted = true;
     requestAnimationFrame(() => {
-      const el = rouletteContainer?.querySelector(
-        `[data-day-key="${activeKey}"]`
-      ) as HTMLElement | null;
-      if (el) {
-        el.scrollIntoView({ behavior: 'smooth', inline: 'center', block: 'nearest' });
+      if (!rouletteIsUserScrolling) {
+        centerRouletteOnKey(activeKey, shouldAnimate);
       }
     });
   });
@@ -446,18 +663,44 @@
     currentDate = snapToDisplayedDay(getEffectiveToday(), 1);
   }
 
-  function handleTouchStart(e: TouchEvent) {
+  const AGENDA_VIEWS: Array<'day' | 'week' | 'homework'> = ['day', 'week', 'homework'];
+
+  function shiftAgendaSubTab(delta: 1 | -1) {
+    const idx = AGENDA_VIEWS.indexOf(agendaView);
+    const nextIdx = idx + delta;
+    if (nextIdx >= 0 && nextIdx < AGENDA_VIEWS.length) {
+      triggerHaptic();
+      agendaView = AGENDA_VIEWS[nextIdx];
+    }
+  }
+
+  function handleSubTabTouchStart(e: TouchEvent) {
     touchStartX = e.changedTouches[0].clientX;
     touchStartY = e.changedTouches[0].clientY;
   }
 
-  function handleTouchEnd(e: TouchEvent) {
-    if (mainTab !== 'agenda' || agendaView !== 'day') return;
+  function handleSubTabTouchEnd(e: TouchEvent) {
+    if (mainTab !== 'agenda') return;
     const dx = e.changedTouches[0].clientX - touchStartX;
     const dy = e.changedTouches[0].clientY - touchStartY;
-    if (Math.abs(dx) > 65 && Math.abs(dx) > Math.abs(dy) * 1.6) {
-      triggerHaptic();
-      shiftDay(dx < 0 ? 1 : -1);
+    if (Math.abs(dx) > 55 && Math.abs(dx) > Math.abs(dy) * 1.4) {
+      shiftAgendaSubTab(dx < 0 ? 1 : -1);
+    }
+  }
+
+  function handleWeekHeaderTouchStart(e: TouchEvent) {
+    e.stopPropagation();
+    weekSwipeStartX = e.changedTouches[0].clientX;
+    weekSwipeStartY = e.changedTouches[0].clientY;
+  }
+
+  function handleWeekHeaderTouchEnd(e: TouchEvent) {
+    e.stopPropagation();
+    if (mainTab !== 'agenda' || agendaView !== 'week') return;
+    const dx = e.changedTouches[0].clientX - weekSwipeStartX;
+    const dy = e.changedTouches[0].clientY - weekSwipeStartY;
+    if (Math.abs(dx) > 40 && Math.abs(dx) > Math.abs(dy) * 1.3) {
+      shiftWeek(dx < 0 ? 1 : -1);
     }
   }
 
@@ -535,8 +778,6 @@
   role="region"
   aria-label="LaDouapp"
   class="flex flex-col h-full w-full max-w-4xl mx-auto bg-background text-text overflow-hidden relative"
-  ontouchstart={handleTouchStart}
-  ontouchend={handleTouchEnd}
 >
   <!-- ================= TOP HEADER ================= -->
   <header class="px-5 pt-3.5 pb-2.5 flex items-center justify-between shrink-0 gap-3 z-20">
@@ -734,47 +975,91 @@
       {/if}
 
       {#if agendaView === 'day'}
-        <div
-          bind:this={rouletteContainer}
-          class="px-5 pb-2.5 flex items-center gap-2 overflow-x-auto no-scrollbar snap-x snap-mandatory shrink-0"
-        >
-          {#each rouletteDays as item, idx}
-            {@const day = item.date}
-            {@const dayKey = format(day, 'yyyy-MM-dd')}
-            {@const active = isSameDay(day, currentDate)}
-            {@const isPastDay = isBefore(startOfDay(day), todayReal)}
-            {@const showExamDot = dayHasExam(day) && !isPastDay}
-            {#if item.isWeekStart && idx > 0}
-              <div class="flex flex-col items-center justify-center shrink-0 px-0.5 select-none">
-                <span class="text-[9px] font-bold uppercase tracking-wider text-text-muted/70">S{item.weekNum}</span>
-                <span class="w-px h-6 bg-border mt-1"></span>
-              </div>
+        <!-- Wheel / Roulette Day Picker (selected day always centered, detaching primary square) -->
+        <div class="relative shrink-0 pb-2 select-none">
+          <div
+            class="pointer-events-none absolute inset-y-0 left-0 w-9 z-30"
+            style="background: linear-gradient(to right, var(--background), transparent);"
+          ></div>
+          <div
+            class="pointer-events-none absolute inset-y-0 right-0 w-9 z-30"
+            style="background: linear-gradient(to left, var(--background), transparent);"
+          ></div>
+
+          <div
+            role="region"
+            aria-label="Sélecteur de jour"
+            bind:this={rouletteContainer}
+            onscroll={handleRouletteScroll}
+            ontouchstart={handleRouletteTouchStart}
+            ontouchend={handleRouletteTouchEnd}
+            style="padding-left: calc(50% - 30px); padding-right: calc(50% - 30px);"
+            class="relative flex items-center gap-2 overflow-x-auto no-scrollbar snap-x snap-mandatory py-1.5"
+          >
+            <!-- Animated detaching active indicator square -->
+            {#if rouletteReady}
+              <div
+                aria-hidden="true"
+                class="pointer-events-none absolute top-1.5 left-0 w-[60px] h-[68px] rounded-2xl bg-primary z-10 {rouletteDetached
+                  ? 'roulette-indicator-detached shadow-xl'
+                  : 'roulette-indicator shadow-md'}"
+                style="transform: translate3d({rouletteIndicatorX}px, {rouletteIndicatorLiftY}px, 0) scale({rouletteIndicatorScaleX}, {rouletteIndicatorScaleY});"
+              ></div>
             {/if}
-            <button
-              type="button"
-              data-day-key={dayKey}
-              onclick={() => {
-                triggerHaptic();
-                currentDate = day;
-              }}
-              class="w-[60px] shrink-0 snap-center py-2.5 rounded-2xl flex flex-col items-center justify-center transition-all active:scale-95 {active
-                ? 'bg-primary text-primary-fg shadow-md scale-[1.03]'
-                : 'bg-surface text-text-muted border border-border'}"
-            >
-              <span class="text-[10px] font-semibold uppercase tracking-wide opacity-75">
-                {format(day, 'EEE', { locale: fr }).replace('.', '')}
-              </span>
-              <span class="text-sm font-bold tabular-nums mt-0.5">
-                {format(day, 'd')}
-              </span>
-              <span
-                class="w-1.5 h-1.5 rounded-full mt-1"
-                style="background-color: {showExamDot ? '#f43f5e' : 'transparent'};"
-              ></span>
-            </button>
-          {/each}
+
+            {#each rouletteDays as item, idx (item.key)}
+              {@const day = item.date}
+              {@const dayKey = item.key}
+              {@const active = dayKey === rouletteVisualActiveKey}
+              {@const isPastDay = isBefore(startOfDay(day), todayReal)}
+              {@const showExamDot = dayHasExam(day) && !isPastDay}
+              {#if item.isWeekStart && idx > 0}
+                <div class="flex flex-col items-center justify-center shrink-0 px-0.5 select-none">
+                  <span class="text-[9px] font-bold uppercase tracking-wider text-text-muted/70">S{item.weekNum}</span>
+                  <span class="w-px h-6 bg-border mt-1"></span>
+                </div>
+              {/if}
+              <button
+                type="button"
+                data-day-key={dayKey}
+                onclick={() => selectRouletteDay(day)}
+                class="relative w-[60px] h-[68px] shrink-0 snap-center rounded-2xl flex flex-col items-center justify-center"
+              >
+                <span
+                  aria-hidden="true"
+                  class="absolute inset-0 rounded-2xl bg-surface border border-border z-0 transition-opacity duration-200 {active
+                    ? 'opacity-0'
+                    : 'opacity-100'}"
+                ></span>
+                <span
+                  class="relative z-20 flex flex-col items-center justify-center transition-all duration-150 {active
+                    ? 'text-primary-fg scale-[1.03]'
+                    : 'text-text-muted opacity-80'}"
+                >
+                  <span class="text-[10px] font-semibold uppercase tracking-wide opacity-80">
+                    {format(day, 'EEE', { locale: fr }).replace('.', '')}
+                  </span>
+                  <span class="text-sm font-bold tabular-nums mt-0.5">
+                    {format(day, 'd')}
+                  </span>
+                  <span
+                    class="w-1.5 h-1.5 rounded-full mt-1"
+                    style="background-color: {showExamDot ? '#f43f5e' : 'transparent'};"
+                  ></span>
+                </span>
+              </button>
+            {/each}
+          </div>
         </div>
 
+        <!-- Area below days in Jour: horizontal swipe switches sub-tabs (Jour ↔ Semaine ↔ Devoirs) -->
+        <div
+          role="region"
+          aria-label="Cours du jour"
+          class="flex-1 flex flex-col overflow-hidden"
+          ontouchstart={handleSubTabTouchStart}
+          ontouchend={handleSubTabTouchEnd}
+        >
         <div class="px-5 pb-2.5 flex items-center gap-1.5 overflow-x-auto no-scrollbar shrink-0">
           {#each filterChips as chip}
             <button
@@ -898,9 +1183,18 @@
             {/each}
           {/if}
         </div>
+        </div>
 
       {:else if agendaView === 'week'}
         <div class="flex-1 flex flex-col overflow-hidden pb-20">
+          <!-- Week bar + displayed days header: horizontal swipe switches weeks -->
+          <div
+            role="region"
+            aria-label="Sélecteur de semaine"
+            class="shrink-0"
+            ontouchstart={handleWeekHeaderTouchStart}
+            ontouchend={handleWeekHeaderTouchEnd}
+          >
           <div class="px-5 pb-2 flex items-center justify-between gap-2 shrink-0">
             <button
               type="button"
@@ -949,8 +1243,16 @@
               {/each}
             </div>
           </div>
+          </div>
 
-          <div class="flex-1 overflow-y-auto no-scrollbar touch-scroll pr-2 pb-8">
+          <!-- Area below days in Semaine: horizontal swipe switches sub-tabs (Jour ↔ Semaine ↔ Devoirs) -->
+          <div
+            role="region"
+            aria-label="Grille hebdomadaire"
+            class="flex-1 overflow-y-auto no-scrollbar touch-scroll pr-2 pb-8"
+            ontouchstart={handleSubTabTouchStart}
+            ontouchend={handleSubTabTouchEnd}
+          >
             <div class="flex relative py-2">
               <div class="w-10 shrink-0 relative" style="height: {totalGridHeight}px;">
                 {#each hours as h, i}
@@ -1019,8 +1321,14 @@
         </div>
 
       {:else}
-        <!-- ================= DEVOIRS VIEW ================= -->
-        <div class="flex-1 overflow-y-auto no-scrollbar touch-scroll px-5 pt-1 pb-28 space-y-4">
+        <!-- ================= DEVOIRS VIEW (swipe anywhere switches sub-tabs) ================= -->
+        <div
+          role="region"
+          aria-label="Liste des devoirs"
+          class="flex-1 overflow-y-auto no-scrollbar touch-scroll px-5 pt-1 pb-28 space-y-4"
+          ontouchstart={handleSubTabTouchStart}
+          ontouchend={handleSubTabTouchEnd}
+        >
           {#if pendingHomeworks.length === 0 && completedHomeworks.length === 0}
             <div class="rounded-[24px] bg-surface border border-border p-8 text-center space-y-3 mt-4">
               <ClipboardList size={26} class="mx-auto text-text-faint" />

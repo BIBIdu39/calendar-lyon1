@@ -220,15 +220,189 @@ export function deduplicateGrades(
   return deduped;
 }
 
+function extractSubPartIndex(ue: Pick<UE, 'code' | 'name'>): string | null {
+  const combined = `${ue.code || ''} ${ue.name || ''}`;
+  const partMatch = combined.match(/\bpart(?:ie)?\s*[-_.]?\s*([1-9])\b/i);
+  if (partMatch) return partMatch[1];
+  const pnSubMatch = combined.match(/\b[RS]\d\.\d{2}[-_.]([1-9])\b/i);
+  if (pnSubMatch) return pnSubMatch[1];
+  return null;
+}
+
+function extractButResourceToken(ue: Pick<UE, 'code' | 'name'>): string | null {
+  const combined = `${ue.code || ''} ${ue.name || ''}`;
+  const pnMatch = combined.match(/\b([RS]\d\.\d{2}(?:[-_][1-9])?|LIF[A-Z0-9]{2,6})\b/i);
+  return pnMatch ? pnMatch[1].toUpperCase().replace('_', '-') : null;
+}
+
+function normalizeUeCodeForDedup(code?: string): string {
+  if (!code) return '';
+  return code
+    .trim()
+    .toLowerCase()
+    .replace(/^ue[-_]?/, '')
+    .replace(/[^a-z0-9]+/g, '');
+}
+
+function normalizeUeNameForDedup(name?: string): string {
+  if (!name) return '';
+  const cleaned = name
+    .replace(/^[\[(]?\s*UE[-_][A-Za-z0-9._\/-]+[\])]?\s*[-–—:|\/]?\s*/i, '')
+    .replace(/^\s*[RS]\d\.\d{2}(?:[-_][1-9])?\s*[-–—:|\/]?\s*/i, '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+  return cleaned;
+}
+
+function isBareCodeLikeName(name?: string): boolean {
+  const t = (name || '').trim();
+  if (!t) return true;
+  return /^(?:UE[-_]?[A-Z0-9._-]+|[RS]\d\.\d{2}(?:[-_][1-9])?|LIF[A-Z0-9]{2,6})$/i.test(t);
+}
+
+function hasSubsetScoredGrades(smaller: UE, larger: UE): boolean {
+  const smallerScored = (smaller.grades || []).filter(isScoredGrade);
+  const largerScored = (larger.grades || []).filter(isScoredGrade);
+  if (smallerScored.length === 0 || largerScored.length < smallerScored.length) return false;
+  return smallerScored.every((sg) =>
+    largerScored.some(
+      (lg) =>
+        isDuplicateGrade(lg, sg, larger.code) &&
+        lg.denominator === sg.denominator &&
+        Math.abs(lg.numerator - sg.numerator) < 0.001
+    )
+  );
+}
+
+export function areDuplicateUes(a: UE, b: UE): boolean {
+  if (a.id && b.id && a.id === b.id) return true;
+
+  // Never merge distinct subdivided parts (e.g. R1.01-1 vs R1.01-2 or Partie 1 vs Partie 2)
+  const subA = extractSubPartIndex(a);
+  const subB = extractSubPartIndex(b);
+  if (subA && subB && subA !== subB) return false;
+
+  const codeA = normalizeUeCodeForDedup(a.code);
+  const codeB = normalizeUeCodeForDedup(b.code);
+  if (codeA.length >= 3 && codeB.length >= 3 && codeA === codeB) {
+    return true;
+  }
+
+  const pnA = extractButResourceToken(a);
+  const pnB = extractButResourceToken(b);
+  if (pnA && pnB && pnA === pnB) {
+    return true;
+  }
+
+  const nameA = normalizeUeNameForDedup(a.name);
+  const nameB = normalizeUeNameForDedup(b.name);
+  if (nameA.length >= 4 && nameB.length >= 4 && nameA === nameB && !(subA || subB)) {
+    return true;
+  }
+  if (nameA.length >= 4 && nameB.length >= 4 && nameA === nameB && subA === subB) {
+    return true;
+  }
+
+  const rawNormA = normalizeForUeMatch(a.name);
+  const rawNormB = normalizeForUeMatch(b.name);
+  if (rawNormA.length >= 5 && rawNormB.length >= 5 && rawNormA === rawNormB) {
+    return true;
+  }
+
+  // Subset-grade + similar name check (catches same subject appearing twice under different Tomuss table IDs with 1 fewer grade)
+  const nameRelated =
+    (nameA.length >= 4 && nameB.length >= 4 && (nameA.includes(nameB) || nameB.includes(nameA))) ||
+    (rawNormA.length >= 5 && rawNormB.length >= 5 && (rawNormA.includes(rawNormB) || rawNormB.includes(rawNormA)));
+
+  if (nameRelated) {
+    const aLen = (a.grades || []).length;
+    const bLen = (b.grades || []).length;
+    const [smaller, larger] = aLen <= bLen ? [a, b] : [b, a];
+    if (hasSubsetScoredGrades(smaller, larger)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+function mergeTwoUes(a: UE, b: UE): UE {
+  const aGrades = a.grades || [];
+  const bGrades = b.grades || [];
+  const aScored = aGrades.filter(isScoredGrade).length;
+  const bScored = bGrades.filter(isScoredGrade).length;
+
+  const bIsRicher =
+    bGrades.length > aGrades.length ||
+    (bGrades.length === aGrades.length && bScored > aScored) ||
+    (bGrades.length === aGrades.length &&
+      bScored === aScored &&
+      isBareCodeLikeName(a.name) &&
+      !isBareCodeLikeName(b.name));
+
+  const primary = bIsRicher ? b : a;
+  const secondary = bIsRicher ? a : b;
+
+  let chosenName = primary.name;
+  if (isBareCodeLikeName(primary.name) && !isBareCodeLikeName(secondary.name)) {
+    chosenName = secondary.name;
+  } else if (
+    !isBareCodeLikeName(secondary.name) &&
+    secondary.name.trim().length > primary.name.trim().length
+  ) {
+    chosenName = secondary.name;
+  }
+
+  const chosenCode = primary.code || secondary.code || '';
+  const mergedTeachers = [
+    ...new Set([...(primary.teachers || []), ...(secondary.teachers || [])].filter(Boolean))
+  ];
+  const mergedGrades = deduplicateGrades(
+    [...(primary.grades || []), ...(secondary.grades || [])],
+    chosenCode,
+    false
+  );
+
+  const merged: UE = {
+    ...primary,
+    code: chosenCode,
+    name: chosenName,
+    teachers: mergedTeachers,
+    grades: mergedGrades
+  };
+  if (primary.hasAbsenceSection && secondary.hasAbsenceSection) {
+    merged.hasAbsenceSection = true;
+  } else {
+    delete merged.hasAbsenceSection;
+  }
+  return merged;
+}
+
+export function deduplicateUes(ues: UE[]): UE[] {
+  const deduped: UE[] = [];
+  for (const rawUe of ues || []) {
+    if (isTomussPlaceholderUe(rawUe)) continue;
+    const cleanedUe: UE = {
+      ...rawUe,
+      grades: deduplicateGrades(rawUe.grades || [], rawUe.code, false)
+    };
+    const idx = deduped.findIndex((existing) => areDuplicateUes(existing, cleanedUe));
+    if (idx >= 0) {
+      deduped[idx] = mergeTwoUes(deduped[idx], cleanedUe);
+    } else {
+      deduped.push(cleanedUe);
+    }
+  }
+  return deduped;
+}
+
 export function sanitizeAndDeduplicateSemesters(semesters: Semester[]): Semester[] {
   return (semesters || []).map((s) => ({
     ...s,
-    ues: (s.ues || [])
-      .filter((u) => !isTomussPlaceholderUe(u))
-      .map((u) => ({
-        ...u,
-        grades: deduplicateGrades(u.grades || [], u.code, false)
-      }))
+    ues: deduplicateUes(s.ues || [])
   }));
 }
 
@@ -461,7 +635,7 @@ export function parseTomussHtml(html: string): Semester[] {
   semestersList.push({
     id: 'current',
     name: currentSemName,
-    ues: uesList,
+    ues: deduplicateUes(uesList),
     url: '/'
   });
 
@@ -678,7 +852,7 @@ export function parseTomussRss(xml: string): Semester[] {
     }
   }
 
-  const ues = Array.from(ueMap.values());
+  const ues = deduplicateUes(Array.from(ueMap.values()));
   if (ues.length === 0) return [];
 
   return [
@@ -821,7 +995,7 @@ export function mergeRssIntoSemesters(
     }
   }
 
-  currentSem.ues = currentSem.ues.filter((u) => !isTomussPlaceholderUe(u));
+  currentSem.ues = deduplicateUes(currentSem.ues);
   return cleanExisting;
 }
 

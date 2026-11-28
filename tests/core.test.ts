@@ -548,3 +548,79 @@ test('computeUEAverage uses explicit Moyenne grade when present and ignores Moye
   };
   assert.equal(computeUEAverage(ueWithMoyenneTp), 13);
 });
+
+test('sanitizeAndDeduplicateSemesters merges duplicate subjects with fewer grades while preserving R1.01-1 vs R1.01-2', () => {
+  const sanitized = sanitizeAndDeduplicateSemesters([
+    {
+      id: 'current',
+      name: 'S2',
+      ues: [
+        {
+          id: 'UE-INF2001L',
+          code: 'UE-INF2001L',
+          name: 'R2.01 Développement orienté objet',
+          teachers: ['Prof A'],
+          grades: [
+            { id: 'g1', title: 'DS1', value: '14', numerator: 14, denominator: 20, average: 11, rank: 8, totalStudents: 60 },
+            { id: 'g2', title: 'TP1', value: '16', numerator: 16, denominator: 20, average: 13, rank: 5, totalStudents: 60 },
+            { id: 'g3', title: 'Moyenne', value: '15', numerator: 15, denominator: 20, average: 12, rank: 6, totalStudents: 60 }
+          ]
+        },
+        {
+          id: 'UE-INF2001L-ALT',
+          code: 'R2.01',
+          name: 'R2.01',
+          teachers: [],
+          grades: [
+            { id: 'g1b', title: 'DS1', value: '14', numerator: 14, denominator: 20, average: 0, rank: -1, totalStudents: -1 },
+            { id: 'g2b', title: 'TP1', value: '16', numerator: 16, denominator: 20, average: 0, rank: -1, totalStudents: -1 }
+          ]
+        },
+        {
+          id: 'UE-MATH-1',
+          code: 'UE-MATH-A',
+          name: 'Mathématiques discrètes',
+          teachers: [],
+          grades: [
+            { id: 'm1', title: 'CC1', value: '12', numerator: 12, denominator: 20, average: 0, rank: -1, totalStudents: -1 },
+            { id: 'm2', title: 'CC2', value: '15', numerator: 15, denominator: 20, average: 0, rank: -1, totalStudents: -1 }
+          ]
+        },
+        {
+          id: 'UE-MATH-2',
+          code: 'UE-MATH-B',
+          name: 'Mathématiques discrètes (G1)',
+          teachers: [],
+          grades: [
+            { id: 'm1b', title: 'CC1', value: '12', numerator: 12, denominator: 20, average: 0, rank: -1, totalStudents: -1 }
+          ]
+        },
+        {
+          id: 'R1.01-1',
+          code: 'R1.01-1',
+          name: 'Initiation au développement Partie 1',
+          teachers: [],
+          grades: [{ id: 'p1', title: 'DS1', value: '13', numerator: 13, denominator: 20, average: 0, rank: -1, totalStudents: -1 }]
+        },
+        {
+          id: 'R1.01-2',
+          code: 'R1.01-2',
+          name: 'Initiation au développement Partie 2',
+          teachers: [],
+          grades: [{ id: 'p2', title: 'DS1', value: '17', numerator: 17, denominator: 20, average: 0, rank: -1, totalStudents: -1 }]
+        }
+      ]
+    }
+  ]);
+
+  const ues = sanitized[0].ues;
+  assert.equal(ues.length, 4);
+  const dev = ues.find((u) => u.name.includes('Développement orienté objet'))!;
+  assert.ok(dev);
+  assert.equal(dev.grades.length, 3);
+  const math = ues.find((u) => u.name.includes('Mathématiques discrètes'))!;
+  assert.ok(math);
+  assert.equal(math.grades.length, 2);
+  assert.ok(ues.some((u) => u.code === 'R1.01-1'));
+  assert.ok(ues.some((u) => u.code === 'R1.01-2'));
+});
