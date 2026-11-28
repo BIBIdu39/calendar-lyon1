@@ -4,8 +4,6 @@
   import {
     ShieldCheck,
     Lock,
-    Eye,
-    EyeOff,
     Loader2,
     CheckCircle2,
     AlertCircle,
@@ -27,10 +25,6 @@
   } = $props();
 
   let mode = $state<'choose' | 'cas_loading' | 'manual' | 'success'>('choose');
-  let username = $state('');
-  let password = $state('');
-  let showPassword = $state(false);
-  let statusText = $state('Connexion sécurisée à cas.univ-lyon1.fr…');
   let enableMailInCas = $state(true);
   let manualStep = $state<1 | 2 | 3>(1);
   let adeUrlInput = $state('');
@@ -48,51 +42,9 @@
     message: string;
   } | null>(null);
 
-  async function submitDirectCasLogin(e: Event) {
-    e.preventDefault();
-    if (!username.trim() || !password) return;
-    errorMsg = null;
-    mode = 'cas_loading';
-    statusText = 'Authentification directe sur cas.univ-lyon1.fr…';
-
-    const t1 = setTimeout(() => {
-      statusText = 'Récupération de tes notes Tomuss et de ton groupe…';
-    }, 1000);
-    const t2 = setTimeout(() => {
-      statusText = 'Synchronisation de ton emploi du temps ADE…';
-    }, 2400);
-
-    const userCopy = username.trim();
-    const passCopy = password;
-    const res = await calendarStore.loginDirectCas(userCopy, passCopy, enableMailInCas);
-    clearTimeout(t1);
-    clearTimeout(t2);
-    password = '';
-
-    if (!res.ok) {
-      mode = 'choose';
-      errorMsg = res.error || 'Échec de connexion au portail CAS Lyon 1.';
-      return;
-    }
-
-    statusSummary = {
-      hasAde: Boolean(res.hasAde),
-      adeEventsCount: res.adeEventsCount || 0,
-      adeDiagnostic: res.adeDiagnostic,
-      detectedGroup: res.detectedGroup || calendarStore.preferences.lyon1?.group,
-      detectedFormation: res.detectedFormation || calendarStore.preferences.lyon1?.formation,
-      hasTomuss: Boolean(res.hasTomussRss || res.hasTomussSnapshot),
-      mailConnected: Boolean(res.mailConnected),
-      mailError: res.mailError,
-      message: 'Connexion directe HTTPS Lyon 1 réussie (100 % local).'
-    };
-    mode = 'success';
-  }
-
   async function launchOneClickCas() {
     errorMsg = null;
     mode = 'cas_loading';
-    statusText = 'Ouverture du portail CAS Lyon 1…';
     const res = await calendarStore.setupViaDisposableCas(enableMailInCas);
     if (!res.ok) {
       mode = 'choose';
@@ -228,95 +180,56 @@
 
     {#if mode === 'choose'}
       <div class="space-y-3">
-        <!-- Option 1: Direct Lyon 1 CAS Login (exact method of the previous Calendar app) -->
+        <!-- Option 1: 1-Click Disposable CAS WebView -->
         <div class="bg-surface border border-border rounded-[28px] p-5 shadow-sm space-y-3.5">
           <div class="flex items-center justify-between gap-2">
             <span class="text-[11px] font-bold uppercase tracking-wider text-emerald-600 dark:text-emerald-400">
-              Connexion directe · Lyon 1
+              Recommandé · 1 clic
             </span>
             <ShieldCheck size={16} class="text-emerald-500" />
           </div>
+          <div>
+            <h2 class="text-sm font-bold">Configuration automatique CAS</h2>
+            <p class="text-xs text-text-muted mt-1 leading-relaxed">
+              Connecte-toi une seule fois sur <span class="font-mono">cas.univ-lyon1.fr</span> : l’appli récupère ton agenda ADE et tes notes Tomuss, puis <strong>supprime immédiatement tous les cookies CAS</strong>.
+            </p>
+          </div>
 
-          <form onsubmit={submitDirectCasLogin} class="space-y-3">
-            <div class="space-y-1.5">
-              <label for="lyon1-user" class="text-[11px] font-bold uppercase tracking-wider text-text-muted pl-1">
-                Identifiant SESAME
-              </label>
-              <input
-                id="lyon1-user"
-                type="text"
-                bind:value={username}
-                required
-                autocomplete="username"
-                autocapitalize="none"
-                spellcheck="false"
-                placeholder="ex: p2401234 ou prenom.nom"
-                class="w-full px-4 py-3 rounded-2xl bg-surface-elevated border border-border text-sm font-medium outline-none focus:border-text/40 transition-colors"
-              />
-            </div>
-
-            <div class="space-y-1.5">
-              <label for="lyon1-pass" class="text-[11px] font-bold uppercase tracking-wider text-text-muted pl-1">
-                Mot de passe
-              </label>
-              <div class="relative">
-                <input
-                  id="lyon1-pass"
-                  type={showPassword ? 'text' : 'password'}
-                  bind:value={password}
-                  required
-                  autocomplete="current-password"
-                  placeholder="••••••••••••"
-                  class="w-full px-4 py-3 pr-11 rounded-2xl bg-surface-elevated border border-border text-sm font-medium outline-none focus:border-text/40 transition-colors"
-                />
-                <button
-                  type="button"
-                  onclick={() => (showPassword = !showPassword)}
-                  class="absolute right-3 top-1/2 -translate-y-1/2 p-1.5 text-text-muted hover:text-text"
-                  aria-label="Afficher le mot de passe"
-                >
-                  {#if showPassword}
-                    <EyeOff size={16} />
-                  {:else}
-                    <Eye size={16} />
-                  {/if}
-                </button>
+          <label class="flex items-start gap-2.5 p-3 rounded-2xl bg-surface-elevated border border-border cursor-pointer">
+            <input
+              type="checkbox"
+              bind:checked={enableMailInCas}
+              class="mt-0.5 accent-black dark:accent-white"
+            />
+            <div class="min-w-0">
+              <div class="text-xs font-bold flex items-center gap-1.5">
+                <Mail size={12} class="text-text-muted shrink-0" />
+                <span>Connecter aussi la messagerie Lyon 1</span>
               </div>
+              <p class="text-[10px] text-text-muted mt-0.5 leading-snug">
+                Utilise tes mêmes identifiants SESAME sur <span class="font-mono">accesbv.univ-lyon1.fr</span> (chiffrés dans Android Keystore).
+              </p>
             </div>
+          </label>
 
-            <label class="flex items-start gap-2.5 p-3 rounded-2xl bg-surface-elevated border border-border cursor-pointer">
-              <input
-                type="checkbox"
-                bind:checked={enableMailInCas}
-                class="mt-0.5 accent-black dark:accent-white"
-              />
-              <div class="min-w-0">
-                <div class="text-xs font-bold flex items-center gap-1.5">
-                  <Mail size={12} class="text-text-muted shrink-0" />
-                  <span>Connecter aussi la messagerie Lyon 1</span>
-                </div>
-                <p class="text-[10px] text-text-muted mt-0.5 leading-snug">
-                  Utilise tes mêmes identifiants SESAME sur <span class="font-mono">accesbv.univ-lyon1.fr</span> (chiffrés dans Android Keystore).
-                </p>
-              </div>
-            </label>
-
-            <button
-              type="submit"
-              class="w-full py-3.5 rounded-full bg-primary text-primary-fg text-sm font-bold flex items-center justify-center gap-2 active:scale-[0.98] transition-transform shadow-md"
-            >
-              <span>Se connecter via Lyon 1</span>
-              <ArrowRight size={16} />
-            </button>
-          </form>
-
-          <p class="text-[10px] text-text-faint text-center leading-relaxed">
-            Connexion directe HTTPS vers <span class="font-mono">cas.univ-lyon1.fr</span> depuis ton téléphone. Zéro serveur tiers.
-          </p>
+          <button
+            type="button"
+            onclick={launchOneClickCas}
+            class="w-full py-3.5 rounded-full bg-primary text-primary-fg text-sm font-bold flex items-center justify-center gap-2 active:scale-[0.98] transition-transform shadow-md"
+          >
+            <span>Configuration en 1 clic</span>
+            <ArrowRight size={16} />
+          </button>
         </div>
 
-        <!-- Secondary Options: Manual Links or WebView CAS -->
-        <div class="bg-surface border border-border rounded-[24px] p-3.5 shadow-sm flex items-center justify-between gap-2">
+        <!-- Option 2: Manual No-Credentials Mode -->
+        <div class="bg-surface border border-border rounded-[24px] p-4 shadow-sm flex items-center justify-between gap-3">
+          <div class="min-w-0">
+            <div class="text-xs font-bold">Mode manuel sans identifiants</div>
+            <div class="text-[11px] text-text-muted mt-0.5">
+              Copier-coller ton lien iCal ADE et ton flux RSS Tomuss en 3 étapes.
+            </div>
+          </div>
           <button
             type="button"
             onclick={() => {
@@ -324,17 +237,10 @@
               manualStep = 1;
               mode = 'manual';
             }}
-            class="flex-1 py-2 px-3 rounded-full bg-surface-elevated border border-border text-xs font-bold active:scale-95 transition-transform inline-flex items-center justify-center gap-1.5"
+            class="px-3.5 py-2 rounded-full bg-surface-elevated border border-border text-xs font-bold shrink-0 active:scale-95 transition-transform inline-flex items-center gap-1.5"
           >
             <Link2 size={13} />
-            <span>Coller un lien ADE</span>
-          </button>
-          <button
-            type="button"
-            onclick={launchOneClickCas}
-            class="py-2 px-3 rounded-full bg-surface-elevated border border-border text-xs font-semibold text-text-muted active:scale-95 transition-transform"
-          >
-            Portail Web
+            <span>Liens</span>
           </button>
         </div>
       </div>
@@ -345,7 +251,7 @@
           <Loader2 size={24} class="animate-spin text-text" />
         </div>
         <div>
-          <div class="text-sm font-bold">{statusText}</div>
+          <div class="text-sm font-bold">Configuration en cours…</div>
           <p class="text-xs text-text-muted mt-1">
             Chiffrement Android Keystore et synchronisation initiale.
           </p>

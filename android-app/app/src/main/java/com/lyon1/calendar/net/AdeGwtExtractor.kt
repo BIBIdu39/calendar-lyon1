@@ -60,31 +60,20 @@ data class AdeDiscoveryOutcome(
     val diagnostic: String
 )
 
-data class DirectCasFullSetupOutcome(
-    val ok: Boolean,
-    val error: String? = null,
-    val tomussHtml: String? = null,
-    val tomussRssUrl: String? = null,
-    val profile: TomussStudentProfile = TomussStudentProfile(),
-    val adeResult: AdeDiscoveryResult? = null,
-    val adeDiagnostic: String = ""
-)
-
 /**
  * Native Kotlin port of the Lyon 1 ADE Direct Planning GWT-RPC discovery protocol
  * with structured Tomuss profile extraction (group, class/department, UE codes, teachers)
- * and direct HTTPS CAS login (exact method of the previous Calendar app).
+ * to match and verify the student's timetable automatically without manual ADE UI interaction.
  */
 object AdeGwtExtractor {
 
     private const val CAS_LOGIN_URL = "https://cas.univ-lyon1.fr/cas/login"
-    private const val TOMUSS_UNSAFE_URL = "https://tomuss.univ-lyon1.fr/?unsafe=1"
     private const val EDT_DIRECT_INDEX_URL = "https://edt.univ-lyon1.fr/direct/index.jsp"
     private const val EDT_MYPLANNING_URL = "https://edt.univ-lyon1.fr/direct/myplanning.jsp"
     private const val EDT_PORTAL_URL = "https://edt.univ-lyon1.fr/portal/index.html"
     private const val EDT_GWT_BASE = "https://edt.univ-lyon1.fr/direct/gwtdirectplanning/"
 
-    // Verified working Lyon 1 ADE feeds from the previous Calendar app (d8897af / 537557c)
+    // Verified working Lyon 1 ADE feeds (G1S1B / G1S1A)
     const val DEFAULT_WORKING_RESOURCES = "47168,12102"
     private const val DEFAULT_WORKING_PROJECT_ID = "1"
     private val KNOWN_VERIFIED_GROUPS = linkedMapOf(
@@ -882,153 +871,6 @@ object AdeGwtExtractor {
             hasAnySessionCookie = jar.hasCasSessionCookie() || !stayedOnCas,
             profile = profile
         )
-    }
-
-    /**
-     * Exact method of the previous Calendar app (`Lyon1Portal` + `authenticateLyon1`):
-     * Direct HTTPS CAS authentication (zero WebView) in a single ephemeral OkHttp CookieJar,
-     * retrieving Tomuss grades/RSS + student profile and resolving the working ADE timetable.
-     */
-    fun performDirectCasFullSetup(
-        username: String,
-        password: String,
-        userAgent: String? = null
-    ): DirectCasFullSetupOutcome {
-        val cleanUser = username.trim()
-        if (cleanUser.isEmpty() || password.isEmpty()) {
-            return DirectCasFullSetupOutcome(
-                ok = false,
-                error = "Identifiant SESAME et mot de passe requis."
-            )
-        }
-
-        val jar = EphemeralCookieJar()
-        val client = buildAdeHttpClient(jar, userAgent)
-
-        val loginServiceUrl = buildCasServiceUrl(TOMUSS_UNSAFE_URL)
-        val initPage = fetchWithRedirects(client, jar, loginServiceUrl)
-            ?: return DirectCasFullSetupOutcome(
-                ok = false,
-                error = "Impossible de joindre cas.univ-lyon1.fr. Vérifie ta connexion Internet."
-            )
-
-        val execMatch = Regex(
-            "<input[^>]*name=[\"']execution[\"'][^>]*value=[\"']([^\"']+)[\"']|<input[^>]*value=[\"']([^\"']+)[\"'][^>]*name=[\"']execution[\"']",
-            RegexOption.IGNORE_CASE
-        ).find(initPage.body)
-        val execution = execMatch?.let {
-            it.groupValues[1].ifEmpty { it.groupValues[2] }
-        }?.trim()
-
-        if (execution.isNullOrEmpty()) {
-            return DirectCasFullSetupOutcome(
-                ok = false,
-                error = "Impossible d'initialiser le formulaire CAS Lyon 1 (jeton execution introuvable)."
-            )
-        }
-
-        val formBody = FormBody.Builder()
-            .add("username", cleanUser)
-            .add("password", password)
-            .add("execution", execution)
-            .add("_eventId", "submit")
-            .add("geolocation", "")
-            .build()
-
-        val authResult = fetchWithRedirects(
-            client = client,
-            jar = jar,
-            startUrl = initPage.finalUrl,
-            method = "POST",
-            body = formBody,
-            extraHeaders = mapOf(
-                "Origin" to "https://cas.univ-lyon1.fr",
-                "Referer" to initPage.finalUrl
-            )
-        ) ?: return DirectCasFullSetupOutcome(
-            ok = false,
-            error = "Erreur réseau lors de l'envoi des identifiants vers cas.univ-lyon1.fr."
-        )
-
-        val stayedOnCas = authResult.finalUrl.contains("cas.univ-lyon1.fr/cas/login", ignoreCase = true)
-        val hasCasError = Regex(
-            "invalid credentials|identifiant ou mot de passe|authentication failed|loginErrorsPanel|errormessage",
-            RegexOption.IGNORE_CASE
-        ).containsMatchIn(authResult.body)
-        if ((stayedOnCas && !jar.hasCasSessionCookie()) || (stayedOnCas && hasCasError)) {
-            return DirectCasFullSetupOutcome(
-                ok = false,
-                error = "Identifiant ou mot de passe Lyon 1 incorrect. Vérifie ton compte SESAME (ex: p2401234)."
-            )
-        }
-
-        var tomussHtml: String? = if (!stayedOnCas && authResult.body.contains("display_update", ignoreCase = true)) {
-            authResult.body
-        } else {
-            null
-        }
-        if (tomussHtml == null) {
-            val retryTomuss = fetchWithRedirects(client, jar, TOMUSS_UNSAFE_URL)
-                ?: fetchWithRedirects(client, jar, "https://tomuss.univ-lyon1.fr/")
-            if (retryTomuss != null &&
-                !retryTomuss.finalUrl.contains("cas.univ-lyon1.fr", ignoreCase = true) &&
-                retryTomuss.body.contains("display_update", ignoreCase = true)
-            ) {
-                tomussHtml = retryTomuss.body
-            }
-        }
-
-        val tomussRssUrl = tomussHtml?.let { extractTomussRssUrlFromHtml(it) }
-        val profile = extractStudentProfileFromTomussHtml(tomussHtml)
-
-        val adeOutcome = runDiscoveryPipeline(
-            client = client,
-            jar = jar,
-            initialDirectPageRes = null,
-            directTicketUrl = null,
-            currentPageUrl = null,
-            currentPageHtml = null,
-            hasEdtSession = false,
-            hasAnySessionCookie = jar.hasCasSessionCookie(),
-            profile = profile
-        )
-
-        return DirectCasFullSetupOutcome(
-            ok = true,
-            tomussHtml = tomussHtml,
-            tomussRssUrl = tomussRssUrl,
-            profile = profile,
-            adeResult = adeOutcome.result,
-            adeDiagnostic = adeOutcome.diagnostic
-        )
-    }
-
-    private fun extractTomussRssUrlFromHtml(html: String): String? {
-        if (html.isBlank()) return null
-        val absMatch = Regex(
-            """https://tomuss\.univ-lyon1\.fr/[^\s"'<>]*rss[^\s"'<>]*""",
-            RegexOption.IGNORE_CASE
-        ).find(html)?.value?.replace("&amp;", "&")
-        if (!absMatch.isNullOrBlank() && DomainPolicy.isAllowedLyon1Url(absMatch)) {
-            return absMatch
-        }
-        val relMatch = Regex(
-            """["'](/[^"'\s<>]*rss[^"'\s<>]*)["']""",
-            RegexOption.IGNORE_CASE
-        ).find(html)?.groupValues?.get(1)?.replace("&amp;", "&")
-        if (!relMatch.isNullOrBlank()) {
-            val full = "https://tomuss.univ-lyon1.fr$relMatch"
-            if (DomainPolicy.isAllowedLyon1Url(full)) return full
-        }
-        val keyMatch = Regex(
-            """rss_key["'\s:=]+["']?([a-zA-Z0-9_-]{8,})["']?""",
-            RegexOption.IGNORE_CASE
-        ).find(html)?.groupValues?.get(1)
-        if (!keyMatch.isNullOrBlank()) {
-            val full = "https://tomuss.univ-lyon1.fr/rss/$keyMatch"
-            if (DomainPolicy.isAllowedLyon1Url(full)) return full
-        }
-        return null
     }
 
     private fun buildKnownGroupCandidates(primaryResId: String, primaryName: String, primaryMetrics: IcsMetrics): List<AdeCandidateInfo> {
