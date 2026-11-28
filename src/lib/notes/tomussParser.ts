@@ -63,6 +63,175 @@ export function isAbsenceOrAttendanceUe(ue: UE): boolean {
   return false;
 }
 
+export function cleanGradeTitle(rawTitle: string, ueCode?: string): string {
+  let t = (rawTitle || '').trim();
+  if (!t) return '';
+
+  for (let pass = 0; pass < 3; pass++) {
+    const before = t;
+
+    // Strip leading [UE-...] or (UE-...)
+    t = t.replace(/^[\[(]\s*UE[-_][^\])]+[\])]\s*[-–—:|/]*\s*/i, '');
+
+    // Strip leading UE-<code...> followed by separator (: / | - with/without spaces) or whitespace
+    const colonOrPipeMatch = t.match(/^UE[-_][A-Za-z0-9._-]+\s*[:|\/]\s*(.+)$/i);
+    if (colonOrPipeMatch && colonOrPipeMatch[1].trim()) {
+      t = colonOrPipeMatch[1].trim();
+    } else {
+      const dashOrSpaceMatch = t.match(/^UE[-_][^\s:|\/]+(?:\s+[-–—]\s+|\s*[-–—]\s+|\s+)(.+)$/i);
+      if (dashOrSpaceMatch && dashOrSpaceMatch[1].trim()) {
+        t = dashOrSpaceMatch[1].trim();
+      }
+    }
+
+    // Strip known ueCode prefix if present at the start of the grade title
+    if (ueCode && ueCode.trim().length >= 3) {
+      const escaped = ueCode.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const ueRe = new RegExp(`^(?:[\\[(])?${escaped}(?:[\\])])?\\s*[-–—:|\\/\\s]+(.+)$`, 'i');
+      const m = t.match(ueRe);
+      if (m && m[1].trim()) {
+        t = m[1].trim();
+      }
+    }
+
+    t = t.replace(/^[-–—:|\/]+\s*/, '').trim();
+    if (t === before) break;
+  }
+
+  // Strip trailing ": 15.5/20" or "= 14/20" score suffixes
+  t = t
+    .replace(/\s*[:=]\s*-?\d+(?:[.,]\d+)?(?:\s*\/\s*\d+(?:[.,]\d+)?)?\s*$/, '')
+    .trim();
+
+  return t || rawTitle.trim();
+}
+
+export function compactGradeKey(title: string | undefined | null, ueCode?: string): string {
+  const cleaned = cleanGradeTitle(title || '', ueCode);
+  return cleaned
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '');
+}
+
+function isScoredGrade(g: Grade): boolean {
+  return g.value !== 'En attente' && !isNaN(parseFloat(g.value)) && g.denominator > 0;
+}
+
+function parseDateMs(dateIso?: string): number {
+  if (!dateIso) return 0;
+  const ms = Date.parse(dateIso);
+  return Number.isFinite(ms) ? ms : 0;
+}
+
+function mergeTwoGrades(existing: Grade, incoming: Grade, preferIncomingScore: boolean, ueCode?: string): Grade {
+  const cleanExistingTitle = cleanGradeTitle(existing.title, ueCode);
+  const cleanIncomingTitle = cleanGradeTitle(incoming.title, ueCode);
+  const existingHadUePrefix = /^[\[(]?\s*UE[-_]/i.test(existing.title.trim());
+  const incomingHadUePrefix = /^[\[(]?\s*UE[-_]/i.test(incoming.title.trim());
+
+  let chosenTitle = cleanExistingTitle;
+  if (existingHadUePrefix && !incomingHadUePrefix && cleanIncomingTitle) {
+    chosenTitle = cleanIncomingTitle;
+  } else if (!chosenTitle && cleanIncomingTitle) {
+    chosenTitle = cleanIncomingTitle;
+  }
+
+  const existingScored = isScoredGrade(existing);
+  const incomingScored = isScoredGrade(incoming);
+
+  let useIncomingScore = false;
+  if (incomingScored && !existingScored) {
+    useIncomingScore = true;
+  } else if (incomingScored && existingScored) {
+    if (preferIncomingScore) {
+      const existingMs = parseDateMs(existing.dateIso);
+      const incomingMs = parseDateMs(incoming.dateIso);
+      useIncomingScore = incomingMs === 0 || existingMs === 0 || incomingMs >= existingMs;
+    } else {
+      const existingMs = parseDateMs(existing.dateIso);
+      const incomingMs = parseDateMs(incoming.dateIso);
+      useIncomingScore = incomingMs > existingMs;
+    }
+  }
+
+  return {
+    ...existing,
+    id: existing.id || incoming.id,
+    title: chosenTitle,
+    value: useIncomingScore ? incoming.value : existing.value,
+    numerator: useIncomingScore ? incoming.numerator : existing.numerator,
+    denominator: useIncomingScore ? incoming.denominator : existing.denominator,
+    average: existing.average > 0 ? existing.average : incoming.average,
+    rank: existing.rank > 0 ? existing.rank : incoming.rank,
+    totalStudents: existing.totalStudents > 0 ? existing.totalStudents : incoming.totalStudents,
+    dateIso:
+      parseDateMs(incoming.dateIso) > parseDateMs(existing.dateIso)
+        ? incoming.dateIso
+        : existing.dateIso || incoming.dateIso
+  };
+}
+
+export function isDuplicateGrade(a: Grade, b: Grade, ueCode?: string): boolean {
+  if (a.id && b.id && a.id === b.id) return true;
+
+  const keyA = compactGradeKey(a.title, ueCode);
+  const keyB = compactGradeKey(b.title, ueCode);
+  if (keyA && keyB && keyA === keyB) return true;
+
+  const sameScore =
+    isScoredGrade(a) &&
+    isScoredGrade(b) &&
+    a.denominator === b.denominator &&
+    Math.abs(a.numerator - b.numerator) < 0.001;
+
+  if (sameScore && keyA.length >= 2 && keyB.length >= 2) {
+    if (keyA.includes(keyB) || keyB.includes(keyA)) {
+      return true;
+    }
+    const minLen = Math.min(keyA.length, keyB.length);
+    if (minLen >= 5 && keyA.slice(0, 6) === keyB.slice(0, 6)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+export function deduplicateGrades(
+  grades: Grade[],
+  ueCode?: string,
+  preferIncomingScore = false
+): Grade[] {
+  const deduped: Grade[] = [];
+  for (const raw of grades || []) {
+    const cleaned: Grade = {
+      ...raw,
+      title: cleanGradeTitle(raw.title, ueCode)
+    };
+    const idx = deduped.findIndex((existing) => isDuplicateGrade(existing, cleaned, ueCode));
+    if (idx >= 0) {
+      deduped[idx] = mergeTwoGrades(deduped[idx], cleaned, preferIncomingScore, ueCode);
+    } else {
+      deduped.push(cleaned);
+    }
+  }
+  return deduped;
+}
+
+export function sanitizeAndDeduplicateSemesters(semesters: Semester[]): Semester[] {
+  return (semesters || []).map((s) => ({
+    ...s,
+    ues: (s.ues || [])
+      .filter((u) => !isTomussPlaceholderUe(u))
+      .map((u) => ({
+        ...u,
+        grades: deduplicateGrades(u.grades || [], u.code, false)
+      }))
+  }));
+}
+
 export function normalizeSemesterUrl(rawPath: string): string {
   if (!rawPath) return '/';
   const trimmed = rawPath.trim();
@@ -215,9 +384,10 @@ export function parseTomussHtml(html: string): Semester[] {
         if (denom <= 1 && !isExplicitGradeType) return;
 
         if (valNum !== null || title || hasMinMax || hasStats) {
+          const cleanedTitle = cleanGradeTitle(title || col.the_id || `Note ${idx + 1}`, ueCode);
           grades.push({
             id: col.the_id || `grade_${idx}`,
-            title: title || col.the_id || `Note ${idx + 1}`,
+            title: cleanedTitle || `Note ${idx + 1}`,
             value: valNum !== null ? String(Math.round(valNum * 1000) / 1000) : 'En attente',
             numerator: valNum !== null ? valNum : 0,
             denominator: denom,
@@ -244,6 +414,7 @@ export function parseTomussHtml(html: string): Semester[] {
         }
       });
 
+      const dedupedGrades = deduplicateGrades(grades, ueCode, false);
       const isCoreButResource = /^[RS]\d\.\d{2}/i.test(ueCode.trim());
       const isSportOrAbsenceName =
         SPORT_OR_ABSENCE_UE_REGEX.test(ueName) || SPORT_OR_ABSENCE_UE_REGEX.test(ueCode);
@@ -252,13 +423,13 @@ export function parseTomussHtml(html: string): Semester[] {
         code: ueCode,
         name: ueName,
         teachers: masters,
-        grades
+        grades: dedupedGrades
       };
       const hasAbsenceSection =
         (rawHasAbsenceCol &&
           !isCoreButResource &&
-          (grades.length === 0 ||
-            grades.every((g) => ABSENCE_TITLE_REGEX.test(g.title)) ||
+          (dedupedGrades.length === 0 ||
+            dedupedGrades.every((g) => ABSENCE_TITLE_REGEX.test(g.title)) ||
             isSportOrAbsenceName)) ||
         isAbsenceOrAttendanceUe(candidateUe);
 
@@ -391,11 +562,18 @@ function extractUeAndTitleFromRss(
     ueName = ueCode;
     gradeTitle = bracketMatch[2].trim();
   } else {
-    const uePrefix = rawTitle.match(/^([A-Z0-9._-]{3,18})\s*[-–:]\s*(.+)$/);
-    if (uePrefix) {
-      ueCode = uePrefix[1].trim();
+    const ueLongPrefix = rawTitle.match(/^(UE[-_][A-Za-z0-9._\/-]{2,64})\s*(?:[-–—:|\/]\s*|\s+)(.+)$/i);
+    if (ueLongPrefix) {
+      ueCode = ueLongPrefix[1].trim();
       ueName = ueCode;
-      gradeTitle = uePrefix[2].trim();
+      gradeTitle = ueLongPrefix[2].trim();
+    } else {
+      const uePrefix = rawTitle.match(/^([A-Z0-9._-]{3,32})\s*[-–—:]\s*(.+)$/);
+      if (uePrefix) {
+        ueCode = uePrefix[1].trim();
+        ueName = ueCode;
+        gradeTitle = uePrefix[2].trim();
+      }
     }
   }
 
@@ -408,7 +586,7 @@ function extractUeAndTitleFromRss(
 
   if (!ueCode) {
     const tokenMatch = `${rawTitle} ${rawDescription} ${rawLink}`.match(
-      /\b([RS]\d\.\d{2}(?:[-_]\d+)?|LIF[A-Z0-9]{2,6}|UE[A-Z0-9_-]{2,10})\b/i
+      /\b([RS]\d\.\d{2}(?:[-_]\d+)?|LIF[A-Z0-9]{2,6}|UE[-_]?[A-Z0-9._-]{2,32})\b/i
     );
     if (tokenMatch) {
       ueCode = tokenMatch[1].toUpperCase();
@@ -419,10 +597,7 @@ function extractUeAndTitleFromRss(
   if (/^tomuss$/i.test(ueCode)) ueCode = '';
   if (/^tomuss$/i.test(ueName)) ueName = '';
 
-  // Strip trailing ": 15.5/20" from the grade title for clean display
-  gradeTitle = gradeTitle
-    .replace(/\s*[:=]\s*-?\d+(?:[.,]\d+)?(?:\s*\/\s*\d+(?:[.,]\d+)?)?\s*$/, '')
-    .trim();
+  gradeTitle = cleanGradeTitle(gradeTitle, ueCode);
 
   return {
     ueCode,
@@ -466,7 +641,9 @@ export function parseTomussRss(xml: string): Semester[] {
       if (!parsedScore) continue;
 
       const { ueCode, ueName, gradeTitle } = extractUeAndTitleFromRss(title, description, link);
-      const ueKey = ueCode ? ueCode.toUpperCase() : ueName ? ueName.toUpperCase() : '__UNMATCHED__';
+      const moduleTok = extractModuleToken(`${ueCode} ${ueName}`);
+      const normUeCodeKey = ueCode ? ueCode.toUpperCase().replace(/^UE[-_]/, '') : '';
+      const ueKey = moduleTok || normUeCodeKey || (ueName ? ueName.toUpperCase() : '__UNMATCHED__');
 
       if (!ueMap.has(ueKey)) {
         ueMap.set(ueKey, {
@@ -479,7 +656,7 @@ export function parseTomussRss(xml: string): Semester[] {
       }
 
       const ue = ueMap.get(ueKey)!;
-      ue.grades.push({
+      const incomingGrade: Grade = {
         id: guid,
         title: gradeTitle,
         value: String(Math.round(parsedScore.numerator * 1000) / 1000),
@@ -489,7 +666,13 @@ export function parseTomussRss(xml: string): Semester[] {
         rank: -1,
         totalStudents: -1,
         dateIso: pubDate || undefined
-      });
+      };
+      const dupIdx = ue.grades.findIndex((g) => isDuplicateGrade(g, incomingGrade, ue.code));
+      if (dupIdx >= 0) {
+        ue.grades[dupIdx] = mergeTwoGrades(ue.grades[dupIdx], incomingGrade, false, ue.code);
+      } else {
+        ue.grades.push(incomingGrade);
+      }
     } catch {
       // Defensive: skip invalid RSS item
     }
@@ -526,14 +709,16 @@ function extractModuleToken(value: string | undefined | null): string | null {
 
 function findMatchingUeForRss(ues: UE[], rUe: UE): UE | undefined {
   const rCode = rUe.code?.trim().toLowerCase() || '';
+  const rCodeStripped = rCode.replace(/^ue[-_]/, '');
   const rName = rUe.name?.trim().toLowerCase() || '';
   const rNormName = normalizeForUeMatch(rUe.name);
   const rToken = extractModuleToken(`${rUe.code} ${rUe.name}`);
 
   return ues.find((u) => {
     const uCode = u.code?.trim().toLowerCase() || '';
+    const uCodeStripped = uCode.replace(/^ue[-_]/, '');
     const uName = u.name?.trim().toLowerCase() || '';
-    if (uCode && rCode && uCode === rCode) return true;
+    if (uCode && rCode && (uCode === rCode || (uCodeStripped && uCodeStripped === rCodeStripped))) return true;
     if (uName && rName && uName === rName) return true;
 
     const uToken = extractModuleToken(`${u.code} ${u.name}`);
@@ -551,38 +736,22 @@ function findMatchingUeForRss(ues: UE[], rUe: UE): UE | undefined {
   });
 }
 
-function isSameRssGrade(existing: Grade, candidate: Grade): boolean {
-  if (existing.id === candidate.id) return true;
-  const normA = normalizeForUeMatch(existing.title);
-  const normB = normalizeForUeMatch(candidate.title);
-  if (normA && normB && normA === normB) return true;
-
-  const sameScore =
-    existing.denominator === candidate.denominator &&
-    Math.abs(existing.numerator - candidate.numerator) < 0.001;
-  if (sameScore && normA.length >= 4 && normB.length >= 4) {
-    if (normA.includes(normB) || normB.includes(normA) || normA.slice(0, 6) === normB.slice(0, 6)) {
-      return true;
-    }
-  }
-  return false;
+function isSameRssGrade(existing: Grade, candidate: Grade, ueCode?: string): boolean {
+  return isDuplicateGrade(existing, candidate, ueCode);
 }
 
 export function mergeRssIntoSemesters(
   existingSemesters: Semester[],
   rssSemesters: Semester[]
 ): Semester[] {
-  const cleanExisting = (existingSemesters || []).map((s) => ({
-    ...s,
-    ues: (s.ues || [])
-      .filter((u) => !isTomussPlaceholderUe(u))
-      .map((u) => ({ ...u, grades: [...u.grades] }))
-  }));
+  const cleanExisting = sanitizeAndDeduplicateSemesters(existingSemesters);
 
   if (!rssSemesters || rssSemesters.length === 0) return cleanExisting;
 
   if (cleanExisting.length === 0) {
-    const filteredRssUes = (rssSemesters[0]?.ues || []).filter((u) => !isTomussPlaceholderUe(u));
+    const filteredRssUes = (rssSemesters[0]?.ues || [])
+      .filter((u) => !isTomussPlaceholderUe(u))
+      .map((u) => ({ ...u, grades: deduplicateGrades(u.grades || [], u.code, false) }));
     if (filteredRssUes.length === 0) return [];
     return [
       {
@@ -600,17 +769,19 @@ export function mergeRssIntoSemesters(
     if (isTomussPlaceholderUe(rUe)) {
       // Only update matching grade titles inside already-known subjects; never create a "Tomuss" section
       for (const rGrade of rUe.grades) {
-        const needle = normalizeForUeMatch(rGrade.title);
+        const needle = compactGradeKey(rGrade.title);
         if (!needle) continue;
         for (const existingUe of currentSem.ues) {
-          const existingIdx = existingUe.grades.findIndex((g) => isSameRssGrade(g, rGrade));
+          const existingIdx = existingUe.grades.findIndex((g) =>
+            isSameRssGrade(g, rGrade, existingUe.code)
+          );
           if (existingIdx >= 0) {
-            existingUe.grades[existingIdx] = {
-              ...existingUe.grades[existingIdx],
-              value: rGrade.value,
-              numerator: rGrade.numerator,
-              denominator: rGrade.denominator
-            };
+            existingUe.grades[existingIdx] = mergeTwoGrades(
+              existingUe.grades[existingIdx],
+              rGrade,
+              true,
+              existingUe.code
+            );
           }
         }
       }
@@ -621,22 +792,32 @@ export function mergeRssIntoSemesters(
     if (!targetUe) {
       // Never create extra/duplicate module cards from RSS notifications when HTML already loaded the semester UEs
       if (!hasHtmlSubjects) {
-        currentSem.ues.push(rUe);
+        currentSem.ues.push({
+          ...rUe,
+          grades: deduplicateGrades(rUe.grades || [], rUe.code, false)
+        });
       }
     } else {
       for (const rGrade of rUe.grades) {
-        const existingIdx = targetUe.grades.findIndex((g) => isSameRssGrade(g, rGrade));
+        const cleanedRGrade: Grade = {
+          ...rGrade,
+          title: cleanGradeTitle(rGrade.title, targetUe.code)
+        };
+        const existingIdx = targetUe.grades.findIndex((g) =>
+          isSameRssGrade(g, cleanedRGrade, targetUe.code)
+        );
         if (existingIdx >= 0) {
-          targetUe.grades[existingIdx] = {
-            ...targetUe.grades[existingIdx],
-            value: rGrade.value,
-            numerator: rGrade.numerator,
-            denominator: rGrade.denominator
-          };
+          targetUe.grades[existingIdx] = mergeTwoGrades(
+            targetUe.grades[existingIdx],
+            cleanedRGrade,
+            true,
+            targetUe.code
+          );
         } else {
-          targetUe.grades.push(rGrade);
+          targetUe.grades.push(cleanedRGrade);
         }
       }
+      targetUe.grades = deduplicateGrades(targetUe.grades, targetUe.code, false);
     }
   }
 

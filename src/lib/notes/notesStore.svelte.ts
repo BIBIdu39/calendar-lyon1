@@ -10,7 +10,8 @@ import {
   isTomussPlaceholderUe,
   mergeRssIntoSemesters,
   parseTomussHtml,
-  parseTomussRss
+  parseTomussRss,
+  sanitizeAndDeduplicateSemesters
 } from './tomussParser';
 import { decodeQRToProfile, encodeProfileToQR } from './qrShareService';
 import {
@@ -99,6 +100,7 @@ export function createNotesStore() {
   let loading = $state(false);
   let error = $state<string | null>(null);
   let searchQuery = $state('');
+  let lastParsedTomussSig = '';
 
   let currentSemester = $derived(semesters[activeSemesterIndex] || semesters[0] || null);
 
@@ -271,11 +273,13 @@ export function createNotesStore() {
     if (savedState.selectedSemesterId) selectedSemesterId = savedState.selectedSemesterId;
     if (savedState.selectedParcours) selectedParcours = savedState.selectedParcours;
 
+    const tomussSig = `${boot.tomussHtml || ''}\u0000${boot.tomussRss || ''}`;
+    if (semesters.length > 0 && tomussSig === lastParsedTomussSig && tomussSig !== '\u0000') {
+      return;
+    }
+
     let builtSemesters: Semester[] = Array.isArray(savedState.cachedSemesters)
-      ? savedState.cachedSemesters.map((s) => ({
-          ...s,
-          ues: (s.ues || []).filter((u) => !isTomussPlaceholderUe(u))
-        }))
+      ? sanitizeAndDeduplicateSemesters(savedState.cachedSemesters)
       : [];
 
     if (boot.tomussHtml) {
@@ -296,10 +300,8 @@ export function createNotesStore() {
       }
     }
 
-    semesters = builtSemesters.map((s) => ({
-      ...s,
-      ues: (s.ues || []).filter((u) => !isTomussPlaceholderUe(u))
-    }));
+    semesters = sanitizeAndDeduplicateSemesters(builtSemesters);
+    lastParsedTomussSig = tomussSig;
 
     if (
       !savedState.selectedDeptId &&
@@ -620,6 +622,7 @@ export function createNotesStore() {
     hasTomussSource = false;
     tomussExpired = false;
     lastSyncMs = 0;
+    lastParsedTomussSig = '';
     error = null;
   }
 

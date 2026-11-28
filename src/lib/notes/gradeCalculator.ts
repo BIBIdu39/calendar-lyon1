@@ -17,6 +17,8 @@ import {
   type CompetencyId
 } from './butInformatiqueMatrix.ts';
 
+import { cleanGradeTitle } from './tomussParser.ts';
+
 function normalizeSearchKey(s?: string): string {
   if (!s) return '';
   return s
@@ -285,12 +287,71 @@ export function resolveCoefficient(
   return 2.0;
 }
 
+export function isExplicitAverageGrade(grade: Grade, ueCode?: string): boolean {
+  const cleaned = cleanGradeTitle(grade.title || '', ueCode)
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/\s+/g, ' ')
+    .trim();
+  return /^moyenne(?:\s+(?:generale|finale|ue|matiere|module|ressource))?$/.test(cleaned);
+}
+
+export function findExplicitAverageGrade(grades: Grade[], ueCode?: string): Grade | undefined {
+  if (!grades || grades.length === 0) return undefined;
+  let fallback: Grade | undefined;
+  for (const g of grades) {
+    if (getGradeOutOf20(g) === null) continue;
+    const cleaned = cleanGradeTitle(g.title || '', ueCode)
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toLowerCase()
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (cleaned === 'moyenne') {
+      return g;
+    }
+    if (!fallback && /^moyenne\s+(?:generale|finale|ue|matiere|module|ressource)$/.test(cleaned)) {
+      fallback = g;
+    }
+  }
+  return fallback;
+}
+
 export function computeUEAverage(ue: UE, extraSimulations: SimulatedGrade[] = []): number | null {
+  const grades = ue.grades || [];
+  const explicitAvgGrade = findExplicitAverageGrade(grades, ue.code);
+  if (explicitAvgGrade) {
+    const explicitMark = getGradeOutOf20(explicitAvgGrade);
+    if (explicitMark !== null) {
+      if (extraSimulations.length === 0) {
+        return Math.round(explicitMark * 100) / 100;
+      }
+      let otherWeight = 0;
+      for (const g of grades) {
+        if (g === explicitAvgGrade) continue;
+        if (getGradeOutOf20(g) !== null) {
+          otherWeight += parseExamCoef(g.title);
+        }
+      }
+      const baseWeight = otherWeight > 0 ? otherWeight : 1;
+      let simPoints = explicitMark * baseWeight;
+      let simWeight = baseWeight;
+      for (const sim of extraSimulations) {
+        if (sim.denominator > 0) {
+          simPoints += (sim.score / sim.denominator) * 20;
+          simWeight += 1;
+        }
+      }
+      return Math.round((simPoints / simWeight) * 100) / 100;
+    }
+  }
+
   let totalPoints = 0;
   let totalWeight = 0;
 
-  if (ue.grades && ue.grades.length > 0) {
-    for (const g of ue.grades) {
+  if (grades.length > 0) {
+    for (const g of grades) {
       const mark = getGradeOutOf20(g);
       if (mark !== null) {
         const weight = parseExamCoef(g.title);

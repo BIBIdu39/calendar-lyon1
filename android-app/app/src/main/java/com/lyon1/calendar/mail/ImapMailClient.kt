@@ -5,6 +5,7 @@ import com.lyon1.calendar.security.DomainPolicy
 import com.lyon1.calendar.security.LocalCacheStore
 import com.lyon1.calendar.security.SafeLog
 import com.lyon1.calendar.security.SecureVault
+import jakarta.mail.FetchProfile
 import jakarta.mail.Flags
 import jakarta.mail.Folder
 import jakarta.mail.Message
@@ -65,7 +66,7 @@ object ImapMailClient {
         }
         val safePort = if (port in 1..65535) port else SecureVault.DEFAULT_MAIL_PORT
 
-        val result = fetchInboxInternal(host, safePort, cleanUser, password, previousUids = emptySet())
+        val result = fetchInboxInternal(host, safePort, cleanUser, password, cachedByUid = emptyMap())
         if (!result.ok) {
             return result
         }
@@ -98,8 +99,8 @@ object ImapMailClient {
         }
 
         val cache = LocalCacheStore(context)
-        val previousUids = parseUidSet(cache.readMailsJson())
-        val outcome = fetchInboxInternal(host, port, user, pass, previousUids)
+        val cachedByUid = parseCachedMessagesByUid(cache.readMailsJson())
+        val outcome = fetchInboxInternal(host, port, user, pass, cachedByUid)
         if (outcome.ok) {
             cache.writeMailsJson(outcome.messagesJson)
             vault.lastSyncMailMs = System.currentTimeMillis()
@@ -114,7 +115,7 @@ object ImapMailClient {
         port: Int,
         username: String,
         password: String,
-        previousUids: Set<Long>
+        cachedByUid: Map<Long, JSONObject>
     ): MailSyncOutcome {
         val props = Properties().apply {
             put("mail.store.protocol", "imaps")
@@ -122,9 +123,12 @@ object ImapMailClient {
             put("mail.imaps.port", port.toString())
             put("mail.imaps.ssl.enable", "true")
             put("mail.imaps.ssl.checkserveridentity", "true")
-            put("mail.imaps.connectiontimeout", "15000")
-            put("mail.imaps.timeout", "15000")
-            put("mail.imaps.writetimeout", "15000")
+            put("mail.imaps.connectiontimeout", "10000")
+            put("mail.imaps.timeout", "12000")
+            put("mail.imaps.writetimeout", "10000")
+            put("mail.imaps.partialfetch", "true")
+            put("mail.imaps.fetchsize", "131072")
+            put("mail.imaps.peek", "true")
         }
 
         var store: jakarta.mail.Store? = null
@@ -146,6 +150,51 @@ object ImapMailClient {
             val messages = inbox.getMessages(start, total)
             val uidFolder = inbox as? UIDFolder
 
+            // Batch-fetch UID, ENVELOPE and FLAGS for all messages in ONE IMAP round-trip
+            val headerProfile = FetchProfile().apply {
+                add(FetchProfile.Item.ENVELOPE)
+                add(FetchProfile.Item.FLAGS)
+                if (uidFolder != null) {
+                    add(UIDFolder.FetchProfileItem.UID)
+                }
+            }
+            try {
+                inbox.fetch(messages, headerProfile)
+            } catch (_: Exception) {
+                // Continue gracefully if server doesn't support full batch profile
+            }
+
+            // Identify only uncached messages so we NEVER re-download already-cached bodies
+            val uidByMsgNum = HashMap<Int, Long>(messages.size)
+            val uncachedMessages = ArrayList<Message>()
+            for (msg in messages) {
+                val uid = try {
+                    uidFolder?.getUID(msg) ?: msg.messageNumber.toLong()
+                } catch (_: Exception) {
+                    msg.messageNumber.toLong()
+                }
+                uidByMsgNum[msg.messageNumber] = uid
+                val cached = cachedByUid[uid]
+                val hasCachedBody = cached != null && (
+                    cached.optString("body", "").isNotEmpty() ||
+                        cached.optString("snippet", "").isNotEmpty()
+                    )
+                if (!hasCachedBody) {
+                    uncachedMessages.add(msg)
+                }
+            }
+
+            if (uncachedMessages.isNotEmpty()) {
+                val contentProfile = FetchProfile().apply {
+                    add(FetchProfile.Item.CONTENT_INFO)
+                }
+                try {
+                    inbox.fetch(uncachedMessages.toTypedArray(), contentProfile)
+                } catch (_: Exception) {
+                    // Continue gracefully
+                }
+            }
+
             val jsonArray = JSONArray()
             val newMails = mutableListOf<MailSummary>()
             val isoFormat = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US).apply {
@@ -154,20 +203,31 @@ object ImapMailClient {
 
             for (msg in messages.reversed()) {
                 try {
-                    val uid = uidFolder?.getUID(msg) ?: msg.messageNumber.toLong()
-                    val subject = safeDecodeText(msg.subject) ?: "(Sans objet)"
+                    val uid = uidByMsgNum[msg.messageNumber] ?: msg.messageNumber.toLong()
+                    val cached = cachedByUid[uid]
+                    val subject = safeDecodeText(msg.subject)
+                        ?: cached?.optString("subject", "(Sans objet)")
+                        ?: "(Sans objet)"
                     val from = formatSender(msg)
                     val date = msg.receivedDate ?: msg.sentDate ?: Date(0)
                     val seen = try {
                         msg.isSet(Flags.Flag.SEEN)
                     } catch (_: Exception) {
-                        false
+                        cached?.optBoolean("seen", false) ?: false
                     }
-                    val bodyText = extractPlainTextSafely(msg)
-                    val snippet = bodyText
-                        .replace(Regex("\\s+"), " ")
-                        .trim()
-                        .take(160)
+
+                    val bodyText: String
+                    val snippet: String
+                    if (cached != null && (cached.optString("body", "").isNotEmpty() || cached.optString("snippet", "").isNotEmpty())) {
+                        bodyText = cached.optString("body", "")
+                        snippet = cached.optString("snippet", "")
+                    } else {
+                        bodyText = extractPlainTextSafely(msg)
+                        snippet = bodyText
+                            .replace(Regex("\\s+"), " ")
+                            .trim()
+                            .take(160)
+                    }
 
                     val obj = JSONObject().apply {
                         put("uid", uid)
@@ -180,7 +240,7 @@ object ImapMailClient {
                     }
                     jsonArray.put(obj)
 
-                    if (previousUids.isNotEmpty() && !previousUids.contains(uid) && !seen) {
+                    if (cachedByUid.isNotEmpty() && !cachedByUid.containsKey(uid) && !seen) {
                         newMails.add(MailSummary(uid = uid, subject = subject, from = from))
                     }
                 } catch (_: Exception) {
@@ -219,17 +279,18 @@ object ImapMailClient {
         }
     }
 
-    private fun parseUidSet(json: String): Set<Long> {
+    private fun parseCachedMessagesByUid(json: String): Map<Long, JSONObject> {
         return try {
             val arr = JSONArray(json)
-            val set = HashSet<Long>(arr.length())
+            val map = HashMap<Long, JSONObject>(arr.length())
             for (i in 0 until arr.length()) {
-                val uid = arr.optJSONObject(i)?.optLong("uid", -1L) ?: -1L
-                if (uid >= 0L) set.add(uid)
+                val obj = arr.optJSONObject(i) ?: continue
+                val uid = obj.optLong("uid", -1L)
+                if (uid >= 0L) map[uid] = obj
             }
-            set
+            map
         } catch (_: Exception) {
-            emptySet()
+            emptyMap()
         }
     }
 

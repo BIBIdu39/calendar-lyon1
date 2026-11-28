@@ -13,6 +13,7 @@ export function createMailStore() {
   let loading = $state(false);
   let error = $state<string | null>(null);
   let searchQuery = $state('');
+  let lastMailsJson = '';
 
   let unreadCount = $derived(
     messages.filter((m) => !m.seen && !locallyReadUids.includes(m.uid)).length
@@ -25,11 +26,15 @@ export function createMailStore() {
     username = boot.mailUsername || '';
     lastSyncMs = boot.lastSyncMailMs || 0;
 
+    const rawJson = boot.mailsJson || '[]';
+    if (rawJson === lastMailsJson) return;
     try {
-      const parsed = JSON.parse(boot.mailsJson || '[]');
+      const parsed = JSON.parse(rawJson);
       messages = Array.isArray(parsed) ? parsed : [];
+      lastMailsJson = rawJson;
     } catch {
       messages = [];
+      lastMailsJson = '';
     }
   }
 
@@ -113,6 +118,7 @@ export function createMailStore() {
     selectedMessage = null;
     locallyReadUids = [];
     lastSyncMs = 0;
+    lastMailsJson = '';
     error = null;
   }
 

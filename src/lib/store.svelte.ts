@@ -3,6 +3,7 @@ import type {
   Preferences,
   CourseType,
   CustomEventRecord,
+  HomeworkItem,
   Lyon1Profile,
   AdeCandidate,
   TeacherScheduleResult,
@@ -65,6 +66,7 @@ const defaultPreferences: Preferences = {
   colors: {},
   notes: {},
   customEvents: [],
+  homeworks: [],
   lyon1: { ...defaultLyon1 },
   lastSync: undefined
 };
@@ -248,6 +250,7 @@ function mergePreferences(parsed: Partial<Preferences>): Preferences {
     colors: parsed.colors || {},
     notes: parsed.notes || {},
     customEvents: Array.isArray(parsed.customEvents) ? parsed.customEvents : [],
+    homeworks: Array.isArray(parsed.homeworks) ? parsed.homeworks : [],
     lyon1: { ...defaultLyon1, ...(parsed.lyon1 || {}) }
   };
 }
@@ -255,6 +258,7 @@ function mergePreferences(parsed: Partial<Preferences>): Preferences {
 export function createCalendarStore() {
   let preferences = $state<Preferences>({ ...defaultPreferences, lyon1: { ...defaultLyon1 } });
   let icsEvents = $state<CourseEvent[]>([]);
+  let lastParsedAdeIcs = '';
   let hydrated = $state(false);
   let loading = $state(false);
   let error = $state<string | null>(null);
@@ -265,7 +269,6 @@ export function createCalendarStore() {
   let adeSelectedResourceId = $state('');
   let lastSyncMs = $state(0);
   let appVersion = $state('2.0.0');
-  let searchQuery = $state('');
   let selectedEvent = $state<CourseEvent | null>(null);
 
   let events = $derived.by(() => {
@@ -295,7 +298,7 @@ export function createCalendarStore() {
     nativeBridge.updateWidget(status, next.title, meta);
   }
 
-  function applyBootstrap(boot: NativeBootstrapState) {
+  function applyBootstrap(boot: NativeBootstrapState, scope: 'all' | 'ade' = 'all') {
     appVersion = boot.appVersion || '2.0.0';
     adeExpired = Boolean(boot.adeExpired);
     hasAdeSource = Boolean(boot.hasAdeUrl || boot.adeIcs);
@@ -314,31 +317,37 @@ export function createCalendarStore() {
     );
 
     let parsedUi: Partial<Preferences> = {};
-    try {
-      if (boot.uiPrefsJson) {
-        parsedUi = JSON.parse(boot.uiPrefsJson) as Partial<Preferences>;
+    if (scope === 'all') {
+      try {
+        if (boot.uiPrefsJson) {
+          parsedUi = JSON.parse(boot.uiPrefsJson) as Partial<Preferences>;
+        }
+      } catch {
+        parsedUi = {};
       }
-    } catch {
-      parsedUi = {};
     }
 
-    const merged = mergePreferences(parsedUi);
+    const merged = scope === 'all' ? mergePreferences(parsedUi) : { ...preferences, lyon1: { ...preferences.lyon1 } };
     if (boot.adeIcs && boot.adeIcs.toUpperCase().includes('BEGIN:VCALENDAR')) {
-      const parsed = parseICS(boot.adeIcs);
-      if (parsed.length > 0) {
-        icsEvents = parsed;
-        const inferredGroups = extractGroupsFromEvents(parsed);
-        if (!merged.lyon1.group && inferredGroups.length > 0) {
-          merged.lyon1.group = inferredGroups[0];
-        }
-        if (inferredGroups.length > 0) {
-          merged.lyon1.detectedGroups = [
-            ...new Set([...(merged.lyon1.detectedGroups || []), ...inferredGroups])
-          ];
+      if (boot.adeIcs !== lastParsedAdeIcs) {
+        const parsed = parseICS(boot.adeIcs);
+        if (parsed.length > 0) {
+          icsEvents = parsed;
+          lastParsedAdeIcs = boot.adeIcs;
+          const inferredGroups = extractGroupsFromEvents(parsed);
+          if (!merged.lyon1.group && inferredGroups.length > 0) {
+            merged.lyon1.group = inferredGroups[0];
+          }
+          if (inferredGroups.length > 0) {
+            merged.lyon1.detectedGroups = [
+              ...new Set([...(merged.lyon1.detectedGroups || []), ...inferredGroups])
+            ];
+          }
         }
       }
     } else if (!boot.setupComplete) {
       icsEvents = [];
+      lastParsedAdeIcs = '';
     }
 
     merged.lyon1 = {
@@ -356,8 +365,10 @@ export function createCalendarStore() {
     if (ts) merged.lastSync = ts;
 
     preferences = merged;
-    notesStore.hydrateFromBootstrap(boot);
-    mailStore.hydrateFromBootstrap(boot);
+    if (scope === 'all') {
+      notesStore.hydrateFromBootstrap(boot);
+      mailStore.hydrateFromBootstrap(boot);
+    }
   }
 
   async function savePreferences() {
@@ -367,19 +378,19 @@ export function createCalendarStore() {
   async function loadPreferences() {
     try {
       const boot = nativeBridge.getBootstrapState();
-      applyBootstrap(boot);
+      applyBootstrap(boot, 'all');
     } finally {
       hydrated = true;
     }
   }
 
-  async function syncEvents(force = true) {
+  async function syncEvents(_force = true) {
     loading = true;
     error = null;
     try {
-      const res = await nativeBridge.syncAll(force);
+      const res = await nativeBridge.syncService('ade');
       if (res.bootstrap) {
-        applyBootstrap(res.bootstrap);
+        applyBootstrap(res.bootstrap, 'ade');
         await savePreferences();
       }
       if (res.error) error = res.error;
@@ -457,6 +468,7 @@ export function createCalendarStore() {
   async function logoutAll() {
     await nativeBridge.logoutAll();
     icsEvents = [];
+    lastParsedAdeIcs = '';
     adeExpired = false;
     hasAdeSource = false;
     adeCandidates = [];
@@ -483,7 +495,7 @@ export function createCalendarStore() {
     try {
       const res = await nativeBridge.selectAdeCandidate(cand.resourceId, cand.projectId, cand.name);
       if (res.bootstrap) {
-        applyBootstrap(res.bootstrap);
+        applyBootstrap(res.bootstrap, 'ade');
         await savePreferences();
       }
       if (!res.ok) {
@@ -525,6 +537,7 @@ export function createCalendarStore() {
         throw new Error('Aucun cours trouvé dans ce fichier iCalendar.');
       }
       icsEvents = parsed;
+      lastParsedAdeIcs = rawICS;
       hasAdeSource = true;
       const inferredGroups = extractGroupsFromEvents(parsed);
       if (inferredGroups.length > 0) {
@@ -564,6 +577,34 @@ export function createCalendarStore() {
     if (selectedEvent?.id === id) selectedEvent = null;
     savePreferences();
     pushNextCourseToWidget();
+  }
+
+  function addHomework(input: Omit<HomeworkItem, 'id' | 'done' | 'createdAt'>) {
+    const item: HomeworkItem = {
+      ...input,
+      id: `hw-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      done: false,
+      createdAt: Date.now()
+    };
+    preferences.homeworks = [...(preferences.homeworks || []), item];
+    savePreferences();
+  }
+
+  function toggleHomework(id: string) {
+    preferences.homeworks = (preferences.homeworks || []).map((hw) =>
+      hw.id === id ? { ...hw, done: !hw.done } : hw
+    );
+    savePreferences();
+  }
+
+  function deleteHomework(id: string) {
+    preferences.homeworks = (preferences.homeworks || []).filter((hw) => hw.id !== id);
+    savePreferences();
+  }
+
+  function clearCompletedHomeworks() {
+    preferences.homeworks = (preferences.homeworks || []).filter((hw) => !hw.done);
+    savePreferences();
   }
 
   function setSubjectColor(subject: string, color: string) {
@@ -629,12 +670,6 @@ export function createCalendarStore() {
     get appVersion() {
       return appVersion;
     },
-    get searchQuery() {
-      return searchQuery;
-    },
-    set searchQuery(val: string) {
-      searchQuery = val;
-    },
     get selectedEvent() {
       return selectedEvent;
     },
@@ -653,6 +688,10 @@ export function createCalendarStore() {
     importICSContent,
     addCustomEvent,
     deleteCustomEvent,
+    addHomework,
+    toggleHomework,
+    deleteHomework,
+    clearCompletedHomeworks,
     setSubjectColor,
     setEventNote,
     setTheme,

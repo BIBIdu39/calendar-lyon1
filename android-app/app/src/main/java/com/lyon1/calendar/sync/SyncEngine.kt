@@ -9,6 +9,9 @@ import com.lyon1.calendar.security.LocalCacheStore
 import com.lyon1.calendar.security.SafeLog
 import com.lyon1.calendar.security.SecureVault
 import com.lyon1.calendar.widget.NextCourseWidgetProvider
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
 import org.xmlpull.v1.XmlPullParser
 import java.io.StringReader
@@ -75,22 +78,39 @@ object SyncEngine {
         var mailUpdated = false
         var firstError: String? = null
 
-        if (targetService == null || targetService == "ade") {
-            val adeRes = syncAde(context, vault, cache, isManual)
-            adeUpdated = adeRes.first
-            if (adeRes.second != null && firstError == null) firstError = adeRes.second
-        }
+        if (targetService == null) {
+            runBlocking(Dispatchers.IO) {
+                val adeDef = async { syncAde(context, vault, cache, isManual) }
+                val tomussDef = async { syncTomussRss(context, vault, cache, isManual) }
+                val mailDef = async { syncMail(context, vault, isManual) }
 
-        if (targetService == null || targetService == "tomuss") {
-            val tomussRes = syncTomussRss(context, vault, cache, isManual)
-            tomussUpdated = tomussRes.first
-            if (tomussRes.second != null && firstError == null) firstError = tomussRes.second
-        }
+                val adeRes = adeDef.await()
+                val tomussRes = tomussDef.await()
+                val mailRes = mailDef.await()
 
-        if (targetService == null || targetService == "mail") {
-            val mailRes = syncMail(context, vault, isManual)
-            mailUpdated = mailRes.first
-            if (mailRes.second != null && firstError == null) firstError = mailRes.second
+                adeUpdated = adeRes.first
+                tomussUpdated = tomussRes.first
+                mailUpdated = mailRes.first
+                firstError = adeRes.second ?: tomussRes.second ?: mailRes.second
+            }
+        } else {
+            when (targetService) {
+                "ade" -> {
+                    val adeRes = syncAde(context, vault, cache, isManual)
+                    adeUpdated = adeRes.first
+                    firstError = adeRes.second
+                }
+                "tomuss" -> {
+                    val tomussRes = syncTomussRss(context, vault, cache, isManual)
+                    tomussUpdated = tomussRes.first
+                    firstError = tomussRes.second
+                }
+                "mail" -> {
+                    val mailRes = syncMail(context, vault, isManual)
+                    mailUpdated = mailRes.first
+                    firstError = mailRes.second
+                }
+            }
         }
 
         return SyncSummary(
@@ -138,17 +158,16 @@ object SyncEngine {
             return Pair(false, null)
         }
 
-        val etag = if (isManual) null else vault.adeEtag
-        val lastMod = if (isManual) null else vault.adeLastModified
+        val hasCachedIcs = cache.hasAdeIcs()
+        val etag = if (hasCachedIcs) vault.adeEtag else null
+        val lastMod = if (hasCachedIcs) vault.adeLastModified else null
 
         return when (val res = Lyon1HttpClient.fetchLyon1Feed(url, etag, lastMod)) {
             is FetchResult.Success -> {
                 if (!res.body.contains("BEGIN:VCALENDAR", ignoreCase = true)) {
                     Pair(false, "Le flux ADE n'a pas renvoyé un fichier iCal valide.")
                 } else {
-                    val oldEvents = parseIcsEvents(cache.readAdeIcs())
-                    val newEvents = parseIcsEvents(res.body)
-                    cache.writeAdeIcs(res.body)
+                    val oldRawIcs = if (hasCachedIcs) cache.readAdeIcs() else ""
                     vault.adeEtag = res.etag
                     vault.adeLastModified = res.lastModified
                     vault.adeBackoffStep = 0
@@ -156,8 +175,17 @@ object SyncEngine {
                     vault.adeExpiredError = false
                     vault.lastSyncAdeMs = now
 
+                    if (res.body == oldRawIcs && oldRawIcs.isNotEmpty()) {
+                        return Pair(false, null)
+                    }
+
+                    cache.writeAdeIcs(res.body)
+                    val newEvents = parseIcsEvents(res.body)
                     refreshWidgetFromParsedEvents(context, newEvents)
-                    notifyAdeChanges(context, oldEvents, newEvents)
+                    if (oldRawIcs.isNotEmpty()) {
+                        val oldEvents = parseIcsEvents(oldRawIcs)
+                        notifyAdeChanges(context, oldEvents, newEvents)
+                    }
                     Pair(true, null)
                 }
             }
@@ -166,7 +194,9 @@ object SyncEngine {
                 vault.adeBackoffUntil = 0L
                 vault.adeExpiredError = false
                 vault.lastSyncAdeMs = now
-                refreshWidgetFromIcs(context, cache.readAdeIcs())
+                if (!isManual) {
+                    refreshWidgetFromIcs(context, cache.readAdeIcs())
+                }
                 Pair(false, null)
             }
             is FetchResult.AuthOrFeedExpired -> {
@@ -196,11 +226,24 @@ object SyncEngine {
             return Pair(false, null)
         }
 
-        val etag = if (isManual) null else vault.tomussEtag
-        val lastMod = if (isManual) null else vault.tomussLastModified
+        val oldRss = cache.readTomussRss()
+        val hasCachedRss = oldRss.isNotBlank()
+        val etag = if (hasCachedRss) vault.tomussEtag else null
+        val lastMod = if (hasCachedRss) vault.tomussLastModified else null
 
         return when (val res = Lyon1HttpClient.fetchLyon1Feed(url, etag, lastMod)) {
             is FetchResult.Success -> {
+                vault.tomussEtag = res.etag
+                vault.tomussLastModified = res.lastModified
+                vault.tomussBackoffStep = 0
+                vault.tomussBackoffUntil = 0L
+                vault.tomussExpiredError = false
+                vault.lastSyncTomussMs = now
+
+                if (hasCachedRss && res.body == oldRss) {
+                    return Pair(false, null)
+                }
+
                 val oldIds = cache.readTomussRssKnownIds()
                 val items = extractRssItemsSafely(res.body)
                 val newIds = items.map { it.key }.toSet()
@@ -209,12 +252,6 @@ object SyncEngine {
                 if (newIds.isNotEmpty()) {
                     cache.writeTomussRssKnownIds(newIds)
                 }
-                vault.tomussEtag = res.etag
-                vault.tomussLastModified = res.lastModified
-                vault.tomussBackoffStep = 0
-                vault.tomussBackoffUntil = 0L
-                vault.tomussExpiredError = false
-                vault.lastSyncTomussMs = now
 
                 if (oldIds.isNotEmpty()) {
                     val added = items.filter { !oldIds.contains(it.key) }
@@ -407,6 +444,16 @@ object SyncEngine {
             var startMs = -1L
             var endMs = -1L
 
+            val utcFmt = SimpleDateFormat("yyyyMMdd'T'HHmmss'Z'", Locale.US).apply {
+                timeZone = TimeZone.getTimeZone("UTC")
+            }
+            val parisDateTimeFmt = SimpleDateFormat("yyyyMMdd'T'HHmmss", Locale.US).apply {
+                timeZone = TimeZone.getTimeZone("Europe/Paris")
+            }
+            val parisDateFmt = SimpleDateFormat("yyyyMMdd", Locale.US).apply {
+                timeZone = TimeZone.getTimeZone("Europe/Paris")
+            }
+
             for (rawLine in unfolded.lineSequence()) {
                 val line = rawLine.trim()
                 if (line.equals("BEGIN:VEVENT", ignoreCase = true)) {
@@ -444,8 +491,8 @@ object SyncEngine {
                         "SUMMARY" -> summary = unescapeIcs(value)
                         "LOCATION" -> location = value
                         "DESCRIPTION" -> description = value
-                        "DTSTART" -> startMs = parseIcsDate(value)
-                        "DTEND" -> endMs = parseIcsDate(value)
+                        "DTSTART" -> startMs = parseIcsDate(value, utcFmt, parisDateTimeFmt, parisDateFmt)
+                        "DTEND" -> endMs = parseIcsDate(value, utcFmt, parisDateTimeFmt, parisDateFmt)
                     }
                 }
             }
@@ -455,25 +502,18 @@ object SyncEngine {
         }
     }
 
-    private fun parseIcsDate(raw: String): Long {
+    private fun parseIcsDate(
+        raw: String,
+        utcFmt: SimpleDateFormat,
+        parisDateTimeFmt: SimpleDateFormat,
+        parisDateFmt: SimpleDateFormat
+    ): Long {
         val clean = raw.trim()
         return try {
             when {
-                clean.endsWith("Z") && clean.length >= 16 -> {
-                    SimpleDateFormat("yyyyMMdd'T'HHmmss'Z'", Locale.US).apply {
-                        timeZone = TimeZone.getTimeZone("UTC")
-                    }.parse(clean)?.time ?: -1L
-                }
-                clean.contains("T") && clean.length >= 15 -> {
-                    SimpleDateFormat("yyyyMMdd'T'HHmmss", Locale.US).apply {
-                        timeZone = TimeZone.getTimeZone("Europe/Paris")
-                    }.parse(clean.take(15))?.time ?: -1L
-                }
-                clean.length == 8 -> {
-                    SimpleDateFormat("yyyyMMdd", Locale.US).apply {
-                        timeZone = TimeZone.getTimeZone("Europe/Paris")
-                    }.parse(clean)?.time ?: -1L
-                }
+                clean.endsWith("Z") && clean.length >= 16 -> utcFmt.parse(clean)?.time ?: -1L
+                clean.contains("T") && clean.length >= 15 -> parisDateTimeFmt.parse(clean.take(15))?.time ?: -1L
+                clean.length == 8 -> parisDateFmt.parse(clean)?.time ?: -1L
                 else -> -1L
             }
         } catch (_: Exception) {

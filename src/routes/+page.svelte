@@ -9,12 +9,12 @@
   import { notesStore } from '$lib/notes/notesStore.svelte';
   import { mailStore } from '$lib/mail/mailStore.svelte';
   import { nativeBridge } from '$lib/native-bridge';
-  import type { CourseEvent, CourseType, TeacherGradientId } from '$lib/types';
+  import type { CourseEvent, CourseType, HomeworkItem, TeacherGradientId } from '$lib/types';
   import { checkGithubUpdate, type UpdateCheckResult } from '$lib/updater';
   import OnboardingPortal from '$lib/components/OnboardingPortal.svelte';
   import NotesTab from '$lib/components/NotesTab.svelte';
   import MailTab from '$lib/components/MailTab.svelte';
-  import AddEventSheet from '$lib/components/AddEventSheet.svelte';
+  import AddHomeworkSheet from '$lib/components/AddHomeworkSheet.svelte';
   import EventBottomSheet from '$lib/components/EventBottomSheet.svelte';
   import TeacherWeekView from '$lib/components/TeacherWeekView.svelte';
   import {
@@ -28,7 +28,6 @@
     RefreshCw,
     MapPin,
     User,
-    Search,
     X,
     ShieldCheck,
     LogOut,
@@ -37,7 +36,12 @@
     AlertCircle,
     AlertTriangle,
     Sparkles,
-    Info
+    Info,
+    ClipboardList,
+    Trash2,
+    Clock,
+    CheckCircle2,
+    Circle
   } from 'lucide-svelte';
   import {
     format,
@@ -61,8 +65,9 @@
   }
 
   let currentDate = $state(getEffectiveToday());
+  let initialSnapDone = false;
   let mainTab = $state<'agenda' | 'notes' | 'mail' | 'settings'>('agenda');
-  let agendaView = $state<'day' | 'week' | 'list'>('day');
+  let agendaView = $state<'day' | 'week' | 'homework'>('day');
   let selectedFilter = $state<CourseType | 'ALL'>('ALL');
   let showAddSheet = $state(false);
   let showLoginModal = $state(false);
@@ -152,10 +157,53 @@
 
   let academicWeekNumber = $derived(getAcademicWeek(currentDate));
 
+  let eventsByDayKey = $derived.by(() => {
+    const map = new Map<string, CourseEvent[]>();
+    for (const ev of calendarStore.events) {
+      const key = format(new Date(ev.start), 'yyyy-MM-dd');
+      let list = map.get(key);
+      if (!list) {
+        list = [];
+        map.set(key, list);
+      }
+      list.push(ev);
+    }
+    for (const list of map.values()) {
+      list.sort((a, b) => new Date(a.start).getTime() - new Date(b.start).getTime());
+    }
+    return map;
+  });
+
+  let examDayKeys = $derived.by(() => {
+    const set = new Set<string>();
+    for (const ev of calendarStore.events) {
+      if (ev.type === 'EXAM') set.add(format(new Date(ev.start), 'yyyy-MM-dd'));
+    }
+    return set;
+  });
+
+  function isDayDisplayed(day: Date): boolean {
+    const dow = day.getDay(); // 0 = Sunday, 6 = Saturday
+    if (dow === 0) return false;
+    if (dow === 6) {
+      return (eventsByDayKey.get(format(day, 'yyyy-MM-dd'))?.length ?? 0) > 0;
+    }
+    return true;
+  }
+
+  function snapToDisplayedDay(date: Date, direction: 1 | -1 = 1): Date {
+    let candidate = date;
+    for (let i = 0; i < 7; i++) {
+      if (isDayDisplayed(candidate)) return candidate;
+      candidate = addDays(candidate, direction);
+    }
+    return date;
+  }
+
   let weekDays = $derived.by(() => {
     const monday = startOfWeek(currentDate, { weekStartsOn: 1 });
     const sat = addDays(monday, 5);
-    const hasSatEvents = calendarStore.events.some((e) => isSameDay(new Date(e.start), sat));
+    const hasSatEvents = (eventsByDayKey.get(format(sat, 'yyyy-MM-dd'))?.length ?? 0) > 0;
     const count = hasSatEvents ? 6 : 5;
     return Array.from({ length: count }).map((_, i) => addDays(monday, i));
   });
@@ -166,7 +214,7 @@
     for (let w = -2; w <= 6; w++) {
       const mon = addDays(baseMonday, w * 7);
       const sat = addDays(mon, 5);
-      const hasSat = calendarStore.events.some((e) => isSameDay(new Date(e.start), sat));
+      const hasSat = (eventsByDayKey.get(format(sat, 'yyyy-MM-dd'))?.length ?? 0) > 0;
       const count = hasSat ? 6 : 5;
       const wNum = getAcademicWeek(mon);
       for (let d = 0; d < count; d++) {
@@ -178,6 +226,16 @@
       }
     }
     return days;
+  });
+
+  $effect(() => {
+    if (calendarStore.hydrated && !initialSnapDone) {
+      initialSnapDone = true;
+      const snapped = snapToDisplayedDay(currentDate, 1);
+      if (!isSameDay(snapped, currentDate)) {
+        currentDate = snapped;
+      }
+    }
   });
 
   let rouletteContainer = $state<HTMLDivElement | null>(null);
@@ -196,7 +254,7 @@
   });
 
   let todayReal = $derived(startOfDay(currentTime));
-  let effectiveToday = $derived(getEffectiveToday());
+  let effectiveToday = $derived(snapToDisplayedDay(getEffectiveToday(), 1));
 
   let isAtToday = $derived.by(() => {
     if (agendaView === 'week') {
@@ -220,28 +278,13 @@
   });
 
   function dayHasExam(day: Date): boolean {
-    return calendarStore.events.some(
-      (e) => e.type === 'EXAM' && isSameDay(new Date(e.start), day)
-    );
+    return examDayKeys.has(format(day, 'yyyy-MM-dd'));
   }
 
   function getFilteredEventsForDay(day: Date): CourseEvent[] {
-    return calendarStore.events
-      .filter((event) => {
-        if (!isSameDay(new Date(event.start), day)) return false;
-        if (selectedFilter !== 'ALL' && event.type !== selectedFilter) return false;
-        if (calendarStore.searchQuery.trim()) {
-          const q = calendarStore.searchQuery.toLowerCase();
-          return (
-            event.title.toLowerCase().includes(q) ||
-            event.location.toLowerCase().includes(q) ||
-            event.teacher.toLowerCase().includes(q) ||
-            (event.code?.toLowerCase().includes(q) ?? false)
-          );
-        }
-        return true;
-      })
-      .sort((a, b) => new Date(a.start).getTime() - new Date(b.start).getTime());
+    const list = eventsByDayKey.get(format(day, 'yyyy-MM-dd')) || [];
+    if (selectedFilter === 'ALL') return list;
+    return list.filter((event) => event.type === selectedFilter);
   }
 
   let dayEvents = $derived(getFilteredEventsForDay(currentDate));
@@ -259,16 +302,49 @@
     return { count: dayEvents.length, duration: dur, lastEnd };
   });
 
-  let agendaDays = $derived.by(() => {
-    return Array.from({ length: 14 })
-      .map((_, i) => addDays(currentDate, i))
-      .map((day) => ({
-        date: day,
-        isToday: isSameDay(day, currentTime),
-        events: getFilteredEventsForDay(day)
-      }))
-      .filter((d) => d.events.length > 0);
-  });
+  function compareHomeworks(a: HomeworkItem, b: HomeworkItem): number {
+    const dateCmp = a.dueDate.localeCompare(b.dueDate);
+    if (dateCmp !== 0) return dateCmp;
+    const timeCmp = (a.dueTime || '99:99').localeCompare(b.dueTime || '99:99');
+    if (timeCmp !== 0) return timeCmp;
+    return a.createdAt - b.createdAt;
+  }
+
+  let pendingHomeworks = $derived.by(() =>
+    (calendarStore.preferences.homeworks || [])
+      .filter((hw) => !hw.done)
+      .sort(compareHomeworks)
+  );
+
+  let completedHomeworks = $derived.by(() =>
+    (calendarStore.preferences.homeworks || [])
+      .filter((hw) => hw.done)
+      .sort((a, b) => compareHomeworks(b, a))
+  );
+
+  function formatHomeworkDue(dueDateStr: string, dueTime?: string): { label: string; tone: 'overdue' | 'today' | 'tomorrow' | 'upcoming' } {
+    const parts = dueDateStr.split('-').map((n) => parseInt(n, 10));
+    const due = parts.length === 3 ? new Date(parts[0], parts[1] - 1, parts[2]) : new Date(dueDateStr);
+    const timeSuffix = dueTime ? ` · ${dueTime}` : '';
+    if (isNaN(due.getTime())) return { label: `${dueDateStr}${timeSuffix}`, tone: 'upcoming' };
+    const dueStart = startOfDay(due);
+    if (isBefore(dueStart, todayReal)) {
+      return {
+        label: `En retard · ${format(due, 'd MMM', { locale: fr })}${timeSuffix}`,
+        tone: 'overdue'
+      };
+    }
+    if (isSameDay(dueStart, todayReal)) {
+      return { label: `Aujourd’hui${timeSuffix}`, tone: 'today' };
+    }
+    if (isSameDay(dueStart, addDays(todayReal, 1))) {
+      return { label: `Demain${timeSuffix}`, tone: 'tomorrow' };
+    }
+    return {
+      label: `${format(due, 'EEE d MMM', { locale: fr }).replace('.', '')}${timeSuffix}`,
+      tone: 'upcoming'
+    };
+  }
 
   let uniqueSubjects = $derived.by(() => {
     const names = new Set<string>();
@@ -337,14 +413,37 @@
     };
   }
 
+  function shiftDay(delta: 1 | -1) {
+    const activeKey = format(currentDate, 'yyyy-MM-dd');
+    const currentIdx = rouletteDays.findIndex(
+      (item) => format(item.date, 'yyyy-MM-dd') === activeKey
+    );
+    if (currentIdx !== -1) {
+      const nextIdx = currentIdx + delta;
+      if (nextIdx >= 0 && nextIdx < rouletteDays.length) {
+        currentDate = rouletteDays[nextIdx].date;
+        return;
+      }
+    }
+    let candidate = addDays(currentDate, delta);
+    for (let i = 0; i < 7; i++) {
+      if (isDayDisplayed(candidate)) {
+        currentDate = candidate;
+        return;
+      }
+      candidate = addDays(candidate, delta);
+    }
+    currentDate = addDays(currentDate, delta);
+  }
+
   function shiftWeek(delta: number) {
     triggerHaptic();
-    currentDate = addDays(currentDate, delta * 7);
+    currentDate = snapToDisplayedDay(addDays(currentDate, delta * 7), delta >= 0 ? 1 : -1);
   }
 
   function resetToday() {
     triggerHaptic();
-    currentDate = getEffectiveToday();
+    currentDate = snapToDisplayedDay(getEffectiveToday(), 1);
   }
 
   function handleTouchStart(e: TouchEvent) {
@@ -358,7 +457,7 @@
     const dy = e.changedTouches[0].clientY - touchStartY;
     if (Math.abs(dx) > 65 && Math.abs(dx) > Math.abs(dy) * 1.6) {
       triggerHaptic();
-      currentDate = addDays(currentDate, dx < 0 ? 1 : -1);
+      shiftDay(dx < 0 ? 1 : -1);
     }
   }
 
@@ -366,9 +465,11 @@
     if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
     if (mainTab === 'agenda') {
       if (e.key === 'ArrowLeft') {
-        currentDate = addDays(currentDate, agendaView === 'day' ? -1 : -7);
+        if (agendaView === 'day') shiftDay(-1);
+        else if (agendaView === 'week') shiftWeek(-1);
       } else if (e.key === 'ArrowRight') {
-        currentDate = addDays(currentDate, agendaView === 'day' ? 1 : 7);
+        if (agendaView === 'day') shiftDay(1);
+        else if (agendaView === 'week') shiftWeek(1);
       } else if (e.key.toLowerCase() === 't') {
         resetToday();
       }
@@ -473,7 +574,7 @@
             triggerHaptic();
             showAddSheet = true;
           }}
-          title="Ajouter un événement"
+          title="Ajouter un devoir"
           class="w-9 h-9 rounded-full bg-primary text-primary-fg flex items-center justify-center shadow-sm active:scale-95 transition-transform"
         >
           <Plus size={18} strokeWidth={2.5} />
@@ -565,7 +666,7 @@
   <!-- ================= MAIN VIEWPORT ================= -->
   <div class="flex-1 flex flex-col overflow-hidden relative">
     {#if mainTab === 'agenda'}
-      <!-- Sub-view Switcher inside Agenda: Jour · Semaine · Liste -->
+      <!-- Sub-view Switcher inside Agenda: Jour · Semaine · Devoirs -->
       <div class="px-5 pb-2.5 shrink-0">
         <div class="p-1 rounded-full bg-surface border border-border grid grid-cols-3 gap-1">
           <button
@@ -596,13 +697,22 @@
             type="button"
             onclick={() => {
               triggerHaptic();
-              agendaView = 'list';
+              agendaView = 'homework';
             }}
-            class="py-1.5 rounded-full text-xs font-bold transition-all {agendaView === 'list'
+            class="py-1.5 rounded-full text-xs font-bold transition-all inline-flex items-center justify-center gap-1.5 {agendaView === 'homework'
               ? 'bg-primary text-primary-fg shadow-sm'
               : 'text-text-muted'}"
           >
-            Liste
+            <span>Devoirs</span>
+            {#if pendingHomeworks.length > 0}
+              <span
+                class="text-[10px] font-extrabold px-1.5 py-0.2 rounded-full tabular-nums {agendaView === 'homework'
+                  ? 'bg-primary-fg/20 text-primary-fg'
+                  : 'bg-surface-elevated text-text'}"
+              >
+                {pendingHomeworks.length}
+              </span>
+            {/if}
           </button>
         </div>
       </div>
@@ -715,7 +825,7 @@
               <Sparkles size={22} class="mx-auto text-text-faint" />
               <div class="text-sm font-bold">Aucun cours ce jour</div>
               <p class="text-xs text-text-muted">
-                Profite de ta journée libre ou appuie sur <strong>+</strong> pour ajouter un événement.
+                Profite de ta journée libre ou appuie sur <strong>+</strong> pour ajouter un devoir.
               </p>
             </div>
           {:else}
@@ -909,96 +1019,165 @@
         </div>
 
       {:else}
-        <div class="px-5 pb-3 shrink-0">
-          <div class="relative">
-            <Search size={14} class="absolute left-3.5 top-1/2 -translate-y-1/2 text-text-faint pointer-events-none" />
-            <input
-              type="text"
-              bind:value={calendarStore.searchQuery}
-              placeholder="Rechercher matière, salle, prof…"
-              class="w-full h-10 pl-10 pr-9 rounded-full bg-surface border border-border text-xs outline-none focus:border-text/40"
-            />
-            {#if calendarStore.searchQuery}
-              <button
-                type="button"
-                onclick={() => (calendarStore.searchQuery = '')}
-                class="absolute right-3 top-1/2 -translate-y-1/2 text-text-faint hover:text-text"
-              >
-                <X size={14} />
-              </button>
-            {/if}
-          </div>
-        </div>
-
-        <div class="flex-1 overflow-y-auto no-scrollbar touch-scroll px-5 pb-28 space-y-5">
-          {#if !calendarStore.hasAdeSource && calendarStore.events.length === 0}
-            <div class="rounded-[24px] bg-surface border border-border p-7 text-center space-y-3">
-              <Calendar size={24} class="mx-auto text-text-faint" />
-              <div class="text-sm font-bold">Emploi du temps ADE non configuré</div>
+        <!-- ================= DEVOIRS VIEW ================= -->
+        <div class="flex-1 overflow-y-auto no-scrollbar touch-scroll px-5 pt-1 pb-28 space-y-4">
+          {#if pendingHomeworks.length === 0 && completedHomeworks.length === 0}
+            <div class="rounded-[24px] bg-surface border border-border p-8 text-center space-y-3 mt-4">
+              <ClipboardList size={26} class="mx-auto text-text-faint" />
+              <div class="text-sm font-bold">Aucun devoir enregistré</div>
               <p class="text-xs text-text-muted leading-relaxed">
-                Configure ton agenda via CAS ou en collant ton lien iCal ADE.
+                Appuie sur <strong>+</strong> en haut ou ci-dessous pour noter tes devoirs, TP à rendre et révisions.
               </p>
-              {#if !calendarStore.hasAdeSource && calendarStore.lastAdeDiagnostic}
-                <p class="text-[10px] font-mono text-amber-500">
-                  Diagnostic ADE : {calendarStore.lastAdeDiagnostic}
-                </p>
-              {/if}
               <button
                 type="button"
-                onclick={() => (showLoginModal = true)}
-                class="px-4 py-2.5 rounded-full bg-primary text-primary-fg text-xs font-bold active:scale-95 transition-transform"
+                onclick={() => {
+                  triggerHaptic();
+                  showAddSheet = true;
+                }}
+                class="px-4 py-2.5 rounded-full bg-primary text-primary-fg text-xs font-bold inline-flex items-center gap-1.5 active:scale-95 transition-transform shadow-sm"
               >
-                Configurer mon emploi du temps
+                <Plus size={14} strokeWidth={2.5} />
+                <span>Ajouter un devoir</span>
               </button>
-            </div>
-          {:else if agendaDays.length === 0}
-            <div class="rounded-[24px] bg-surface border border-border p-8 text-center text-xs text-text-muted">
-              Aucun cours à venir sur les 14 prochains jours.
             </div>
           {:else}
-            {#each agendaDays as group}
-              <div class="space-y-2">
+            {#if pendingHomeworks.length > 0}
+              <div class="space-y-2.5">
                 <div class="flex items-center justify-between px-1">
-                  <span class="text-xs font-bold uppercase tracking-wider capitalize {group.isToday ? 'text-text' : 'text-text-muted'}">
-                    {format(group.date, 'EEEE d MMM', { locale: fr })}
-                    {#if group.isToday}· Aujourd’hui{/if}
+                  <span class="text-xs font-bold uppercase tracking-wider text-text-muted">
+                    À faire
                   </span>
-                  <span class="text-[11px] text-text-muted">{group.events.length} cours</span>
+                  <span class="text-[11px] font-semibold text-text-muted tabular-nums">
+                    {pendingHomeworks.length} devoir{pendingHomeworks.length > 1 ? 's' : ''}
+                  </span>
                 </div>
 
-                {#each group.events as ev (ev.id)}
-                  {@const theme = getEventTheme(ev.title, calendarStore.preferences.colors[ev.title] || ev.color, ev.type)}
-                  {@const typeShort = TYPE_STYLES[ev.type]?.short || 'Cours'}
+                {#each pendingHomeworks as hw (hw.id)}
+                  {@const dueInfo = formatHomeworkDue(hw.dueDate, hw.dueTime)}
+                  {@const subjTheme = hw.subject
+                    ? getEventTheme(hw.subject, calendarStore.preferences.colors[hw.subject])
+                    : null}
+                  <div class="rounded-[22px] bg-surface border border-border p-3.5 shadow-sm flex items-start gap-3">
+                    <button
+                      type="button"
+                      onclick={() => {
+                        triggerHaptic();
+                        calendarStore.toggleHomework(hw.id);
+                      }}
+                      aria-label="Marquer comme terminé"
+                      class="mt-0.5 text-text-muted hover:text-emerald-500 active:scale-90 transition-all shrink-0"
+                    >
+                      <Circle size={20} />
+                    </button>
+
+                    <div class="min-w-0 flex-1 space-y-1.5">
+                      <div class="flex items-center flex-wrap gap-1.5">
+                        <span
+                          class="text-[10px] font-bold px-2 py-0.5 rounded-full inline-flex items-center gap-1 capitalize {dueInfo.tone === 'overdue'
+                            ? 'bg-rose-500/15 text-rose-500'
+                            : dueInfo.tone === 'today'
+                              ? 'bg-amber-500/15 text-amber-500'
+                              : dueInfo.tone === 'tomorrow'
+                                ? 'bg-indigo-500/15 text-indigo-500 dark:text-indigo-400'
+                                : 'bg-surface-elevated text-text-muted'}"
+                        >
+                          <Clock size={10} />
+                          <span>{dueInfo.label}</span>
+                        </span>
+                        {#if hw.subject && subjTheme}
+                          <span
+                            class="text-[10px] font-bold px-2 py-0.5 rounded-full truncate max-w-[160px]"
+                            style="background-color: {subjTheme.badgeBg}; color: {subjTheme.badgeText};"
+                          >
+                            {hw.subject}
+                          </span>
+                        {/if}
+                      </div>
+
+                      <div class="text-sm font-bold leading-snug break-words">{hw.title}</div>
+
+                      {#if hw.notes}
+                        <p class="text-xs text-text-muted leading-relaxed whitespace-pre-wrap break-words">
+                          {hw.notes}
+                        </p>
+                      {/if}
+                    </div>
+
+                    <button
+                      type="button"
+                      onclick={() => {
+                        triggerHaptic();
+                        calendarStore.deleteHomework(hw.id);
+                      }}
+                      aria-label="Supprimer ce devoir"
+                      class="p-1.5 rounded-full text-text-faint hover:text-rose-500 active:scale-90 transition-all shrink-0"
+                    >
+                      <Trash2 size={14} />
+                    </button>
+                  </div>
+                {/each}
+              </div>
+            {:else}
+              <div class="rounded-[22px] bg-surface border border-border p-5 text-center space-y-1.5">
+                <Sparkles size={18} class="mx-auto text-emerald-500" />
+                <div class="text-xs font-bold">Tous tes devoirs sont terminés !</div>
+              </div>
+            {/if}
+
+            {#if completedHomeworks.length > 0}
+              <div class="space-y-2 pt-1">
+                <div class="flex items-center justify-between px-1">
+                  <span class="text-xs font-bold uppercase tracking-wider text-text-muted">
+                    Terminés ({completedHomeworks.length})
+                  </span>
                   <button
                     type="button"
                     onclick={() => {
                       triggerHaptic();
-                      calendarStore.selectedEvent = ev;
+                      calendarStore.clearCompletedHomeworks();
                     }}
-                    class="w-full text-left rounded-2xl bg-surface border border-border p-3.5 flex items-center justify-between gap-3 active:scale-[0.98] transition-all"
+                    class="text-[11px] font-semibold text-text-muted hover:text-rose-500 underline"
                   >
-                    <div class="min-w-0 flex-1">
-                      <div class="flex items-center gap-2">
-                        <span
-                          class="text-[10px] font-bold px-2 py-0.5 rounded-full shrink-0"
-                          style="background-color: {theme.badgeBg}; color: {theme.badgeText};"
-                        >
-                          {typeShort}
-                        </span>
-                        <span class="text-xs font-bold truncate">{ev.title}</span>
-                      </div>
-                      <div class="text-[11px] text-text-muted truncate mt-1">
-                        {ev.location} · {ev.teacher}
-                      </div>
-                    </div>
-                    <div class="text-right shrink-0 font-mono text-[11px] tabular-nums text-text-muted">
-                      <div class="font-semibold text-text">{format(new Date(ev.start), 'HH:mm')}</div>
-                      <div>{format(new Date(ev.end), 'HH:mm')}</div>
-                    </div>
+                    Effacer terminés
                   </button>
+                </div>
+
+                {#each completedHomeworks as hw (hw.id)}
+                  <div class="rounded-2xl bg-surface border border-border p-3 flex items-center gap-3 opacity-60">
+                    <button
+                      type="button"
+                      onclick={() => {
+                        triggerHaptic();
+                        calendarStore.toggleHomework(hw.id);
+                      }}
+                      aria-label="Marquer comme à faire"
+                      class="text-emerald-500 active:scale-90 transition-all shrink-0"
+                    >
+                      <CheckCircle2 size={19} />
+                    </button>
+
+                    <div class="min-w-0 flex-1">
+                      <div class="text-xs font-bold line-through truncate">{hw.title}</div>
+                      {#if hw.subject}
+                        <div class="text-[10px] text-text-muted truncate">{hw.subject}</div>
+                      {/if}
+                    </div>
+
+                    <button
+                      type="button"
+                      onclick={() => {
+                        triggerHaptic();
+                        calendarStore.deleteHomework(hw.id);
+                      }}
+                      aria-label="Supprimer ce devoir"
+                      class="p-1.5 rounded-full text-text-faint hover:text-rose-500 active:scale-90 transition-all shrink-0"
+                    >
+                      <Trash2 size={13} />
+                    </button>
+                  </div>
                 {/each}
               </div>
-            {/each}
+            {/if}
           {/if}
         </div>
       {/if}
@@ -1463,8 +1642,9 @@
   {/if}
 
   {#if showAddSheet}
-    <AddEventSheet
+    <AddHomeworkSheet
       initialDate={currentDate}
+      subjects={uniqueSubjects}
       onClose={() => (showAddSheet = false)}
     />
   {/if}

@@ -34,7 +34,13 @@ class LaDouappBridge(
     private val cache = LocalCacheStore(activity)
 
     @JavascriptInterface
-    fun getBootstrapState(): String {
+    fun getBootstrapState(): String = buildBootstrapJson(targetService = null).toString()
+
+    private fun buildBootstrapJson(targetService: String?): JSONObject {
+        val includeAde = targetService == null || targetService == "ade"
+        val includeTomuss = targetService == null || targetService == "tomuss"
+        val includeMail = targetService == null || targetService == "mail"
+        val includeUiPrefs = targetService == null
         return try {
             JSONObject().apply {
                 put("isAndroidNative", true)
@@ -57,13 +63,13 @@ class LaDouappBridge(
                 put("lastAdeDiagnostic", vault.lastAdeDiagnostic)
                 put("adeCandidatesJson", vault.adeCandidatesJson)
                 put("adeSelectedResourceId", vault.adeSelectedResourceId)
-                put("adeIcs", cache.readAdeIcs())
-                put("tomussHtml", cache.readTomussHtml())
-                put("tomussRss", cache.readTomussRss())
-                put("mailsJson", cache.readMailsJson())
-                put("uiPrefsJson", cache.readUiPrefsJson())
-                put("notesStateJson", cache.readNotesStateJson())
-            }.toString()
+                put("adeIcs", if (includeAde) cache.readAdeIcs() else "")
+                put("tomussHtml", if (includeTomuss) cache.readTomussHtml() else "")
+                put("tomussRss", if (includeTomuss) cache.readTomussRss() else "")
+                put("mailsJson", if (includeMail) cache.readMailsJson() else "[]")
+                put("uiPrefsJson", if (includeUiPrefs) cache.readUiPrefsJson() else "{}")
+                put("notesStateJson", if (includeTomuss) cache.readNotesStateJson() else "{}")
+            }
         } catch (_: Exception) {
             JSONObject().apply {
                 put("isAndroidNative", true)
@@ -92,7 +98,7 @@ class LaDouappBridge(
                 put("mailsJson", "[]")
                 put("uiPrefsJson", "{}")
                 put("notesStateJson", "{}")
-            }.toString()
+            }
         }
     }
 
@@ -176,7 +182,7 @@ class LaDouappBridge(
             val summary = SyncEngine.syncAll(activity, isManual = true, targetService = safeService)
             val payload = JSONObject(summary.toJson()).apply {
                 put("ok", true)
-                put("bootstrap", JSONObject(getBootstrapState()))
+                put("bootstrap", buildBootstrapJson(safeService))
             }
             resolveCallback(reqId, payload.toString())
         }
@@ -217,7 +223,7 @@ class LaDouappBridge(
 
                     val payload = JSONObject().apply {
                         put("ok", true)
-                        put("bootstrap", JSONObject(getBootstrapState()))
+                        put("bootstrap", buildBootstrapJson("ade"))
                     }
                     resolveCallback(reqId, payload.toString())
                 }
@@ -241,7 +247,7 @@ class LaDouappBridge(
                 put("ok", outcome.ok)
                 if (outcome.error != null) put("error", outcome.error)
                 if (outcome.ok) {
-                    put("bootstrap", JSONObject(getBootstrapState()))
+                    put("bootstrap", buildBootstrapJson("mail"))
                 }
             }
             resolveCallback(reqId, payload.toString())
@@ -254,7 +260,7 @@ class LaDouappBridge(
             vault.clearMailOnly()
             val payload = JSONObject().apply {
                 put("ok", true)
-                put("bootstrap", JSONObject(getBootstrapState()))
+                put("bootstrap", buildBootstrapJson("mail"))
             }
             resolveCallback(reqId, payload.toString())
         }

@@ -32,6 +32,17 @@ export interface CustomEventRecord {
   color?: string;
 }
 
+export interface HomeworkItem {
+  id: string;
+  title: string;
+  subject?: string;
+  dueDate: string; // YYYY-MM-DD
+  dueTime?: string; // HH:mm
+  notes?: string;
+  done: boolean;
+  createdAt: number;
+}
+
 export interface AdeCandidate {
   resourceId: string;
   projectId: string;
@@ -69,6 +80,7 @@ export interface Preferences {
   colors: Record<string, string>;
   notes: Record<string, string>;
   customEvents: CustomEventRecord[];
+  homeworks: HomeworkItem[];
   lyon1: Lyon1Profile;
   lastSync?: string;
 }

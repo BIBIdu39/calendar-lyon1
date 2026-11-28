@@ -8,9 +8,15 @@ import {
   mergeRssIntoSemesters,
   findNewGrades,
   isTomussPlaceholderUe,
-  isAbsenceOrAttendanceUe
+  isAbsenceOrAttendanceUe,
+  cleanGradeTitle,
+  sanitizeAndDeduplicateSemesters
 } from '../src/lib/notes/tomussParser.ts';
-import { calculateSemester, calculateCompetencies } from '../src/lib/notes/gradeCalculator.ts';
+import {
+  calculateSemester,
+  calculateCompetencies,
+  computeUEAverage
+} from '../src/lib/notes/gradeCalculator.ts';
 import { IUT_DEPARTMENTS } from '../src/lib/notes/iutDepartments.ts';
 import { validateLyon1FeedUrl, isLyon1Host, normalizeCalendarUrl } from '../src/lib/domain-policy.ts';
 import { encodeProfileToQR, decodeQRToProfile } from '../src/lib/notes/qrShareService.ts';
@@ -416,4 +422,129 @@ test('parseICS extracts BUT2 group tags and deduplicates near-identical events',
   assert.equal(events.length, 2);
   assert.equal(events[0].group, 'G2S3A');
   assert.equal(events[1].group, 'RA1');
+});
+
+test('cleanGradeTitle strips UE-... prefixes and deduplicates grades across HTML & RSS', () => {
+  assert.equal(cleanGradeTitle('UE-INF1001L - DS1'), 'DS1');
+  assert.equal(cleanGradeTitle('UE-IUTINFO-R2.01-2025-2026 : TP 2 : 16/20'), 'TP 2');
+  assert.equal(cleanGradeTitle('[UE-INF2041L] Moyenne'), 'Moyenne');
+  assert.equal(cleanGradeTitle('UE-INF1001L DS 1'), 'DS 1');
+  assert.equal(cleanGradeTitle('UE-INF1001L:Contrôle Continu'), 'Contrôle Continu');
+
+  const htmlPayload = [
+    ['Semesters', { 'Semestre 2': '/' }],
+    [
+      'Grades',
+      [
+        [
+          {
+            ue: 'UE-INF2001L',
+            table_title: 'R2.01 Développement orienté objet',
+            masters: [],
+            columns: [
+              { the_id: 'c1', title: 'DS 1', type: 'note', minmax: '[0;20]' },
+              { the_id: 'c2', title: 'UE-INF2001L - DS1', type: 'note', minmax: '[0;20]' },
+              { the_id: 'c3', title: 'UE-INF2001L : TP1', type: 'note', minmax: '[0;20]' }
+            ],
+            line: [[14], [14], [16]],
+            stats: { c1: { average: 11.2, rank: 10, nr: 80 } }
+          }
+        ]
+      ]
+    ]
+  ];
+  const htmlSems = parseTomussHtml(`<script>display_update(${JSON.stringify(htmlPayload)}, "Top");</script>`);
+  assert.equal(htmlSems[0].ues[0].grades.length, 2);
+  assert.equal(htmlSems[0].ues[0].grades[0].title, 'DS 1');
+  assert.equal(htmlSems[0].ues[0].grades[0].average, 11.2);
+  assert.equal(htmlSems[0].ues[0].grades[1].title, 'TP1');
+
+  const rssXml = `<?xml version="1.0" encoding="UTF-8"?>
+  <rss version="2.0"><channel>
+    <item>
+      <title>UE-INF2001L-2025-S2 - DS1 : 14.5/20</title>
+      <guid>rss-new-ds1</guid>
+      <pubDate>Tue, 10 Nov 2026 12:00:00 +0000</pubDate>
+      <description><![CDATA[UE: UE-INF2001L | Note : 14.5/20]]></description>
+    </item>
+    <item>
+      <title>UE-INF2001L-2025-S2 - DS1 : 14/20</title>
+      <guid>rss-old-ds1</guid>
+      <pubDate>Mon, 09 Nov 2026 12:00:00 +0000</pubDate>
+      <description><![CDATA[UE: UE-INF2001L | Note : 14/20]]></description>
+    </item>
+    <item>
+      <title>UE-INF2001L : TP 1 : 16/20</title>
+      <guid>rss-tp1</guid>
+      <description><![CDATA[Note : 16/20]]></description>
+    </item>
+  </channel></rss>`;
+
+  const rssSems = parseTomussRss(rssXml);
+  assert.equal(rssSems[0].ues[0].grades.length, 2);
+  assert.equal(rssSems[0].ues[0].grades[0].title, 'DS1');
+  assert.equal(rssSems[0].ues[0].grades[0].numerator, 14.5);
+
+  const merged = mergeRssIntoSemesters(htmlSems, rssSems);
+  assert.equal(merged[0].ues[0].grades.length, 2);
+  assert.equal(merged[0].ues[0].grades[0].title, 'DS 1');
+  assert.equal(merged[0].ues[0].grades[0].numerator, 14.5);
+  assert.equal(merged[0].ues[0].grades[0].average, 11.2);
+  assert.equal(merged[0].ues[0].grades[1].title, 'TP1');
+
+  // Sanitizing cached semesters cleans previously saved duplicates and UE- prefixes
+  const sanitized = sanitizeAndDeduplicateSemesters([
+    {
+      id: 'current',
+      name: 'S2',
+      ues: [
+        {
+          id: 'UE-INF2001L',
+          code: 'UE-INF2001L',
+          name: 'POO',
+          teachers: [],
+          grades: [
+            { id: '1', title: 'DS1', value: '15', numerator: 15, denominator: 20, average: 12, rank: 5, totalStudents: 50 },
+            { id: '2', title: 'UE-INF2001L - DS 1', value: '15', numerator: 15, denominator: 20, average: 0, rank: -1, totalStudents: -1 }
+          ]
+        }
+      ]
+    }
+  ]);
+  assert.equal(sanitized[0].ues[0].grades.length, 1);
+  assert.equal(sanitized[0].ues[0].grades[0].title, 'DS1');
+});
+
+test('computeUEAverage uses explicit Moyenne grade when present and ignores Moyenne TP', () => {
+  const ueWithMoyenne = {
+    id: 'R2.01',
+    code: 'R2.01',
+    name: 'Dev Objet',
+    teachers: [],
+    grades: [
+      { id: 'g1', title: 'DS1', value: '10', numerator: 10, denominator: 20, average: 0, rank: -1, totalStudents: -1 },
+      { id: 'g2', title: 'TP1', value: '18', numerator: 18, denominator: 20, average: 0, rank: -1, totalStudents: -1 },
+      { id: 'g3', title: 'Moyenne', value: '12.4', numerator: 12.4, denominator: 20, average: 0, rank: -1, totalStudents: -1 }
+    ]
+  };
+  assert.equal(computeUEAverage(ueWithMoyenne), 12.4);
+
+  const ueWithPendingMoyenne = {
+    ...ueWithMoyenne,
+    grades: [
+      ueWithMoyenne.grades[0],
+      ueWithMoyenne.grades[1],
+      { id: 'g3', title: 'Moyenne', value: 'En attente', numerator: 0, denominator: 20, average: 0, rank: -1, totalStudents: -1 }
+    ]
+  };
+  assert.equal(computeUEAverage(ueWithPendingMoyenne), 14);
+
+  const ueWithMoyenneTp = {
+    ...ueWithMoyenne,
+    grades: [
+      { id: 'g1', title: 'DS', value: '10', numerator: 10, denominator: 20, average: 0, rank: -1, totalStudents: -1 },
+      { id: 'g2', title: 'Moyenne TP', value: '16', numerator: 16, denominator: 20, average: 0, rank: -1, totalStudents: -1 }
+    ]
+  };
+  assert.equal(computeUEAverage(ueWithMoyenneTp), 13);
 });
