@@ -1,8 +1,12 @@
 <script lang="ts">
   import { calendarStore, getEventTheme, TYPE_STYLES } from '$lib/store.svelte';
+  import { notesStore } from '$lib/notes/notesStore.svelte';
+  import { nativeBridge } from '$lib/native-bridge';
+  import { registerBackHandler } from '$lib/back-handler';
   import type { CourseEvent } from '$lib/types';
   import { format } from 'date-fns';
   import { fr } from 'date-fns/locale';
+  import { onMount } from 'svelte';
   import { MapPin, User, Calendar, Trash2 } from 'lucide-svelte';
 
   let {
@@ -16,6 +20,17 @@
   } = $props();
 
   let noteInput = $state('');
+
+  function haptic(kind: 'light' | 'medium' | 'selection' = 'light') {
+    if (notesStore.hapticsEnabled) nativeBridge.haptic(kind);
+  }
+
+  onMount(() => {
+    return registerBackHandler(80, () => {
+      onClose();
+      return true;
+    });
+  });
 
   $effect(() => {
     noteInput = calendarStore.preferences.notes[event.id] ?? event.notes ?? '';
@@ -34,13 +49,16 @@
 <!-- Backdrop -->
 <button
   type="button"
-  onclick={onClose}
+  onclick={() => {
+    haptic('selection');
+    onClose();
+  }}
   aria-label="Fermer"
   class="fixed inset-0 bg-black/55 backdrop-blur-[3px] z-40"
 ></button>
 
 <!-- Bottom Sheet -->
-<div class="fixed left-0 right-0 bottom-0 sm:left-1/2 sm:-translate-x-1/2 sm:max-w-md z-50 bg-surface text-text border-t sm:border border-border rounded-t-[30px] sm:rounded-[30px] sm:bottom-6 p-5 pb-7 sheet-enter shadow-2xl max-h-[85dvh] flex flex-col">
+<div class="fixed left-0 right-0 bottom-0 sm:left-1/2 sm:-translate-x-1/2 sm:max-w-md z-50 bg-surface text-text border-t sm:border border-border rounded-t-[30px] sm:rounded-[30px] sm:bottom-6 p-5 pb-24 sm:pb-7 sheet-enter shadow-2xl max-h-[85dvh] flex flex-col">
   <div class="w-10 h-1 rounded-full mx-auto mb-4 bg-text/20 shrink-0"></div>
 
   <div class="overflow-y-auto no-scrollbar space-y-4">
@@ -103,7 +121,10 @@
     {#if !event.isCustom && event.teacher && event.teacher !== 'Non spécifié'}
       <button
         type="button"
-        onclick={() => onOpenTeacherSchedule(event.teacher)}
+        onclick={() => {
+          haptic('medium');
+          onOpenTeacherSchedule(event.teacher);
+        }}
         class="flex-1 py-3 rounded-full bg-primary text-primary-fg text-xs font-bold flex items-center justify-center gap-1.5 active:scale-95 transition-transform shadow-sm"
       >
         <Calendar size={14} />
@@ -115,6 +136,7 @@
       <button
         type="button"
         onclick={() => {
+          haptic('medium');
           calendarStore.deleteCustomEvent(event.id);
           onClose();
         }}
@@ -127,7 +149,10 @@
 
     <button
       type="button"
-      onclick={onClose}
+      onclick={() => {
+        haptic('selection');
+        onClose();
+      }}
       class="px-5 py-3 rounded-full bg-surface-elevated text-text-muted text-xs font-semibold active:scale-95 transition-transform"
     >
       Fermer

@@ -2,7 +2,9 @@
   import { mailStore } from '$lib/mail/mailStore.svelte';
   import { notesStore } from '$lib/notes/notesStore.svelte';
   import { nativeBridge } from '$lib/native-bridge';
+  import { registerBackHandler } from '$lib/back-handler';
   import type { MailMessage } from '$lib/mail/types';
+  import { onMount } from 'svelte';
   import PullToRefresh from '$lib/components/PullToRefresh.svelte';
   import {
     Mail,
@@ -30,6 +32,28 @@
       nativeBridge.haptic(kind);
     }
   }
+
+  onMount(() => {
+    return registerBackHandler(60, () => {
+      if (showCompose) {
+        showCompose = false;
+        return true;
+      }
+      if (showOverflowMenu) {
+        showOverflowMenu = false;
+        return true;
+      }
+      if (mailStore.selectedMessage) {
+        mailStore.selectedMessage = null;
+        return true;
+      }
+      if (mailStore.activeFolder === 'sent') {
+        mailStore.activeFolder = 'inbox';
+        return true;
+      }
+      return false;
+    });
+  });
 
   type MailCategory = 'cours' | 'campus' | 'admin' | null;
   type MailFilter = 'all' | 'unread' | 'cours' | 'campus' | 'admin';

@@ -375,40 +375,51 @@ class LaDouappBridge(
     fun triggerHaptic(kind: String) {
         activity.runOnUiThread {
             try {
+                val vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    val vm = activity.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager
+                    vm?.defaultVibrator
+                } else {
+                    @Suppress("DEPRECATION")
+                    activity.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+                }
+                if (vibrator?.hasVibrator() == true) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        val effect = when (kind) {
+                            "medium" -> VibrationEffect.createPredefined(VibrationEffect.EFFECT_CLICK)
+                            "selection" -> VibrationEffect.createPredefined(VibrationEffect.EFFECT_TICK)
+                            else -> VibrationEffect.createOneShot(11L, 95)
+                        }
+                        vibrator.vibrate(effect)
+                        return@runOnUiThread
+                    } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        val ms = when (kind) {
+                            "medium" -> 18L
+                            "selection" -> 8L
+                            else -> 11L
+                        }
+                        val amp = when (kind) {
+                            "medium" -> 165
+                            "selection" -> 75
+                            else -> 105
+                        }
+                        vibrator.vibrate(VibrationEffect.createOneShot(ms, amp))
+                        return@runOnUiThread
+                    } else {
+                        @Suppress("DEPRECATION")
+                        vibrator.vibrate(if (kind == "medium") 18L else 10L)
+                        return@runOnUiThread
+                    }
+                }
                 val constant = when (kind) {
                     "medium" -> HapticFeedbackConstants.CONTEXT_CLICK
                     "selection" -> HapticFeedbackConstants.CLOCK_TICK
                     else -> HapticFeedbackConstants.KEYBOARD_TAP
                 }
                 @Suppress("DEPRECATION")
-                val performed = webView.performHapticFeedback(
+                webView.performHapticFeedback(
                     constant,
                     HapticFeedbackConstants.FLAG_IGNORE_GLOBAL_SETTING
                 )
-                if (!performed || kind == "medium") {
-                    val vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                        val vm = activity.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager
-                        vm?.defaultVibrator
-                    } else {
-                        @Suppress("DEPRECATION")
-                        activity.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
-                    }
-                    if (vibrator?.hasVibrator() == true) {
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                            val effectId = when (kind) {
-                                "medium" -> VibrationEffect.EFFECT_CLICK
-                                else -> VibrationEffect.EFFECT_TICK
-                            }
-                            vibrator.vibrate(VibrationEffect.createPredefined(effectId))
-                        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                            val ms = if (kind == "medium") 18L else 10L
-                            vibrator.vibrate(VibrationEffect.createOneShot(ms, VibrationEffect.DEFAULT_AMPLITUDE))
-                        } else {
-                            @Suppress("DEPRECATION")
-                            vibrator.vibrate(if (kind == "medium") 18L else 10L)
-                        }
-                    }
-                }
             } catch (_: Exception) {
             }
         }

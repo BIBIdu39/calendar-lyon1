@@ -11,8 +11,8 @@ android {
         applicationId = "com.lyon1.calendar"
         minSdk = 24
         targetSdk = 34
-        versionCode = (System.getenv("APP_VERSION_CODE")?.toIntOrNull() ?: 213)
-        versionName = (System.getenv("APP_VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "2.1.3")
+        versionCode = (System.getenv("APP_VERSION_CODE")?.toIntOrNull() ?: 220)
+        versionName = (System.getenv("APP_VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "2.2.0")
     }
 
     buildFeatures {

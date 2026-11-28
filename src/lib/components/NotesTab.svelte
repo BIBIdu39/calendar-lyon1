@@ -13,6 +13,8 @@
   } from '$lib/notes/gradeCalculator';
   import type { UE } from '$lib/notes/types';
   import { nativeBridge } from '$lib/native-bridge';
+  import { registerBackHandler } from '$lib/back-handler';
+  import { onMount } from 'svelte';
   import PullToRefresh from '$lib/components/PullToRefresh.svelte';
   import {
     Search,
@@ -98,10 +100,40 @@
     { key: 'recent', label: 'Récentes' }
   ];
 
-  function haptic() {
+  function haptic(kind: 'light' | 'medium' | 'selection' = 'light') {
     if (!notesStore.hapticsEnabled) return;
-    nativeBridge.haptic('light');
+    nativeBridge.haptic(kind);
   }
+
+  onMount(() => {
+    return registerBackHandler(70, () => {
+      if (showProfileModal) {
+        showProfileModal = false;
+        return true;
+      }
+      if (showManualCoefModal) {
+        showManualCoefModal = false;
+        return true;
+      }
+      if (pendingConfirmAction) {
+        pendingConfirmAction = null;
+        return true;
+      }
+      if (showNotesSettings) {
+        showNotesSettings = false;
+        return true;
+      }
+      if (showWaitingPage) {
+        showWaitingPage = false;
+        return true;
+      }
+      if (subTab === 'averages') {
+        subTab = 'grades';
+        return true;
+      }
+      return false;
+    });
+  });
 
   $effect(() => {
     if (openSettingsSignal > 0) {

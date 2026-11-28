@@ -270,7 +270,7 @@ export function createCalendarStore() {
   let adeCandidates = $state<AdeCandidate[]>([]);
   let adeSelectedResourceId = $state('');
   let lastSyncMs = $state(0);
-  let appVersion = $state('2.1.3');
+  let appVersion = $state('2.2.0');
   let notificationsGranted = $state(true);
   let syncIntervalMinutes = $state(15);
   let quietHoursEnabled = $state(false);
@@ -282,7 +282,7 @@ export function createCalendarStore() {
   });
 
   function applyBootstrap(boot: NativeBootstrapState, scope: 'all' | 'ade' = 'all') {
-    appVersion = boot.appVersion || '2.1.3';
+    appVersion = boot.appVersion || '2.2.0';
     if (typeof boot.notificationsGranted === 'boolean') {
       notificationsGranted = boot.notificationsGranted;
     }
@@ -430,6 +430,51 @@ export function createCalendarStore() {
       return {
         ok: false,
         error: e?.message || 'Erreur lors de la configuration CAS.'
+      };
+    }
+  }
+
+  async function setupViaWebCas(
+    username: string,
+    password: string,
+    enableMail = true
+  ): Promise<{
+    ok: boolean;
+    error?: string;
+    hasAde?: boolean;
+    adeEventsCount?: number;
+    adeDiagnostic?: string;
+    detectedGroup?: string;
+    detectedFormation?: string;
+    hasTomussRss?: boolean;
+    hasTomussSnapshot?: boolean;
+    mailConnected?: boolean;
+    mailError?: string;
+  }> {
+    error = null;
+    try {
+      const res = await nativeBridge.loginWebCas(username, password, enableMail);
+      if (res.bootstrap) {
+        applyBootstrap(res.bootstrap);
+        await savePreferences();
+      }
+      return {
+        ok: Boolean(res.ok),
+        error: res.error,
+        hasAde: res.hasAde,
+        adeEventsCount: res.adeEventsCount,
+        adeDiagnostic: res.adeDiagnostic,
+        detectedGroup: res.detectedGroup,
+        detectedFormation: res.detectedFormation,
+        hasTomussRss: res.hasTomussRss,
+        hasTomussSnapshot: res.hasTomussSnapshot,
+        mailConnected: res.mailConnected,
+        mailError: res.mailError
+      };
+    } catch (e: any) {
+      return {
+        ok: false,
+        error: e?.message || 'Erreur lors de la connexion CAS.'
       };
     }
   }
@@ -727,6 +772,7 @@ export function createCalendarStore() {
     savePreferences,
     syncEvents,
     setupViaDisposableCas,
+    setupViaWebCas,
     setupManualLinks,
     logoutAll,
     setStudentGroup,

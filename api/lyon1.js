@@ -1,5 +1,10 @@
 // @ts-nocheck
-import { authenticateLyon1, fetchTeacherSchedule, fetchAuthenticatedIcs } from './lyon1-core.js';
+import {
+  authenticateLyon1,
+  fetchTeacherSchedule,
+  fetchAuthenticatedIcs,
+  fetchLyon1Feed
+} from './lyon1-core.js';
 
 export default async function handler(req, res) {
   res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
@@ -41,13 +46,20 @@ export default async function handler(req, res) {
         body.teacherName,
         body.session,
         body.projectId || '1',
-        body.resourceId || null
+        body.resourceId || null,
+        body.username || null,
+        body.password || null
       );
       return res.status(200).json(result);
     }
 
     if (action === 'fetch_ics') {
       const result = await fetchAuthenticatedIcs(body.url, body.session);
+      return res.status(result.ok ? 200 : 502).json(result);
+    }
+
+    if (action === 'fetch_feed') {
+      const result = await fetchLyon1Feed(body.url, body.session);
       return res.status(result.ok ? 200 : 502).json(result);
     }
 

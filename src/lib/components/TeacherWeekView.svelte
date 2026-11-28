@@ -7,6 +7,7 @@
   } from '$lib/store.svelte';
   import { notesStore } from '$lib/notes/notesStore.svelte';
   import { nativeBridge } from '$lib/native-bridge';
+  import { registerBackHandler } from '$lib/back-handler';
   import type { CourseEvent, TeacherScheduleResult } from '$lib/types';
   import {
     ArrowLeft,
@@ -110,10 +111,26 @@
     currentDate = new Date(initialDate);
     loadSchedule();
 
+    const unregisterBack = registerBackHandler(100, () => {
+      if (inspectedEvent) {
+        inspectedEvent = null;
+        return true;
+      }
+      if (showManualIdInput) {
+        showManualIdInput = false;
+        return true;
+      }
+      onBack();
+      return true;
+    });
+
     const interval = setInterval(() => {
       currentTime = new Date();
     }, 60000);
-    return () => clearInterval(interval);
+    return () => {
+      unregisterBack();
+      clearInterval(interval);
+    };
   });
 
   let gradientBg = $derived.by(() => {

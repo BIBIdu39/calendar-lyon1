@@ -1,6 +1,10 @@
 <script lang="ts">
   import { calendarStore } from '$lib/store.svelte';
+  import { notesStore } from '$lib/notes/notesStore.svelte';
+  import { nativeBridge } from '$lib/native-bridge';
+  import { registerBackHandler } from '$lib/back-handler';
   import { format } from 'date-fns';
+  import { onMount } from 'svelte';
 
   let {
     initialDate,
@@ -18,6 +22,17 @@
   let dueTime = $state('');
   let notes = $state('');
 
+  function haptic(kind: 'light' | 'medium' | 'selection' = 'light') {
+    if (notesStore.hapticsEnabled) nativeBridge.haptic(kind);
+  }
+
+  onMount(() => {
+    return registerBackHandler(80, () => {
+      onClose();
+      return true;
+    });
+  });
+
   $effect(() => {
     dueDate = format(initialDate, 'yyyy-MM-dd');
   });
@@ -26,6 +41,7 @@
     e.preventDefault();
     if (!title.trim() || !dueDate) return;
 
+    haptic('medium');
     calendarStore.addHomework({
       title: title.trim(),
       subject: subject.trim() || undefined,
@@ -41,13 +57,16 @@
 <!-- Backdrop -->
 <button
   type="button"
-  onclick={onClose}
+  onclick={() => {
+    haptic('selection');
+    onClose();
+  }}
   aria-label="Fermer"
   class="fixed inset-0 bg-black/55 backdrop-blur-[3px] z-40"
 ></button>
 
 <!-- Bottom Sheet -->
-<div class="fixed left-0 right-0 bottom-0 sm:left-1/2 sm:-translate-x-1/2 sm:max-w-md z-50 bg-surface text-text border-t sm:border border-border rounded-t-[30px] sm:rounded-[30px] sm:bottom-6 p-5 pb-7 sheet-enter shadow-2xl max-h-[88dvh] overflow-y-auto no-scrollbar">
+<div class="fixed left-0 right-0 bottom-0 sm:left-1/2 sm:-translate-x-1/2 sm:max-w-md z-50 bg-surface text-text border-t sm:border border-border rounded-t-[30px] sm:rounded-[30px] sm:bottom-6 p-5 pb-24 sm:pb-7 sheet-enter shadow-2xl max-h-[88dvh] overflow-y-auto no-scrollbar">
   <div class="w-10 h-1 rounded-full mx-auto mb-4 bg-text/20"></div>
   <h2 class="text-base font-bold tracking-tight mb-3.5">Nouveau devoir</h2>
 
@@ -67,7 +86,10 @@
           {#each subjects as subj}
             <button
               type="button"
-              onclick={() => (subject = subject === subj ? '' : subj)}
+              onclick={() => {
+                haptic('selection');
+                subject = subject === subj ? '' : subj;
+              }}
               class="px-3 py-1.5 rounded-full text-[11px] font-bold shrink-0 max-w-[170px] truncate transition-all active:scale-95 {subject === subj
                 ? 'bg-primary text-primary-fg shadow-sm'
                 : 'bg-surface-elevated text-text-muted border border-border'}"

@@ -163,13 +163,129 @@ function callNativeAsync<T>(
   });
 }
 
-// Browser-only non-sensitive local fallback for `vite dev` UI preview (no secrets stored here on Android)
+// Local browser storage keys used on Web / iPhone (Vercel PWA). Never used for secrets on Android native.
 const DEV_KEYS = {
   UI_PREFS: 'ladouapp_dev_ui_prefs',
   NOTES_STATE: 'ladouapp_dev_notes_state',
   ADE_ICS: 'ladouapp_dev_ade_ics',
+  TOMUSS_HTML: 'douapp_web_tomuss_html',
+  TOMUSS_RSS: 'douapp_web_tomuss_rss',
+  CAS_SESSION: 'douapp_web_cas_session',
+  MAIL_CFG: 'douapp_web_mail_cfg',
+  MAILS_JSON: 'douapp_web_mails_json',
+  SENT_MAILS_JSON: 'douapp_web_sent_mails_json',
   SETUP: 'ladouapp_dev_setup'
 };
+
+interface WebSetupRecord {
+  setupComplete?: boolean;
+  authMode?: 'cas_disposable' | 'manual' | '';
+  adeUrl?: string;
+  tomussRssUrl?: string;
+  hasAdeUrl?: boolean;
+  hasTomussRssUrl?: boolean;
+  studentGroup?: string;
+  studentFormation?: string;
+  projectId?: string;
+  lastSyncAdeMs?: number;
+  lastSyncTomussMs?: number;
+  lastSyncMailMs?: number;
+}
+
+interface WebMailConfig {
+  enabled: boolean;
+  host: string;
+  port: number;
+  username: string;
+  password: string;
+  fromAddress?: string;
+}
+
+function readWebSetup(): WebSetupRecord {
+  if (typeof localStorage === 'undefined') return {};
+  try {
+    const raw = localStorage.getItem(DEV_KEYS.SETUP);
+    return raw ? (JSON.parse(raw) as WebSetupRecord) : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeWebSetup(patch: Partial<WebSetupRecord>) {
+  if (typeof localStorage === 'undefined') return;
+  const merged = { ...readWebSetup(), ...patch };
+  localStorage.setItem(DEV_KEYS.SETUP, JSON.stringify(merged));
+}
+
+function readWebMailCfg(): WebMailConfig | null {
+  if (typeof localStorage === 'undefined') return null;
+  try {
+    const raw = localStorage.getItem(DEV_KEYS.MAIL_CFG);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as WebMailConfig;
+    return parsed?.enabled && parsed.username && parsed.password ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function readWebCasSession(): unknown[] {
+  if (typeof localStorage === 'undefined') return [];
+  try {
+    const raw = localStorage.getItem(DEV_KEYS.CAS_SESSION);
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+async function postJsonApi<T = any>(path: string, payload: Record<string, unknown>): Promise<T> {
+  const res = await fetch(path, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload)
+  });
+  const data = await res.json().catch(() => ({ ok: false, error: `Erreur HTTP ${res.status}` }));
+  return data as T;
+}
+
+// iOS Safari 17.4+ subtle native Taptic Engine trigger via offscreen <input type="checkbox" switch>
+let iosSwitchInput: HTMLInputElement | null = null;
+let iosSwitchLabel: HTMLLabelElement | null = null;
+
+function triggerIosWebHaptic(): boolean {
+  if (typeof document === 'undefined' || typeof navigator === 'undefined') return false;
+  const isIos = /iPad|iPhone|iPod/.test(navigator.userAgent) ||
+    (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+  if (!isIos) return false;
+  try {
+    if (!iosSwitchInput || !iosSwitchLabel) {
+      const id = '__douapp_ios_haptic';
+      const input = document.createElement('input');
+      input.type = 'checkbox';
+      input.setAttribute('switch', '');
+      input.id = id;
+      input.setAttribute('aria-hidden', 'true');
+      input.tabIndex = -1;
+      input.style.cssText =
+        'position:fixed;left:-9999px;top:-9999px;width:1px;height:1px;opacity:0;pointer-events:none;';
+      const label = document.createElement('label');
+      label.htmlFor = id;
+      label.setAttribute('aria-hidden', 'true');
+      label.style.cssText =
+        'position:fixed;left:-9999px;top:-9999px;width:1px;height:1px;opacity:0;pointer-events:none;';
+      document.body.appendChild(input);
+      document.body.appendChild(label);
+      iosSwitchInput = input;
+      iosSwitchLabel = label;
+    }
+    iosSwitchLabel.click();
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 export const nativeBridge = {
   isAndroid(): boolean {
@@ -187,32 +303,43 @@ export const nativeBridge = {
     }
 
     const ls = typeof localStorage !== 'undefined' ? localStorage : null;
-    const setupRaw = ls?.getItem(DEV_KEYS.SETUP);
-    const devSetup = setupRaw ? JSON.parse(setupRaw) : {};
+    const webSetup = readWebSetup();
+    const mailCfg = readWebMailCfg();
     return {
       isAndroidNative: false,
-      appVersion: '2.1.3',
-      setupComplete: Boolean(devSetup.setupComplete),
-      authMode: devSetup.authMode || '',
-      hasAdeUrl: Boolean(devSetup.hasAdeUrl),
-      hasTomussRssUrl: Boolean(devSetup.hasTomussRssUrl),
+      appVersion: '2.2.0',
+      setupComplete: Boolean(webSetup.setupComplete),
+      authMode: webSetup.authMode || '',
+      hasAdeUrl: Boolean(webSetup.adeUrl || webSetup.hasAdeUrl || ls?.getItem(DEV_KEYS.ADE_ICS)),
+      hasTomussRssUrl: Boolean(
+        webSetup.tomussRssUrl ||
+          webSetup.hasTomussRssUrl ||
+          ls?.getItem(DEV_KEYS.TOMUSS_HTML) ||
+          ls?.getItem(DEV_KEYS.TOMUSS_RSS)
+      ),
       adeExpired: false,
       tomussExpired: false,
-      lastSyncAdeMs: devSetup.lastSyncAdeMs || 0,
-      lastSyncTomussMs: devSetup.lastSyncTomussMs || 0,
-      lastSyncMailMs: 0,
-      mailEnabled: false,
-      mailHost: 'accesbv.univ-lyon1.fr',
-      mailPort: 993,
-      mailUsername: '',
-      studentGroup: '',
-      studentFormation: '',
+      lastSyncAdeMs: webSetup.lastSyncAdeMs || 0,
+      lastSyncTomussMs: webSetup.lastSyncTomussMs || 0,
+      lastSyncMailMs: webSetup.lastSyncMailMs || 0,
+      mailEnabled: Boolean(mailCfg?.enabled),
+      mailHost: mailCfg?.host || 'accesbv.univ-lyon1.fr',
+      mailPort: mailCfg?.port || 993,
+      mailUsername: mailCfg?.username || '',
+      mailFromAddress: mailCfg?.fromAddress || '',
+      notificationsGranted:
+        typeof Notification !== 'undefined' ? Notification.permission === 'granted' : false,
+      syncIntervalMinutes: 15,
+      quietHoursEnabled: false,
+      studentGroup: webSetup.studentGroup || '',
+      studentFormation: webSetup.studentFormation || '',
       adeCandidatesJson: '[]',
       adeSelectedResourceId: '',
       adeIcs: ls?.getItem(DEV_KEYS.ADE_ICS) || '',
-      tomussHtml: '',
-      tomussRss: '',
-      mailsJson: '[]',
+      tomussHtml: ls?.getItem(DEV_KEYS.TOMUSS_HTML) || '',
+      tomussRss: ls?.getItem(DEV_KEYS.TOMUSS_RSS) || '',
+      mailsJson: ls?.getItem(DEV_KEYS.MAILS_JSON) || '[]',
+      sentMailsJson: ls?.getItem(DEV_KEYS.SENT_MAILS_JSON) || '[]',
       uiPrefsJson: ls?.getItem(DEV_KEYS.UI_PREFS) || '{}',
       notesStateJson: ls?.getItem(DEV_KEYS.NOTES_STATE) || '{}'
     };
@@ -222,10 +349,94 @@ export const nativeBridge = {
     if (!getNative()) {
       return {
         ok: false,
-        error: "La WebView CAS jetable s'exécute uniquement dans l'application Android Douapp."
+        error: 'Utilise le formulaire de connexion CAS ci-dessous sur navigateur / iPhone.'
       };
     }
     return callNativeAsync<NativeActionResult>((n, id) => n.startCasSetup(id, enableMail), 300000);
+  },
+
+  async loginWebCas(
+    username: string,
+    password: string,
+    enableMail = true
+  ): Promise<NativeActionResult> {
+    const cleanUser = username.trim();
+    if (!cleanUser || !password) {
+      return { ok: false, error: 'Identifiant et mot de passe Lyon 1 requis.' };
+    }
+    try {
+      const loginRes = await postJsonApi<any>('/api/lyon1', {
+        action: 'login',
+        username: cleanUser,
+        password
+      });
+      if (!loginRes?.ok) {
+        return {
+          ok: false,
+          error: loginRes?.error || 'Identifiant ou mot de passe Lyon 1 incorrect.'
+        };
+      }
+
+      const ls = typeof localStorage !== 'undefined' ? localStorage : null;
+      const now = Date.now();
+      if (ls) {
+        if (loginRes.icsContent) ls.setItem(DEV_KEYS.ADE_ICS, loginRes.icsContent);
+        if (loginRes.tomussHtml) ls.setItem(DEV_KEYS.TOMUSS_HTML, loginRes.tomussHtml);
+        if (loginRes.tomussRss) ls.setItem(DEV_KEYS.TOMUSS_RSS, loginRes.tomussRss);
+        if (Array.isArray(loginRes.session)) {
+          ls.setItem(DEV_KEYS.CAS_SESSION, JSON.stringify(loginRes.session));
+        }
+      }
+
+      writeWebSetup({
+        setupComplete: true,
+        authMode: 'cas_disposable',
+        adeUrl: loginRes.calendarUrl || '',
+        tomussRssUrl: loginRes.tomussRssUrl || '',
+        hasAdeUrl: Boolean(loginRes.calendarUrl || loginRes.icsContent),
+        hasTomussRssUrl: Boolean(loginRes.tomussRssUrl || loginRes.tomussHtml),
+        studentGroup: loginRes.user?.group || '',
+        studentFormation: loginRes.user?.formation || '',
+        projectId: loginRes.user?.projectId || '1',
+        lastSyncAdeMs: loginRes.icsContent ? now : 0,
+        lastSyncTomussMs: loginRes.tomussHtml || loginRes.tomussRss ? now : 0
+      });
+
+      let mailConnected = false;
+      let mailError: string | undefined;
+      if (enableMail) {
+        const mailRes = await this.configureMail(
+          'accesbv.univ-lyon1.fr',
+          993,
+          cleanUser,
+          password
+        );
+        mailConnected = mailRes.ok;
+        if (!mailRes.ok) mailError = mailRes.error;
+      }
+
+      const adeCount = loginRes.icsContent
+        ? (loginRes.icsContent.match(/BEGIN:VEVENT/gi) || []).length
+        : 0;
+
+      return {
+        ok: true,
+        hasAde: Boolean(loginRes.icsContent),
+        adeEventsCount: adeCount,
+        detectedGroup: loginRes.user?.group || '',
+        detectedFormation: loginRes.user?.formation || '',
+        hasTomussRss: Boolean(loginRes.tomussRss),
+        hasTomussSnapshot: Boolean(loginRes.tomussHtml),
+        mailConnected,
+        mailError,
+        bootstrap: this.getBootstrapState()
+      };
+    } catch (e: any) {
+      return {
+        ok: false,
+        error: e?.message || 'Impossible de contacter le serveur Lyon 1.'
+      };
+    }
   },
 
   async saveManualConfig(adeUrl: string, tomussRssUrl: string): Promise<NativeActionResult> {
@@ -234,17 +445,61 @@ export const nativeBridge = {
         n.saveManualConfig(id, adeUrl, tomussRssUrl)
       );
     }
-    if (typeof localStorage !== 'undefined') {
-      localStorage.setItem(
-        DEV_KEYS.SETUP,
-        JSON.stringify({
-          setupComplete: true,
-          authMode: 'manual',
-          hasAdeUrl: Boolean(adeUrl),
-          hasTomussRssUrl: Boolean(tomussRssUrl),
-          lastSyncAdeMs: Date.now()
-        })
-      );
+    const ls = typeof localStorage !== 'undefined' ? localStorage : null;
+    const now = Date.now();
+    let adeOk = false;
+    let tomussOk = false;
+    let lastErr: string | undefined;
+
+    if (adeUrl.trim()) {
+      try {
+        const res = await postJsonApi<any>('/api/lyon1', {
+          action: 'fetch_feed',
+          url: adeUrl.trim(),
+          session: readWebCasSession()
+        });
+        if (res?.ok && res.content && res.content.toUpperCase().includes('BEGIN:VCALENDAR')) {
+          ls?.setItem(DEV_KEYS.ADE_ICS, res.content);
+          adeOk = true;
+        } else {
+          lastErr = res?.error || 'Lien ADE invalide.';
+        }
+      } catch (e: any) {
+        lastErr = e?.message || 'Erreur lors du chargement du lien ADE.';
+      }
+    }
+
+    if (tomussRssUrl.trim()) {
+      try {
+        const res = await postJsonApi<any>('/api/lyon1', {
+          action: 'fetch_feed',
+          url: tomussRssUrl.trim(),
+          session: readWebCasSession()
+        });
+        if (res?.ok && res.content) {
+          ls?.setItem(DEV_KEYS.TOMUSS_RSS, res.content);
+          tomussOk = true;
+        } else if (!lastErr) {
+          lastErr = res?.error || 'Lien RSS Tomuss invalide.';
+        }
+      } catch (e: any) {
+        if (!lastErr) lastErr = e?.message || 'Erreur lors du chargement de Tomuss.';
+      }
+    }
+
+    writeWebSetup({
+      setupComplete: true,
+      authMode: 'manual',
+      adeUrl: adeUrl.trim(),
+      tomussRssUrl: tomussRssUrl.trim(),
+      hasAdeUrl: Boolean(adeUrl.trim()),
+      hasTomussRssUrl: Boolean(tomussRssUrl.trim()),
+      lastSyncAdeMs: adeOk ? now : readWebSetup().lastSyncAdeMs,
+      lastSyncTomussMs: tomussOk ? now : readWebSetup().lastSyncTomussMs
+    });
+
+    if (!adeOk && !tomussOk && lastErr) {
+      return { ok: false, error: lastErr, bootstrap: this.getBootstrapState() };
     }
     return { ok: true, bootstrap: this.getBootstrapState() };
   },
@@ -253,6 +508,11 @@ export const nativeBridge = {
     if (getNative()) {
       return callNativeAsync<NativeActionResult>((n, id) => n.syncAll(id, force));
     }
+    await Promise.allSettled([
+      this.syncService('ade'),
+      this.syncService('tomuss'),
+      this.syncService('mail')
+    ]);
     return { ok: true, bootstrap: this.getBootstrapState() };
   },
 
@@ -260,7 +520,94 @@ export const nativeBridge = {
     if (getNative()) {
       return callNativeAsync<NativeActionResult>((n, id) => n.syncService(id, service));
     }
-    return { ok: true, bootstrap: this.getBootstrapState() };
+    const ls = typeof localStorage !== 'undefined' ? localStorage : null;
+    const setup = readWebSetup();
+
+    if (service === 'ade') {
+      if (!setup.adeUrl) return { ok: true, bootstrap: this.getBootstrapState() };
+      try {
+        const res = await postJsonApi<any>('/api/lyon1', {
+          action: 'fetch_feed',
+          url: setup.adeUrl,
+          session: readWebCasSession()
+        });
+        if (res?.ok && res.content && res.content.toUpperCase().includes('BEGIN:VCALENDAR')) {
+          ls?.setItem(DEV_KEYS.ADE_ICS, res.content);
+          writeWebSetup({ lastSyncAdeMs: Date.now() });
+          return { ok: true, adeUpdated: true, bootstrap: this.getBootstrapState() };
+        }
+        return {
+          ok: false,
+          adeExpired: Boolean(res?.expired),
+          error: res?.error,
+          bootstrap: this.getBootstrapState()
+        };
+      } catch (e: any) {
+        return { ok: false, error: e?.message, bootstrap: this.getBootstrapState() };
+      }
+    }
+
+    if (service === 'tomuss') {
+      if (!setup.tomussRssUrl) return { ok: true, bootstrap: this.getBootstrapState() };
+      try {
+        const res = await postJsonApi<any>('/api/lyon1', {
+          action: 'fetch_feed',
+          url: setup.tomussRssUrl,
+          session: readWebCasSession()
+        });
+        if (res?.ok && res.content) {
+          ls?.setItem(DEV_KEYS.TOMUSS_RSS, res.content);
+          writeWebSetup({ lastSyncTomussMs: Date.now() });
+          return { ok: true, tomussUpdated: true, bootstrap: this.getBootstrapState() };
+        }
+        return {
+          ok: false,
+          tomussExpired: Boolean(res?.expired),
+          error: res?.error,
+          bootstrap: this.getBootstrapState()
+        };
+      } catch (e: any) {
+        return { ok: false, error: e?.message, bootstrap: this.getBootstrapState() };
+      }
+    }
+
+    // service === 'mail'
+    const cfg = readWebMailCfg();
+    if (!cfg) return { ok: true, bootstrap: this.getBootstrapState() };
+    try {
+      const res = await postJsonApi<any>('/api/mail', {
+        action: 'sync',
+        host: cfg.host,
+        port: cfg.port,
+        username: cfg.username,
+        password: cfg.password
+      });
+      if (!res?.ok) {
+        return { ok: false, error: res?.error, bootstrap: this.getBootstrapState() };
+      }
+      const incoming = Array.isArray(res.messages) ? res.messages : [];
+      // Merge with existing older cached messages so we never wipe loaded history
+      let existing: any[] = [];
+      try {
+        existing = JSON.parse(ls?.getItem(DEV_KEYS.MAILS_JSON) || '[]');
+      } catch {
+        existing = [];
+      }
+      const byUid = new Map<number, any>();
+      for (const old of existing) {
+        if (old?.uid) byUid.set(Number(old.uid), old);
+      }
+      for (const m of incoming) {
+        const prev = byUid.get(Number(m.uid));
+        byUid.set(Number(m.uid), { ...m, seen: Boolean(m.seen || prev?.seen) });
+      }
+      const merged = [...byUid.values()].sort((a, b) => Number(b.uid) - Number(a.uid));
+      ls?.setItem(DEV_KEYS.MAILS_JSON, JSON.stringify(merged));
+      writeWebSetup({ lastSyncMailMs: Date.now() });
+      return { ok: true, mailUpdated: true, bootstrap: this.getBootstrapState() };
+    } catch (e: any) {
+      return { ok: false, error: e?.message, bootstrap: this.getBootstrapState() };
+    }
   },
 
   async selectAdeCandidate(
@@ -282,20 +629,44 @@ export const nativeBridge = {
     username: string,
     password: string
   ): Promise<NativeActionResult> {
-    if (!getNative()) {
-      return {
-        ok: false,
-        error: "Le client IMAP/TLS natif s'exécute uniquement dans l'application Android Douapp."
-      };
+    if (getNative()) {
+      return callNativeAsync<NativeActionResult>((n, id) =>
+        n.configureMail(id, host, port, username, password)
+      );
     }
-    return callNativeAsync<NativeActionResult>((n, id) =>
-      n.configureMail(id, host, port, username, password)
-    );
+    try {
+      const res = await postJsonApi<any>('/api/mail', {
+        action: 'sync',
+        host,
+        port,
+        username,
+        password
+      });
+      if (!res?.ok) {
+        return { ok: false, error: res?.error || 'Connexion IMAP refusée.' };
+      }
+      const ls = typeof localStorage !== 'undefined' ? localStorage : null;
+      const fromAddress = username.includes('@') ? username : `${username}@etu.univ-lyon1.fr`;
+      ls?.setItem(
+        DEV_KEYS.MAIL_CFG,
+        JSON.stringify({ enabled: true, host, port, username, password, fromAddress })
+      );
+      ls?.setItem(DEV_KEYS.MAILS_JSON, JSON.stringify(Array.isArray(res.messages) ? res.messages : []));
+      writeWebSetup({ lastSyncMailMs: Date.now() });
+      return { ok: true, bootstrap: this.getBootstrapState() };
+    } catch (e: any) {
+      return { ok: false, error: e?.message || 'Impossible de joindre le serveur mail.' };
+    }
   },
 
   async disconnectMail(): Promise<NativeActionResult> {
     if (getNative()) {
       return callNativeAsync<NativeActionResult>((n, id) => n.disconnectMail(id));
+    }
+    if (typeof localStorage !== 'undefined') {
+      localStorage.removeItem(DEV_KEYS.MAIL_CFG);
+      localStorage.removeItem(DEV_KEYS.MAILS_JSON);
+      localStorage.removeItem(DEV_KEYS.SENT_MAILS_JSON);
     }
     return { ok: true, bootstrap: this.getBootstrapState() };
   },
@@ -306,42 +677,161 @@ export const nativeBridge = {
     body: string,
     fromAddress = ''
   ): Promise<NativeActionResult> {
-    if (!getNative()) {
-      return {
-        ok: false,
-        error: "L'envoi SMTP natif s'exécute uniquement dans l'application Android Douapp."
-      };
+    if (getNative()) {
+      return callNativeAsync<NativeActionResult>((n, id) =>
+        n.sendMail(id, to, subject, body, fromAddress)
+      );
     }
-    return callNativeAsync<NativeActionResult>((n, id) =>
-      n.sendMail(id, to, subject, body, fromAddress)
-    );
+    const cfg = readWebMailCfg();
+    if (!cfg) {
+      return { ok: false, error: 'Messagerie non configurée.' };
+    }
+    try {
+      const res = await postJsonApi<any>('/api/mail', {
+        action: 'send',
+        host: cfg.host,
+        port: cfg.port,
+        username: cfg.username,
+        password: cfg.password,
+        to,
+        subject,
+        body,
+        fromAddress: fromAddress || cfg.fromAddress
+      });
+      if (!res?.ok) {
+        return { ok: false, error: res?.error || "Impossible d'envoyer le message." };
+      }
+      const ls = typeof localStorage !== 'undefined' ? localStorage : null;
+      let existingSent: any[] = [];
+      try {
+        existingSent = JSON.parse(ls?.getItem(DEV_KEYS.SENT_MAILS_JSON) || '[]');
+      } catch {
+        existingSent = [];
+      }
+      const sentItem = {
+        uid: Date.now(),
+        subject: subject || '(Sans objet)',
+        from: res.fromAddress || fromAddress || cfg.fromAddress || cfg.username,
+        to,
+        dateIso: new Date().toISOString(),
+        seen: true,
+        snippet: body.replace(/\s+/g, ' ').trim().slice(0, 160),
+        body
+      };
+      const mergedSent = [sentItem, ...existingSent].slice(0, 100);
+      const sentMailsJson = JSON.stringify(mergedSent);
+      ls?.setItem(DEV_KEYS.SENT_MAILS_JSON, sentMailsJson);
+      return { ok: true, fromAddress: res.fromAddress, sentMailsJson };
+    } catch (e: any) {
+      return { ok: false, error: e?.message || "Erreur lors de l'envoi du message." };
+    }
   },
 
   async fetchSentMails(): Promise<NativeActionResult> {
-    if (!getNative()) {
-      return { ok: true, sentMailsJson: '[]' };
+    if (getNative()) {
+      return callNativeAsync<NativeActionResult>((n, id) => n.fetchSentMails(id));
     }
-    return callNativeAsync<NativeActionResult>((n, id) => n.fetchSentMails(id));
+    const cfg = readWebMailCfg();
+    if (!cfg) return { ok: true, sentMailsJson: '[]' };
+    try {
+      const res = await postJsonApi<any>('/api/mail', {
+        action: 'sent',
+        host: cfg.host,
+        port: cfg.port,
+        username: cfg.username,
+        password: cfg.password
+      });
+      if (!res?.ok) {
+        return {
+          ok: false,
+          sentMailsJson: localStorage.getItem(DEV_KEYS.SENT_MAILS_JSON) || '[]',
+          error: res?.error
+        };
+      }
+      const sentMailsJson = JSON.stringify(Array.isArray(res.messages) ? res.messages : []);
+      localStorage.setItem(DEV_KEYS.SENT_MAILS_JSON, sentMailsJson);
+      return { ok: true, sentMailsJson };
+    } catch (e: any) {
+      return { ok: false, sentMailsJson: '[]', error: e?.message };
+    }
   },
 
   async fetchOlderMails(oldestUid: number): Promise<NativeActionResult> {
-    if (!getNative()) {
-      return { ok: true, mailsJson: '[]', hasMore: false };
+    if (getNative()) {
+      return callNativeAsync<NativeActionResult>(
+        (n, id) => n.fetchOlderMails(id, oldestUid),
+        45000
+      );
     }
-    return callNativeAsync<NativeActionResult>(
-      (n, id) => n.fetchOlderMails(id, oldestUid),
-      45000
-    );
+    const cfg = readWebMailCfg();
+    if (!cfg) return { ok: true, mailsJson: '[]', hasMore: false };
+    try {
+      const res = await postJsonApi<any>('/api/mail', {
+        action: 'older',
+        host: cfg.host,
+        port: cfg.port,
+        username: cfg.username,
+        password: cfg.password,
+        oldestUid
+      });
+      if (!res?.ok) {
+        return { ok: false, hasMore: true, error: res?.error };
+      }
+      const ls = typeof localStorage !== 'undefined' ? localStorage : null;
+      let existing: any[] = [];
+      try {
+        existing = JSON.parse(ls?.getItem(DEV_KEYS.MAILS_JSON) || '[]');
+      } catch {
+        existing = [];
+      }
+      const byUid = new Map<number, any>();
+      for (const m of existing) if (m?.uid) byUid.set(Number(m.uid), m);
+      for (const m of Array.isArray(res.messages) ? res.messages : []) {
+        if (m?.uid && !byUid.has(Number(m.uid))) byUid.set(Number(m.uid), m);
+      }
+      const merged = [...byUid.values()].sort((a, b) => Number(b.uid) - Number(a.uid));
+      const mailsJson = JSON.stringify(merged);
+      ls?.setItem(DEV_KEYS.MAILS_JSON, mailsJson);
+      return { ok: true, mailsJson, hasMore: Boolean(res.hasMore) };
+    } catch (e: any) {
+      return { ok: false, hasMore: true, error: e?.message };
+    }
   },
 
   markMailsAsRead(uids: number[]): void {
+    if (uids.length === 0) return;
     const native = getNative();
-    if (native && typeof native.markMailsAsRead === 'function' && uids.length > 0) {
+    if (native && typeof native.markMailsAsRead === 'function') {
       try {
         native.markMailsAsRead(JSON.stringify(uids));
       } catch {
         // Non-blocking
       }
+      return;
+    }
+    const ls = typeof localStorage !== 'undefined' ? localStorage : null;
+    try {
+      const uidSet = new Set(uids);
+      const existing = JSON.parse(ls?.getItem(DEV_KEYS.MAILS_JSON) || '[]');
+      if (Array.isArray(existing)) {
+        const updated = existing.map((m: any) =>
+          uidSet.has(Number(m.uid)) ? { ...m, seen: true } : m
+        );
+        ls?.setItem(DEV_KEYS.MAILS_JSON, JSON.stringify(updated));
+      }
+    } catch {
+      // ignore
+    }
+    const cfg = readWebMailCfg();
+    if (cfg) {
+      postJsonApi('/api/mail', {
+        action: 'mark_read',
+        host: cfg.host,
+        port: cfg.port,
+        username: cfg.username,
+        password: cfg.password,
+        uids
+      }).catch(() => {});
     }
   },
 
@@ -349,17 +839,42 @@ export const nativeBridge = {
     teacherName: string,
     explicitResourceId = ''
   ): Promise<NativeActionResult> {
-    if (!getNative()) {
+    if (getNative()) {
+      return callNativeAsync<NativeActionResult>(
+        (n, id) => n.fetchTeacherSchedule(id, teacherName, explicitResourceId),
+        35000
+      );
+    }
+    try {
+      const setup = readWebSetup();
+      const mailCfg = readWebMailCfg();
+      const res = await postJsonApi<any>('/api/lyon1', {
+        action: 'teacher_schedule',
+        teacherName,
+        session: readWebCasSession(),
+        projectId: setup.projectId || '1',
+        resourceId: explicitResourceId || null,
+        username: mailCfg?.username || null,
+        password: mailCfg?.password || null
+      });
+      if (Array.isArray(res?.session) && typeof localStorage !== 'undefined') {
+        localStorage.setItem(DEV_KEYS.CAS_SESSION, JSON.stringify(res.session));
+      }
+      return {
+        ok: Boolean(res?.ok && res?.icsContent),
+        source: res?.source === 'ade' ? 'ade' : 'local',
+        resourceId: res?.resourceId || undefined,
+        projectId: res?.projectId || undefined,
+        icsContent: res?.icsContent || undefined,
+        hint: res?.hint || undefined
+      };
+    } catch (e: any) {
       return {
         ok: false,
         source: 'local',
-        hint: "La recherche ADE directe des enseignants s'exécute sur l'application Android."
+        hint: e?.message || 'Recherche ADE enseignant indisponible.'
       };
     }
-    return callNativeAsync<NativeActionResult>(
-      (n, id) => n.fetchTeacherSchedule(id, teacherName, explicitResourceId),
-      35000
-    );
   },
 
   haptic(kind: 'light' | 'medium' | 'selection' = 'light'): void {
@@ -372,9 +887,10 @@ export const nativeBridge = {
         // Fallback below
       }
     }
+    if (triggerIosWebHaptic()) return;
     if (typeof navigator !== 'undefined' && 'vibrate' in navigator) {
       try {
-        navigator.vibrate(kind === 'medium' ? 16 : 9);
+        navigator.vibrate(kind === 'medium' ? 18 : kind === 'selection' ? 8 : 11);
       } catch {
         // Ignore on unsupported devices
       }
@@ -386,13 +902,31 @@ export const nativeBridge = {
   },
 
   async sendTestNotification(): Promise<NativeActionResult> {
-    if (!getNative()) {
+    if (getNative()) {
+      return callNativeAsync<NativeActionResult>((n, id) => n.sendTestNotification(id), 15000);
+    }
+    if (typeof Notification === 'undefined') {
       return {
         ok: false,
-        error: "Les notifications natives Android se testent sur l'application mobile."
+        error: 'Sur iPhone, ajoute Douapp à l’écran d’accueil pour activer les notifications Web.'
       };
     }
-    return callNativeAsync<NativeActionResult>((n, id) => n.sendTestNotification(id), 15000);
+    try {
+      const perm =
+        Notification.permission === 'granted'
+          ? 'granted'
+          : await Notification.requestPermission();
+      if (perm !== 'granted') {
+        return { ok: false, error: 'Permission notifications refusée dans le navigateur.' };
+      }
+      new Notification('Notifications Douapp actives', {
+        body: 'Tu recevras tes alertes Douapp directement sur cet appareil.',
+        icon: '/icon-192.png'
+      });
+      return { ok: true, notificationsGranted: true };
+    } catch {
+      return { ok: false, error: 'Notifications Web non prises en charge dans ce mode.' };
+    }
   },
 
   async logoutAll(): Promise<NativeActionResult> {
@@ -401,6 +935,7 @@ export const nativeBridge = {
     }
     if (typeof localStorage !== 'undefined') {
       Object.values(DEV_KEYS).forEach((k) => localStorage.removeItem(k));
+      localStorage.removeItem('douapp_mail_read_uids');
     }
     return { ok: true, bootstrap: this.getBootstrapState() };
   },

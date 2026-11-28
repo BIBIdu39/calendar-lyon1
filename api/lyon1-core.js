@@ -1502,12 +1502,37 @@ export async function authenticateLyon1(username, password) {
     // Non-blocking
   }
 
-  // Query Tomuss via unlocked CAS TGC to discover exact display name, formation & student groups
+  // Query Tomuss via unlocked CAS TGC to discover exact display name, formation, student groups, HTML snapshot & RSS URL
   let tomussProfile = { displayName: null, formation: null, groups: [], ueCodes: [] };
+  let tomussHtml = null;
+  let tomussRssUrl = null;
+  let tomussRss = null;
   try {
     const tomussRes = await fetchWithRedirects(jar, TOMUSS_URL);
-    if (!tomussRes.url.includes('cas.univ-lyon1.fr')) {
-      tomussProfile = extractTomussProfile(tomussRes.text);
+    if (!tomussRes.url.includes('cas.univ-lyon1.fr') && tomussRes.text) {
+      tomussHtml = tomussRes.text;
+      tomussProfile = extractTomussProfile(tomussHtml);
+
+      const rssAbsMatch = tomussHtml.match(/https?:\/\/tomuss\.univ-lyon1\.fr\/[^\s"'<>]*rss[^\s"'<>]*/i);
+      const rssRelMatch = tomussHtml.match(/href=["']([^"']*\/rss[^"']*)["']/i);
+      const rawRss = rssAbsMatch
+        ? rssAbsMatch[0]
+        : rssRelMatch
+          ? new URL(rssRelMatch[1], tomussRes.url || TOMUSS_URL).toString()
+          : null;
+      if (rawRss) {
+        tomussRssUrl = rawRss.replace(/&amp;/g, '&').replace(/^http:\/\//i, 'https://');
+        try {
+          const rssRes = await fetchWithRedirects(jar, tomussRssUrl, {
+            headers: { Accept: 'application/rss+xml, application/xml, text/xml, */*' }
+          });
+          if (rssRes.text && /<(?:rss|feed|rdf:rdf)\b/i.test(rssRes.text)) {
+            tomussRss = rssRes.text;
+          }
+        } catch {
+          // Non-blocking
+        }
+      }
     }
   } catch {
     // Non-blocking
@@ -1517,6 +1542,55 @@ export async function authenticateLyon1(username, password) {
   let calendarUrl = adeHints.icsUrl;
   if (!calendarUrl && adeHints.resourceIds.length > 0) {
     calendarUrl = buildAdeIcsUrl(adeHints.resourceIds, adeHints.projectId);
+  }
+
+  // Fallback ADE group search if linkedResourceId was not exposed directly
+  if (!calendarUrl && detectedGroups.length > 0) {
+    const upperGroup = detectedGroups[0].toUpperCase();
+    const knownGroups = {
+      G1S1B: '47168,12102',
+      G1S1A: '12096'
+    };
+    if (knownGroups[upperGroup]) {
+      calendarUrl = buildAdeIcsUrl(knownGroups[upperGroup], adeHints.projectId || '1');
+    } else {
+      try {
+        const gwtSess = await gwtEstablishSession(jar, adeHints.projectId || '1', EDT_DIRECT_INDEX_URL);
+        if (gwtSess?.ok) {
+          const cfg = await getGwtConfig();
+          const searchStr = buildAdeSearchString(detectedGroups[0]);
+          const payload = [
+            '7', '0', '7',
+            EDT_GWT_BASE,
+            cfg.directPlanningStrong,
+            'com.adesoft.gwt.directplan.client.rpc.DirectPlanningServiceProxy',
+            'method12searchResource',
+            'J',
+            'java.lang.String/2004016611',
+            searchStr,
+            '1', '2', '3', '4', '2', '5', '6',
+            gwtSess.clientIdToken,
+            '7', ''
+          ].join('|');
+          const res = await callGwtRpc(jar, 'DirectPlanningServiceProxy', payload, gwtSess.targetPageUrl);
+          if (res.parsed) {
+            const cands = extractResourceCandidatesFromGwt(res.parsed, detectedGroups[0]);
+            for (const c of cands.slice(0, 4)) {
+              const candUrl = buildAdeIcsUrl(c.id, gwtSess.projectId || adeHints.projectId || '1');
+              const icsTest = await fetchWithRedirects(jar, candUrl, {
+                headers: { Accept: 'text/calendar, text/plain, */*' }
+              });
+              if (icsTest.text && icsTest.text.toUpperCase().includes('BEGIN:VEVENT')) {
+                calendarUrl = candUrl;
+                break;
+              }
+            }
+          }
+        }
+      } catch {
+        // Non-blocking
+      }
+    }
   }
 
   let icsContent = null;
@@ -1548,12 +1622,22 @@ export async function authenticateLyon1(username, password) {
     },
     calendarUrl,
     icsContent,
+    tomussHtml,
+    tomussRssUrl,
+    tomussRss,
     session: jar.toJSON()
   };
 }
 
-export async function fetchTeacherSchedule(teacherName, sessionData, projectId = '1', directResourceId = null) {
-  const jar = new CookieJar(sessionData || []);
+export async function fetchTeacherSchedule(
+  teacherName,
+  sessionData,
+  projectId = '1',
+  directResourceId = null,
+  username = null,
+  password = null
+) {
+  let jar = new CookieJar(sessionData || []);
   const safeProjectId = /^\d{1,6}$/.test(String(projectId || '1')) ? String(projectId || '1') : '1';
   const safeDirectId =
     directResourceId && /^[0-9,]{1,64}$/.test(String(directResourceId).trim())
@@ -1577,6 +1661,36 @@ export async function fetchTeacherSchedule(teacherName, sessionData, projectId =
           calendarUrl: url,
           icsContent: r.text
         };
+      }
+    } catch {
+      // Fall through
+    }
+  }
+
+  // If no CAS session yet (or empty) and credentials were supplied, re-establish CAS session in-RAM
+  if (jar.entries.length === 0 && username && password) {
+    try {
+      const loginUrl = `${CAS_LOGIN_URL}?service=${encodeURIComponent(EDT_DIRECT_INDEX_URL)}`;
+      const initPage = await fetchWithRedirects(jar, loginUrl);
+      const execution = extractHiddenInput(initPage.text, 'execution');
+      if (execution) {
+        const cleanUser = String(username).trim().replace(/@(?:etu\.)?univ-lyon1\.fr$/i, '');
+        const formBody = new URLSearchParams({
+          username: cleanUser,
+          password: String(password),
+          execution,
+          _eventId: 'submit',
+          geolocation: ''
+        }).toString();
+        await fetchWithRedirects(jar, initPage.url, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/x-www-form-urlencoded',
+            Origin: 'https://cas.univ-lyon1.fr',
+            Referer: initPage.url
+          },
+          body: formBody
+        });
       }
     } catch {
       // Fall through
@@ -1680,4 +1794,25 @@ export async function fetchAuthenticatedIcs(targetUrl, sessionData) {
     return { ok: true, icsContent: res.text };
   }
   return { ok: false, error: 'Le serveur universitaire n’a pas retourné un fichier iCalendar (.ics) valide.' };
+}
+
+export async function fetchLyon1Feed(targetUrl, sessionData) {
+  let safeUrl;
+  try {
+    safeUrl = validateExternalCalendarUrl(targetUrl, true);
+  } catch (err) {
+    return { ok: false, error: err?.message || 'URL refusée par la politique de sécurité.' };
+  }
+
+  const jar = new CookieJar(sessionData || []);
+  const res = await fetchWithRedirects(jar, safeUrl, {
+    headers: { Accept: 'text/calendar, application/rss+xml, application/xml, text/xml, text/plain, */*' }
+  });
+  if (!res || !res.text) {
+    return { ok: false, error: 'Le serveur Lyon 1 a renvoyé une réponse vide.' };
+  }
+  if (res.status === 401 || res.status === 403 || res.status === 404) {
+    return { ok: false, status: res.status, expired: true, error: `Flux Lyon 1 expiré ou inaccessible (HTTP ${res.status}).` };
+  }
+  return { ok: true, content: res.text };
 }

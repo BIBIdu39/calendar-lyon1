@@ -127,6 +127,7 @@
         } finally {
           isLocalRefreshing = false;
           showDoneFlash = true;
+          if (notesStore.hapticsEnabled) nativeBridge.haptic('light');
           doneTimer = setTimeout(() => {
             showDoneFlash = false;
           }, 520);

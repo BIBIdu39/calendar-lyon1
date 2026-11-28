@@ -9,6 +9,7 @@
   import { notesStore } from '$lib/notes/notesStore.svelte';
   import { mailStore } from '$lib/mail/mailStore.svelte';
   import { nativeBridge } from '$lib/native-bridge';
+  import { registerBackHandler, dispatchNativeBack } from '$lib/back-handler';
   import type { CourseEvent, CourseType, HomeworkItem, TeacherGradientId } from '$lib/types';
   import { checkGithubUpdate, type UpdateCheckResult } from '$lib/updater';
   import OnboardingPortal from '$lib/components/OnboardingPortal.svelte';
@@ -169,20 +170,14 @@
   let weekSwipeStartY = 0;
 
   function openTeacherWeekView(teacherName: string) {
-    triggerHaptic();
+    triggerHaptic('medium');
     calendarStore.selectedEvent = null;
     activeTeacherView = teacherName;
-    if (typeof window !== 'undefined') {
-      window.history.pushState({ teacherView: teacherName }, '');
-    }
   }
 
-  function closeTeacherWeekView(fromPopState = false) {
+  function closeTeacherWeekView() {
     if (!activeTeacherView) return;
     activeTeacherView = null;
-    if (!fromPopState && typeof window !== 'undefined' && window.history.state?.teacherView) {
-      window.history.back();
-    }
   }
 
   onMount(() => {
@@ -190,29 +185,27 @@
       currentTime = new Date();
     }, 60000);
 
-    // Throttled automatic update check (at most once per 24h)
-    checkGithubUpdate(calendarStore.appVersion, false).then((res) => {
-      if (res.status === 'apk-available') {
-        updateResult = res;
-      }
-    });
+    // Check GitHub APK update on Android only (silently, throttled 24h)
+    if (nativeBridge.isAndroid()) {
+      checkGithubUpdate(calendarStore.appVersion, false).then((res) => {
+        if (res.status === 'apk-available') {
+          updateResult = res;
+        }
+      });
+    }
 
-    const handlePopState = () => {
-      if (activeTeacherView) {
-        closeTeacherWeekView(true);
-      } else if (calendarStore.selectedEvent) {
-        calendarStore.selectedEvent = null;
-      } else if (showAddSheet) {
-        showAddSheet = false;
-      } else if (mailStore.selectedMessage) {
-        mailStore.selectedMessage = null;
+    // Root back handler (lowest priority: only fires when no modal/sub-view consumed Back)
+    const unregisterRootBack = registerBackHandler(10, () => {
+      if (mainTab !== 'agenda') {
+        mainTab = 'agenda';
+        return true;
       }
-    };
-    window.addEventListener('popstate', handlePopState);
+      return false;
+    });
 
     return () => {
       clearInterval(interval);
-      window.removeEventListener('popstate', handlePopState);
+      unregisterRootBack();
     };
   });
 
@@ -504,7 +497,7 @@
     const nearest = findNearestRoulettePill();
     if (nearest && nearest.key !== rouletteVisualActiveKey) {
       rouletteVisualActiveKey = nearest.key;
-      triggerHaptic();
+      triggerHaptic('selection');
       const matched = rouletteDays.find((d) => d.key === nearest.key);
       if (matched && !isSameDay(matched.date, currentDate)) {
         currentDate = matched.date;
@@ -796,11 +789,7 @@
       }
     }
     if (e.key === 'Escape') {
-      if (activeTeacherView) closeTeacherWeekView();
-      else {
-        calendarStore.selectedEvent = null;
-        showAddSheet = false;
-      }
+      dispatchNativeBack();
     }
   }
 
@@ -1622,14 +1611,19 @@
             </div>
             <div class="flex items-center justify-between">
               <span class="text-text-muted">Stockage des jetons</span>
-              <span class="font-bold">Android Keystore</span>
+              <span class="font-bold">
+                {nativeBridge.isAndroid() ? 'Android Keystore' : 'Stockage local (appareil)'}
+              </span>
             </div>
           </div>
 
           <div class="flex gap-2">
             <button
               type="button"
-              onclick={() => (showLoginModal = true)}
+              onclick={() => {
+                triggerHaptic();
+                showLoginModal = true;
+              }}
               class="flex-1 py-2.5 rounded-full bg-primary text-primary-fg text-xs font-bold active:scale-95 transition-transform"
             >
               Reconfigurer ADE / Tomuss
@@ -1637,6 +1631,7 @@
             <button
               type="button"
               onclick={() => {
+                triggerHaptic();
                 mainTab = 'notes';
                 openNotesSettingsSignal += 1;
               }}
@@ -1733,7 +1728,10 @@
           <div class="grid grid-cols-2 gap-2">
             <button
               type="button"
-              onclick={() => calendarStore.setTheme('light')}
+              onclick={() => {
+                triggerHaptic('selection');
+                calendarStore.setTheme('light');
+              }}
               class="py-2.5 rounded-2xl text-xs font-bold transition-all active:scale-95 {calendarStore.preferences.theme === 'light'
                 ? 'bg-primary text-primary-fg shadow-sm'
                 : 'bg-surface-elevated text-text-muted'}"
@@ -1742,7 +1740,10 @@
             </button>
             <button
               type="button"
-              onclick={() => calendarStore.setTheme('dark')}
+              onclick={() => {
+                triggerHaptic('selection');
+                calendarStore.setTheme('dark');
+              }}
               class="py-2.5 rounded-2xl text-xs font-bold transition-all active:scale-95 {calendarStore.preferences.theme === 'dark'
                 ? 'bg-primary text-primary-fg shadow-sm'
                 : 'bg-surface-elevated text-text-muted'}"
@@ -1760,7 +1761,10 @@
                 {@const isSelected = calendarStore.preferences.teacherGradient === gid}
                 <button
                   type="button"
-                  onclick={() => calendarStore.setTeacherGradient(gid as TeacherGradientId)}
+                  onclick={() => {
+                    triggerHaptic('selection');
+                    calendarStore.setTeacherGradient(gid as TeacherGradientId);
+                  }}
                   class="px-3 py-1.5 rounded-full text-[11px] font-bold inline-flex items-center gap-1.5 transition-all active:scale-95 {isSelected
                     ? 'bg-primary text-primary-fg shadow-sm'
                     : 'bg-surface-elevated text-text-muted border border-border'}"
@@ -1781,13 +1785,15 @@
           <div class="flex items-center justify-between gap-2">
             <div class="flex items-center gap-2">
               <Bell size={16} class="text-text-muted" />
-              <span class="text-xs font-bold uppercase tracking-wider text-text-muted">Notifications & Sync</span>
+              <span class="text-xs font-bold uppercase tracking-wider text-text-muted">
+                {nativeBridge.isAndroid() ? 'Notifications & Sync' : 'Notifications & Haptiques'}
+              </span>
             </div>
             {#if calendarStore.notificationsGranted}
               <span class="text-[10px] font-bold px-2.5 py-0.5 rounded-full bg-emerald-500/15 text-emerald-500">
                 Autorisées
               </span>
-            {:else}
+            {:else if nativeBridge.isAndroid()}
               <button
                 type="button"
                 onclick={() => {
@@ -1801,58 +1807,60 @@
             {/if}
           </div>
 
-          <div class="space-y-1.5">
-            <div class="text-[11px] font-semibold text-text-muted">
-              Fréquence de synchronisation (Agenda, Notes & Mails)
-            </div>
-            <div class="grid grid-cols-4 gap-1.5">
-              {#each [15, 30, 45, 60] as mins}
-                <button
-                  type="button"
-                  onclick={() => {
-                    triggerHaptic('selection');
-                    calendarStore.updateSyncSettings(mins, calendarStore.quietHoursEnabled);
-                  }}
-                  class="py-2 rounded-2xl text-xs font-bold transition-all active:scale-95 {calendarStore.syncIntervalMinutes === mins
-                    ? 'bg-primary text-primary-fg shadow-sm'
-                    : 'bg-surface-elevated text-text-muted border border-border'}"
-                >
-                  {mins === 60 ? '1h' : `${mins} min`}
-                </button>
-              {/each}
-            </div>
-          </div>
-
-          <div class="flex items-center justify-between gap-3 pt-1 border-t border-border-subtle">
-            <div class="min-w-0">
-              <div class="text-xs font-semibold">Pause nuit (22h–07h)</div>
-              <div class="text-[10.5px] text-text-muted">
-                Met en pause la sync en arrière-plan la nuit
+          {#if nativeBridge.isAndroid()}
+            <div class="space-y-1.5">
+              <div class="text-[11px] font-semibold text-text-muted">
+                Fréquence de synchronisation (Agenda, Notes & Mails)
+              </div>
+              <div class="grid grid-cols-4 gap-1.5">
+                {#each [15, 30, 45, 60] as mins}
+                  <button
+                    type="button"
+                    onclick={() => {
+                      triggerHaptic('selection');
+                      calendarStore.updateSyncSettings(mins, calendarStore.quietHoursEnabled);
+                    }}
+                    class="py-2 rounded-2xl text-xs font-bold transition-all active:scale-95 {calendarStore.syncIntervalMinutes === mins
+                      ? 'bg-primary text-primary-fg shadow-sm'
+                      : 'bg-surface-elevated text-text-muted border border-border'}"
+                  >
+                    {mins === 60 ? '1h' : `${mins} min`}
+                  </button>
+                {/each}
               </div>
             </div>
-            <button
-              type="button"
-              role="switch"
-              aria-checked={calendarStore.quietHoursEnabled}
-              aria-label="Activer la pause nuit"
-              onclick={() => {
-                triggerHaptic('selection');
-                calendarStore.updateSyncSettings(
-                  calendarStore.syncIntervalMinutes,
-                  !calendarStore.quietHoursEnabled
-                );
-              }}
-              class="w-11 h-6 rounded-full transition-colors relative shrink-0 {calendarStore.quietHoursEnabled
-                ? 'bg-primary'
-                : 'bg-surface-elevated border border-border'}"
-            >
-              <span
-                class="block w-4 h-4 rounded-full transition-transform absolute top-1 left-1 {calendarStore.quietHoursEnabled
-                  ? 'translate-x-5 bg-primary-fg'
-                  : 'translate-x-0 bg-text-muted'}"
-              ></span>
-            </button>
-          </div>
+
+            <div class="flex items-center justify-between gap-3 pt-1 border-t border-border-subtle">
+              <div class="min-w-0">
+                <div class="text-xs font-semibold">Pause nuit (22h–07h)</div>
+                <div class="text-[10.5px] text-text-muted">
+                  Met en pause la sync en arrière-plan la nuit
+                </div>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={calendarStore.quietHoursEnabled}
+                aria-label="Activer la pause nuit"
+                onclick={() => {
+                  triggerHaptic('selection');
+                  calendarStore.updateSyncSettings(
+                    calendarStore.syncIntervalMinutes,
+                    !calendarStore.quietHoursEnabled
+                  );
+                }}
+                class="w-11 h-6 rounded-full transition-colors relative shrink-0 {calendarStore.quietHoursEnabled
+                  ? 'bg-primary'
+                  : 'bg-surface-elevated border border-border'}"
+              >
+                <span
+                  class="block w-4 h-4 rounded-full transition-transform absolute top-1 left-1 {calendarStore.quietHoursEnabled
+                    ? 'translate-x-5 bg-primary-fg'
+                    : 'translate-x-0 bg-text-muted'}"
+                ></span>
+              </button>
+            </div>
+          {/if}
 
           <div class="flex items-center justify-between gap-3 pt-1 border-t border-border-subtle">
             <div class="flex items-center gap-2 min-w-0">
@@ -1985,97 +1993,113 @@
           </div>
         {/if}
 
-        <!-- Mises à jour GitHub Releases -->
-        <div class="rounded-[24px] bg-surface border border-border p-4 space-y-3 shadow-sm">
-          <div class="flex items-center justify-between gap-2">
-            <div class="min-w-0">
-              <div class="flex items-center gap-2">
-                <span class="text-xs font-bold">Douapp v{calendarStore.appVersion}</span>
-                {#if updateResult?.status === 'up-to-date'}
-                  <span class="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-500">
-                    À jour
-                  </span>
-                {:else if updateResult?.status === 'apk-available'}
-                  <span class="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-500">
-                    v{updateResult.latestVersion} disponible
-                  </span>
-                {/if}
+        <!-- Mises à jour GitHub Releases (Android) / Astuce installation iPhone PWA (Web) -->
+        {#if nativeBridge.isAndroid()}
+          <div class="rounded-[24px] bg-surface border border-border p-4 space-y-3 shadow-sm">
+            <div class="flex items-center justify-between gap-2">
+              <div class="min-w-0">
+                <div class="flex items-center gap-2">
+                  <span class="text-xs font-bold">Douapp v{calendarStore.appVersion}</span>
+                  {#if updateResult?.status === 'up-to-date'}
+                    <span class="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-500">
+                      À jour
+                    </span>
+                  {:else if updateResult?.status === 'apk-available'}
+                    <span class="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-500">
+                      v{updateResult.latestVersion} disponible
+                    </span>
+                  {/if}
+                </div>
+                <div class="text-[11px] mt-0.5 leading-relaxed {updateResult?.status === 'error'
+                  ? 'text-rose-500'
+                  : 'text-text-muted'}">
+                  {updateResult?.message || 'Vérification automatique des nouvelles versions.'}
+                </div>
               </div>
-              <div class="text-[11px] mt-0.5 leading-relaxed {updateResult?.status === 'error'
-                ? 'text-rose-500'
-                : 'text-text-muted'}">
-                {updateResult?.message || 'Vérification automatique des nouvelles versions.'}
-              </div>
+
+              {#if updateResult?.status !== 'apk-available'}
+                <button
+                  type="button"
+                  onclick={checkForUpdateManual}
+                  disabled={isCheckingUpdate}
+                  class="px-3.5 py-2 rounded-full bg-surface-elevated border border-border text-xs font-semibold active:scale-95 disabled:opacity-50 shrink-0"
+                >
+                  {isCheckingUpdate ? 'Recherche…' : 'Vérifier'}
+                </button>
+              {/if}
             </div>
 
-            {#if updateResult?.status !== 'apk-available'}
-              <button
-                type="button"
-                onclick={checkForUpdateManual}
-                disabled={isCheckingUpdate}
-                class="px-3.5 py-2 rounded-full bg-surface-elevated border border-border text-xs font-semibold active:scale-95 disabled:opacity-50 shrink-0"
-              >
-                {isCheckingUpdate ? 'Recherche…' : 'Vérifier'}
-              </button>
-            {/if}
-          </div>
+            {#if updateResult?.status === 'apk-available' && updateResult.downloadUrl}
+              <div class="space-y-2">
+                <button
+                  type="button"
+                  onclick={installAvailableUpdate}
+                  disabled={isDownloadingUpdate}
+                  class="w-full py-3 rounded-full bg-primary text-primary-fg text-xs font-bold flex items-center justify-center gap-2 active:scale-[0.98] transition-transform shadow-sm disabled:opacity-75"
+                >
+                  <Download size={14} />
+                  {#if isDownloadingUpdate}
+                    <span>Téléchargement… {downloadProgress > 0 ? `${downloadProgress}%` : ''}</span>
+                  {:else}
+                    <span>Télécharger et installer v{updateResult.latestVersion}</span>
+                  {/if}
+                </button>
 
-          {#if updateResult?.status === 'apk-available' && updateResult.downloadUrl}
-            <div class="space-y-2">
-              <button
-                type="button"
-                onclick={installAvailableUpdate}
-                disabled={isDownloadingUpdate}
-                class="w-full py-3 rounded-full bg-primary text-primary-fg text-xs font-bold flex items-center justify-center gap-2 active:scale-[0.98] transition-transform shadow-sm disabled:opacity-75"
-              >
-                <Download size={14} />
                 {#if isDownloadingUpdate}
-                  <span>Téléchargement… {downloadProgress > 0 ? `${downloadProgress}%` : ''}</span>
-                {:else}
-                  <span>Télécharger et installer v{updateResult.latestVersion}</span>
+                  <div class="w-full h-1.5 rounded-full bg-surface-elevated overflow-hidden">
+                    <div
+                      class="h-full rounded-full bg-primary transition-all duration-150"
+                      style="width: {Math.max(6, downloadProgress)}%;"
+                    ></div>
+                  </div>
                 {/if}
-              </button>
 
-              {#if isDownloadingUpdate}
-                <div class="w-full h-1.5 rounded-full bg-surface-elevated overflow-hidden">
-                  <div
-                    class="h-full rounded-full bg-primary transition-all duration-150"
-                    style="width: {Math.max(6, downloadProgress)}%;"
-                  ></div>
-                </div>
-              {/if}
+                {#if updateInstallFeedback}
+                  <div class="text-[11px] text-text-muted text-center leading-snug">
+                    {updateInstallFeedback}
+                  </div>
+                {/if}
+              </div>
+            {/if}
 
-              {#if updateInstallFeedback}
-                <div class="text-[11px] text-text-muted text-center leading-snug">
-                  {updateInstallFeedback}
-                </div>
-              {/if}
-            </div>
-          {/if}
-
-          <div class="flex items-center justify-between gap-2 pt-1 border-t border-border-subtle">
-            <button
-              type="button"
-              onclick={() =>
-                nativeBridge.openExternalReleaseUrl(
-                  updateResult?.releasesUrl || 'https://github.com/BIBIdu39/calendar-lyon1/releases'
-                )}
-              class="text-[11px] font-semibold text-text-muted underline hover:text-text"
-            >
-              Voir les versions sur GitHub
-            </button>
-            {#if updateResult?.status === 'apk-available'}
+            <div class="flex items-center justify-between gap-2 pt-1 border-t border-border-subtle">
               <button
                 type="button"
-                onclick={checkForUpdateManual}
-                disabled={isCheckingUpdate || isDownloadingUpdate}
-                class="text-[11px] font-semibold text-text-muted underline disabled:opacity-50"
+                onclick={() => {
+                  triggerHaptic();
+                  nativeBridge.openExternalReleaseUrl(
+                    updateResult?.releasesUrl || 'https://github.com/BIBIdu39/calendar-lyon1/releases'
+                  );
+                }}
+                class="text-[11px] font-semibold text-text-muted underline hover:text-text"
               >
-                Re-vérifier
+                Voir les versions sur GitHub
               </button>
-            {/if}
+              {#if updateResult?.status === 'apk-available'}
+                <button
+                  type="button"
+                  onclick={checkForUpdateManual}
+                  disabled={isCheckingUpdate || isDownloadingUpdate}
+                  class="text-[11px] font-semibold text-text-muted underline disabled:opacity-50"
+                >
+                  Re-vérifier
+                </button>
+              {/if}
+            </div>
           </div>
-        </div>
+        {:else}
+          <div class="rounded-[24px] bg-surface border border-border p-4 space-y-2 shadow-sm">
+            <div class="flex items-center justify-between gap-2">
+              <span class="text-xs font-bold">Douapp Web / iPhone v{calendarStore.appVersion}</span>
+              <span class="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-500">
+                Toujours à jour
+              </span>
+            </div>
+            <p class="text-[11px] text-text-muted leading-relaxed">
+              Sur iPhone (Safari), appuie sur le bouton <strong>Partager</strong> puis <strong>« Sur l’écran d’accueil »</strong> pour installer Douapp en plein écran comme une application native.
+            </p>
+          </div>
+        {/if}
 
         <!-- À propos & Mentions légales -->
         <div class="rounded-[24px] bg-surface border border-border p-4 space-y-2 shadow-sm">
@@ -2085,10 +2109,14 @@
           </div>
           <div class="text-[11px] text-text-muted space-y-1 leading-relaxed">
             <p>Application étudiante non officielle, non affiliée à l’Université Lyon 1.</p>
-            <p>100 % locale et open-source : vos données ne quittent jamais votre téléphone.</p>
+            <p>Open-source et respectueuse de ta vie privée : aucun mot de passe n'est stocké sur un serveur tiers.</p>
             <p>Seul l’emploi du temps officiel sur ADE fait foi.</p>
             <p class="pt-1 font-mono text-[10px] text-text-faint">
-              Licence MIT · Sync fond toutes les {calendarStore.syncIntervalMinutes} min{calendarStore.quietHoursEnabled ? ' (pause 22h–07h)' : ''}
+              {#if nativeBridge.isAndroid()}
+                Licence MIT · Sync fond toutes les {calendarStore.syncIntervalMinutes} min{calendarStore.quietHoursEnabled ? ' (pause 22h–07h)' : ''}
+              {:else}
+                Licence MIT · Compatible iPhone (Safari PWA) & Web
+              {/if}
             </p>
           </div>
         </div>
@@ -2098,7 +2126,10 @@
           {#if !confirmLogoutAll}
             <button
               type="button"
-              onclick={() => (confirmLogoutAll = true)}
+              onclick={() => {
+                triggerHaptic('medium');
+                confirmLogoutAll = true;
+              }}
               class="w-full py-3 rounded-full bg-rose-500/12 text-rose-500 text-xs font-bold flex items-center justify-center gap-2 active:scale-95"
             >
               <LogOut size={14} />
@@ -2106,12 +2137,15 @@
             </button>
           {:else}
             <div class="text-xs text-text-muted text-center">
-              Purger immédiatement Android Keystore, cookies WebView et caches locaux ?
+              {nativeBridge.isAndroid()
+                ? 'Purger immédiatement Android Keystore, cookies WebView et caches locaux ?'
+                : 'Effacer immédiatement toutes tes données locales sur cet appareil ?'}
             </div>
             <div class="flex gap-2">
               <button
                 type="button"
                 onclick={async () => {
+                  triggerHaptic('medium');
                   confirmLogoutAll = false;
                   await calendarStore.logoutAll();
                 }}
@@ -2121,7 +2155,10 @@
               </button>
               <button
                 type="button"
-                onclick={() => (confirmLogoutAll = false)}
+                onclick={() => {
+                  triggerHaptic('selection');
+                  confirmLogoutAll = false;
+                }}
                 class="px-4 py-2.5 rounded-full bg-surface-elevated text-text-muted text-xs font-semibold"
               >
                 Annuler
@@ -2131,7 +2168,7 @@
         </div>
 
         <!-- Safe bottom spacer so the floating dock never overlaps the last card -->
-        <div class="h-10 shrink-0" aria-hidden="true"></div>
+        <div class="h-12 shrink-0" aria-hidden="true"></div>
       </div>
       </section>
     </div>
@@ -2142,7 +2179,8 @@
     <button
       type="button"
       onclick={resetToday}
-      class="fixed bottom-[82px] left-1/2 -translate-x-1/2 px-4 py-1.5 rounded-full bg-primary text-primary-fg text-xs font-bold flex items-center gap-1.5 shadow-xl active:scale-95 transition-all z-30"
+      style="bottom: calc(82px + env(safe-area-inset-bottom, 0px));"
+      class="fixed left-1/2 -translate-x-1/2 px-4 py-1.5 rounded-full bg-primary text-primary-fg text-xs font-bold flex items-center gap-1.5 shadow-xl active:scale-95 transition-all z-30"
     >
       <span>↩</span>
       <span>Aujourd’hui</span>
@@ -2157,8 +2195,8 @@
     ontouchmove={handleDockTouchMove}
     ontouchend={handleDockTouchEnd}
     ontouchcancel={handleDockTouchEnd}
-    style="background-color: var(--dock); touch-action: pan-y;"
-    class="fixed bottom-3 left-4 right-4 sm:left-1/2 sm:-translate-x-1/2 sm:w-[380px] h-14 rounded-full p-1.5 grid grid-cols-4 items-center shadow-2xl backdrop-blur-xl border border-white/10 z-30 select-none"
+    style="background-color: var(--dock); touch-action: pan-y; bottom: calc(12px + env(safe-area-inset-bottom, 0px));"
+    class="fixed left-4 right-4 sm:left-1/2 sm:-translate-x-1/2 sm:w-[380px] h-14 rounded-full p-1.5 grid grid-cols-4 items-center shadow-2xl backdrop-blur-xl border border-white/10 z-30 select-none"
   >
     <!-- Single Smooth Sliding Active White Pill -->
     <div
@@ -2264,7 +2302,7 @@
     <TeacherWeekView
       teacherName={activeTeacherView}
       initialDate={currentDate}
-      onBack={() => closeTeacherWeekView(false)}
+      onBack={closeTeacherWeekView}
     />
   {/if}
 </div>

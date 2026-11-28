@@ -1,5 +1,9 @@
 <script lang="ts">
   import { calendarStore } from '$lib/store.svelte';
+  import { notesStore } from '$lib/notes/notesStore.svelte';
+  import { nativeBridge } from '$lib/native-bridge';
+  import { registerBackHandler } from '$lib/back-handler';
+  import { onMount } from 'svelte';
   import { validateLyon1FeedUrl } from '$lib/domain-policy';
   import {
     ShieldCheck,
@@ -13,7 +17,9 @@
     Sparkles,
     X,
     FileUp,
-    Mail
+    Mail,
+    Eye,
+    EyeOff
   } from 'lucide-svelte';
 
   let {
@@ -24,8 +30,12 @@
     onDone?: () => void;
   } = $props();
 
-  let mode = $state<'choose' | 'cas_loading' | 'manual' | 'success'>('choose');
+  let isNativeAndroid = $derived(nativeBridge.isAndroid());
+  let mode = $state<'choose' | 'web_cas' | 'cas_loading' | 'manual' | 'success'>('choose');
   let enableMailInCas = $state(true);
+  let webUsername = $state('');
+  let webPassword = $state('');
+  let showWebPassword = $state(false);
   let manualStep = $state<1 | 2 | 3>(1);
   let adeUrlInput = $state('');
   let tomussRssInput = $state('');
@@ -42,8 +52,41 @@
     message: string;
   } | null>(null);
 
+  function haptic(kind: 'light' | 'medium' | 'selection' = 'light') {
+    if (notesStore.hapticsEnabled) nativeBridge.haptic(kind);
+  }
+
+  onMount(() => {
+    return registerBackHandler(90, () => {
+      if (mode === 'web_cas') {
+        errorMsg = null;
+        mode = 'choose';
+        return true;
+      }
+      if (mode === 'manual') {
+        errorMsg = null;
+        if (manualStep > 1) {
+          manualStep = (manualStep - 1) as 1 | 2;
+        } else {
+          mode = 'choose';
+        }
+        return true;
+      }
+      if (closable) {
+        onDone?.();
+        return true;
+      }
+      return false;
+    });
+  });
+
   async function launchOneClickCas() {
+    haptic('medium');
     errorMsg = null;
+    if (!isNativeAndroid) {
+      mode = 'web_cas';
+      return;
+    }
     mode = 'cas_loading';
     const res = await calendarStore.setupViaDisposableCas(enableMailInCas);
     if (!res.ok) {
@@ -62,6 +105,40 @@
       mailConnected: Boolean(res.mailConnected),
       mailError: res.mailError,
       message: 'Cookies CAS supprimés immédiatement après récupération.'
+    };
+    mode = 'success';
+  }
+
+  async function submitWebCasLogin(e: Event) {
+    e.preventDefault();
+    haptic('medium');
+    errorMsg = null;
+    if (!webUsername.trim() || !webPassword) {
+      errorMsg = 'Renseigne ton identifiant et ton mot de passe Lyon 1.';
+      return;
+    }
+    mode = 'cas_loading';
+    const res = await calendarStore.setupViaWebCas(
+      webUsername.trim(),
+      webPassword,
+      enableMailInCas
+    );
+    webPassword = '';
+    if (!res.ok) {
+      mode = 'web_cas';
+      errorMsg = res.error || 'Connexion CAS refusée.';
+      return;
+    }
+    statusSummary = {
+      hasAde: Boolean(res.hasAde),
+      adeEventsCount: res.adeEventsCount || 0,
+      adeDiagnostic: res.adeDiagnostic,
+      detectedGroup: res.detectedGroup || calendarStore.preferences.lyon1?.group,
+      detectedFormation: res.detectedFormation || calendarStore.preferences.lyon1?.formation,
+      hasTomuss: Boolean(res.hasTomussRss || res.hasTomussSnapshot),
+      mailConnected: Boolean(res.mailConnected),
+      mailError: res.mailError,
+      message: 'Agenda, notes et messagerie synchronisés sur cet appareil.'
     };
     mode = 'success';
   }
@@ -245,6 +322,100 @@
         </div>
       </div>
 
+    {:else if mode === 'web_cas'}
+      <form
+        onsubmit={submitWebCasLogin}
+        class="bg-surface border border-border rounded-[28px] p-5 shadow-sm space-y-3.5"
+      >
+        <div class="flex items-center justify-between">
+          <button
+            type="button"
+            onclick={() => {
+              haptic();
+              errorMsg = null;
+              mode = 'choose';
+            }}
+            class="inline-flex items-center gap-1 text-xs font-semibold text-text-muted hover:text-text"
+          >
+            <ArrowLeft size={14} />
+            <span>Retour</span>
+          </button>
+          <span class="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-surface-elevated text-text-muted">
+            CAS Lyon 1
+          </span>
+        </div>
+
+        <div>
+          <h2 class="text-sm font-bold">Connexion étudiante Lyon 1</h2>
+          <p class="text-[11px] text-text-muted mt-0.5 leading-relaxed">
+            Tes identifiants SESAME sont transmis directement en HTTPS à <span class="font-mono">cas.univ-lyon1.fr</span> et ne sont jamais conservés sur un serveur.
+          </p>
+        </div>
+
+        <div class="space-y-2.5">
+          <input
+            type="text"
+            bind:value={webUsername}
+            required
+            autocapitalize="none"
+            autocomplete="username"
+            spellcheck="false"
+            placeholder="Identifiant SESAME (ex: p2401234)"
+            class="w-full px-3.5 py-2.5 rounded-2xl bg-surface-elevated border border-border text-sm font-medium outline-none focus:border-text/40"
+          />
+          <div class="relative">
+            <input
+              type={showWebPassword ? 'text' : 'password'}
+              bind:value={webPassword}
+              required
+              autocomplete="current-password"
+              placeholder="Mot de passe Lyon 1"
+              class="w-full px-3.5 py-2.5 pr-10 rounded-2xl bg-surface-elevated border border-border text-sm font-medium outline-none focus:border-text/40"
+            />
+            <button
+              type="button"
+              onclick={() => {
+                haptic('selection');
+                showWebPassword = !showWebPassword;
+              }}
+              aria-label="Afficher le mot de passe"
+              class="absolute right-3 top-1/2 -translate-y-1/2 text-text-muted"
+            >
+              {#if showWebPassword}
+                <EyeOff size={16} />
+              {:else}
+                <Eye size={16} />
+              {/if}
+            </button>
+          </div>
+        </div>
+
+        <label class="flex items-start gap-2.5 p-3 rounded-2xl bg-surface-elevated border border-border cursor-pointer">
+          <input
+            type="checkbox"
+            bind:checked={enableMailInCas}
+            class="mt-0.5 accent-black dark:accent-white"
+          />
+          <div class="min-w-0">
+            <div class="text-xs font-bold flex items-center gap-1.5">
+              <Mail size={12} class="text-text-muted shrink-0" />
+              <span>Activer aussi la messagerie Lyon 1</span>
+            </div>
+            <p class="text-[10px] text-text-muted mt-0.5 leading-snug">
+              Accès direct à ta boîte mail et à l'envoi depuis iPhone / navigateur.
+            </p>
+          </div>
+        </label>
+
+        <button
+          type="submit"
+          class="w-full py-3.5 rounded-full bg-primary text-primary-fg text-sm font-bold flex items-center justify-center gap-2 active:scale-[0.98] transition-transform shadow-md"
+        >
+          <span>Se connecter</span>
+          <ArrowRight size={16} />
+        </button>
+      </form>
+
     {:else if mode === 'cas_loading'}
       <div class="bg-surface border border-border rounded-[28px] p-7 text-center space-y-4 shadow-sm">
         <div class="w-12 h-12 rounded-full bg-surface-elevated mx-auto flex items-center justify-center">
@@ -253,7 +424,9 @@
         <div>
           <div class="text-sm font-bold">Configuration en cours…</div>
           <p class="text-xs text-text-muted mt-1">
-            Chiffrement Android Keystore et synchronisation initiale.
+            {isNativeAndroid
+              ? 'Chiffrement Android Keystore et synchronisation initiale.'
+              : 'Récupération de ton agenda ADE, de tes notes Tomuss et de tes mails…'}
           </p>
         </div>
       </div>
