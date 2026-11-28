@@ -1024,11 +1024,13 @@
               <span class="text-xs font-bold uppercase tracking-wider text-text-muted">Agenda & Notes</span>
             </div>
             <span class="text-[10px] font-bold px-2.5 py-0.5 rounded-full bg-surface-elevated text-text-muted">
-              {profile?.authMode === 'cas_disposable'
-                ? 'CAS jetable'
-                : profile?.authMode === 'manual'
-                  ? 'Liens manuels'
-                  : 'Non configuré'}
+              {profile?.authMode === 'cas_direct'
+                ? 'CAS Lyon 1'
+                : profile?.authMode === 'cas_disposable'
+                  ? 'CAS Web'
+                  : profile?.authMode === 'manual'
+                    ? 'Liens manuels'
+                    : 'Non configuré'}
             </span>
           </div>
 

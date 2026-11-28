@@ -390,6 +390,51 @@ export function createCalendarStore() {
     }
   }
 
+  async function loginDirectCas(
+    username: string,
+    password: string,
+    enableMail = true
+  ): Promise<{
+    ok: boolean;
+    error?: string;
+    hasAde?: boolean;
+    adeEventsCount?: number;
+    adeDiagnostic?: string;
+    detectedGroup?: string;
+    detectedFormation?: string;
+    hasTomussRss?: boolean;
+    hasTomussSnapshot?: boolean;
+    mailConnected?: boolean;
+    mailError?: string;
+  }> {
+    error = null;
+    try {
+      const res = await nativeBridge.loginDirectCas(username.trim(), password, enableMail);
+      if (res.bootstrap) {
+        applyBootstrap(res.bootstrap);
+        await savePreferences();
+      }
+      return {
+        ok: Boolean(res.ok),
+        error: res.error,
+        hasAde: res.hasAde,
+        adeEventsCount: res.adeEventsCount,
+        adeDiagnostic: res.adeDiagnostic,
+        detectedGroup: res.detectedGroup,
+        detectedFormation: res.detectedFormation,
+        hasTomussRss: res.hasTomussRss,
+        hasTomussSnapshot: res.hasTomussSnapshot,
+        mailConnected: res.mailConnected,
+        mailError: res.mailError
+      };
+    } catch (e: any) {
+      return {
+        ok: false,
+        error: e?.message || 'Erreur lors de la connexion directe CAS Lyon 1.'
+      };
+    }
+  }
+
   async function setupViaDisposableCas(enableMail = true): Promise<{
     ok: boolean;
     error?: string;
@@ -644,6 +689,7 @@ export function createCalendarStore() {
     loadPreferences,
     savePreferences,
     syncEvents,
+    loginDirectCas,
     setupViaDisposableCas,
     setupManualLinks,
     logoutAll,

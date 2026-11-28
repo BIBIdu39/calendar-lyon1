@@ -43,7 +43,7 @@ export interface AdeCandidate {
 
 export interface Lyon1Profile {
   connected: boolean;
-  authMode: 'cas_disposable' | 'manual' | 'none';
+  authMode: 'cas_direct' | 'cas_disposable' | 'manual' | 'none';
   displayName?: string;
   formation?: string;
   group?: string;

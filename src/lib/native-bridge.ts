@@ -2,7 +2,7 @@ export interface NativeBootstrapState {
   isAndroidNative: boolean;
   appVersion: string;
   setupComplete: boolean;
-  authMode: 'cas_disposable' | 'manual' | '';
+  authMode: 'cas_direct' | 'cas_disposable' | 'manual' | '';
   hasAdeUrl: boolean;
   hasTomussRssUrl: boolean;
   adeExpired: boolean;
@@ -61,6 +61,7 @@ export interface GithubCheckNativeResult {
 interface LaDouappAndroidInterface {
   getBootstrapState(): string;
   startCasSetup(reqId: string, enableMail: boolean): void;
+  loginDirectCas(reqId: string, username: string, password: string, enableMail: boolean): void;
   saveManualConfig(reqId: string, adeUrl: string, tomussRssUrl: string): void;
   syncAll(reqId: string, force: boolean): void;
   syncService(reqId: string, service: string): void;
@@ -202,6 +203,23 @@ export const nativeBridge = {
       };
     }
     return callNativeAsync<NativeActionResult>((n, id) => n.startCasSetup(id, enableMail), 300000);
+  },
+
+  async loginDirectCas(
+    username: string,
+    password: string,
+    enableMail = true
+  ): Promise<NativeActionResult> {
+    if (!getNative()) {
+      return {
+        ok: false,
+        error: "La connexion directe CAS s'exécute uniquement dans l'application Android LaDouapp."
+      };
+    }
+    return callNativeAsync<NativeActionResult>(
+      (n, id) => n.loginDirectCas(id, username, password, enableMail),
+      120000
+    );
   },
 
   async saveManualConfig(adeUrl: string, tomussRssUrl: string): Promise<NativeActionResult> {
