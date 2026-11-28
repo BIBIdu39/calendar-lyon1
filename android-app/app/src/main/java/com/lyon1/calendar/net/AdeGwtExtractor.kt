@@ -415,7 +415,7 @@ object AdeGwtExtractor {
                                         ).containsMatchIn(colTitle) ||
                                         Regex("group|groupe", RegexOption.IGNORE_CASE).containsMatchIn(colId)
                                     )
-                                if (!isGroupCol || cIdx >= line.length()) continue
+                                if (isGradeType || cIdx >= line.length()) continue
 
                                 val cell = line.opt(cIdx)
                                 val rawVal = if (cell is JSONArray) {
@@ -437,12 +437,18 @@ object AdeGwtExtractor {
                                     "NON", "OUI", "PRESENT", "ABSENT", "DISP",
                                     "VAL", "DEF", "ADM", "AJ", "TRUE", "FALSE"
                                 )
+                                val strictGroupRe = Regex(
+                                    "^(?:G\\d+S\\d+[A-Z]?|S[1-6][- _]?G\\d+[A-Z]?|(?:RA|AGED|DACS)[1-4][A-Z]?)$",
+                                    RegexOption.IGNORE_CASE
+                                )
                                 for (part in cleanVal.split(Regex("[,;/]"))) {
                                     val token = part.trim()
                                     if (token.length !in 2..20) continue
                                     if (Regex("^\\d+(?:[.,]\\d+)?(?:\\s*/\\s*\\d+)?$").matches(token)) continue
                                     if (token.uppercase(Locale.US) in ignoredStatus) continue
-                                    val weight = groupSpecificityRank(token) * 10
+                                    val isStrictGroupToken = strictGroupRe.matches(token)
+                                    if (!isGroupCol && !isStrictGroupToken) continue
+                                    val weight = groupSpecificityRank(token) * (if (isStrictGroupToken) 15 else 10)
                                     structuredGroupCounts[token] = (structuredGroupCounts[token] ?: 0) + weight
                                 }
                             }
@@ -499,13 +505,28 @@ object AdeGwtExtractor {
         val isAlternance = Regex("""\b(ALT|ALTERNANCE|ALTERNANT|APPRENTISSAGE|APPRENTI|CONTRAT\s*PRO|FA)\b""")
             .containsMatchIn(altText)
 
-        val semMatch = Regex("""\b[RS]([1-6])\.\d{2}""").find(gradesText)
-            ?: Regex("""SEMESTRE\s*([1-6])\b""").find(gradesText)
-            ?: Regex("""\bS([1-6])\b""").find(gradesText)
-            ?: Regex("""SEMESTRE\s*([1-6])\b""").find(semAllText)
-            ?: Regex("""\bS([1-6])\b""").find(semAllText)
-            ?: Regex("""G\d+S([1-6])""").find(sortedGroups.joinToString(" ").uppercase(Locale.US))
-        val semesterHint = semMatch?.groupValues?.getOrNull(1)?.let { "S$it" }
+        val semVotes = LinkedHashMap<String, Int>()
+        for (m in Regex("""\b[RS]([1-6])(?:\.[A-Z])?\.\d{2}""").findAll(gradesText)) {
+            val s = "S${m.groupValues[1]}"
+            semVotes[s] = (semVotes[s] ?: 0) + 2
+        }
+        for (g in structuredGroups) {
+            val gm = Regex("""G\d+S([1-6])""", RegexOption.IGNORE_CASE).find(g)
+            if (gm != null) {
+                val s = "S${gm.groupValues[1]}"
+                semVotes[s] = (semVotes[s] ?: 0) + 5
+            }
+        }
+        for (m in Regex("""(?:SEMESTRE\s*([1-6])|\bS([1-6])\b)""").findAll(gradesText)) {
+            val d = m.groupValues[1].ifEmpty { m.groupValues[2] }
+            val s = "S$d"
+            semVotes[s] = (semVotes[s] ?: 0) + 1
+        }
+        val semesterHint = semVotes.entries.maxByOrNull { it.value }?.key
+            ?: (Regex("""SEMESTRE\s*([1-6])\b""").find(semAllText)
+                ?: Regex("""\bS([1-6])\b""").find(semAllText)
+                ?: Regex("""G\d+S([1-6])""").find(sortedGroups.joinToString(" ").uppercase(Locale.US)))
+                ?.groupValues?.getOrNull(1)?.let { "S$it" }
         val butYear = when (semesterHint) {
             "S1", "S2" -> "BUT1"
             "S3", "S4" -> "BUT2"
@@ -580,7 +601,7 @@ object AdeGwtExtractor {
             departmentKeywords = deptPair.second,
             semesterHint = semesterHint,
             ueCodes = ueList.take(24),
-            teacherSurnames = teacherSurnames.take(15),
+            teacherSurnames = teacherSurnames.take(30),
             courseKeywords = courseKeywords.take(15)
         )
     }
@@ -1568,6 +1589,7 @@ object AdeGwtExtractor {
             queries.add("G2$sem")
             queries.add("G3$sem")
             queries.add("G4$sem")
+            queries.add("G5$sem")
             if ((sem == "S3" || sem == "S4") && isInfo) {
                 queries.add("RA1")
                 queries.add("RA2")
@@ -1675,6 +1697,18 @@ object AdeGwtExtractor {
         if (text.isBlank()) return false
         return Regex("""\b(ALT|ALTERN|APPR|FA|CONTRAT\s*PRO)\b|ALTERNANCE|APPRENTISSAGE""")
             .containsMatchIn(normalizeAsciiUpper(text))
+    }
+
+    private fun isOtherDepartmentPath(text: String, profile: TomussStudentProfile): Boolean {
+        if (text.isBlank()) return false
+        val isInfoProfile = profile.departmentKeywords.any {
+            it.equals("INFO", ignoreCase = true) || it.equals("INFORMATIQUE", ignoreCase = true)
+        }
+        if (!isInfoProfile) return false
+        val norm = normalizeAsciiUpper(text)
+        if (norm.contains("INFO")) return false
+        return Regex("""\b(BIO|BIOLOG|BMB|AGRO|CHIMIE|GEII|GMP|GEA|GCCD|GIM|MT2E|TC|STAPS|PHARMA|MEDECINE|ODONTO|KINE)\b""")
+            .containsMatchIn(norm)
     }
 
     private fun collectSearchCandidatesInProject(
@@ -1876,6 +1910,8 @@ object AdeGwtExtractor {
 
         val normIcs = normalizeAsciiUpper(icsContent)
         val matchedUeBases = HashSet<String>()
+        var nonGenericUeMatches = 0
+        val genericButUeRe = Regex("""^[RS][1-6](?:\.[A-Z])?\.\d{2}$""")
         for (code in profile.ueCodes) {
             val normCode = normalizeAsciiUpper(code)
             if (normCode.length < 4) continue
@@ -1887,7 +1923,9 @@ object AdeGwtExtractor {
             }
             if (matched) {
                 val baseKey = Regex("""^([RS][1-6](?:\.[A-Z])?\.\d{2})""").find(normCode)?.groupValues?.get(1) ?: normCode
-                matchedUeBases.add(baseKey)
+                if (matchedUeBases.add(baseKey) && !genericButUeRe.matches(baseKey)) {
+                    nonGenericUeMatches++
+                }
                 if (matchedUeBases.size >= 6) break
             }
         }
@@ -1940,14 +1978,21 @@ object AdeGwtExtractor {
             }
         }
 
+        val hasDepartmentSpecificProof =
+            teacherMatches >= 1 ||
+                kwMatches >= 2 ||
+                exactGroupMatch ||
+                nonGenericUeMatches >= 1
+
         val isRelevant = if (profile.ueCodes.isEmpty() && profile.teacherSurnames.isEmpty()) {
             metrics.eventsCount >= 15
         } else {
-            ueMatches >= 2 ||
-                (ueMatches >= 1 && teacherMatches >= 1) ||
+            hasDepartmentSpecificProof && (
                 teacherMatches >= 2 ||
-                (exactGroupMatch && (ueMatches >= 1 || teacherMatches >= 1 || kwMatches >= 2)) ||
-                (ueMatches >= 1 && kwMatches >= 2 && metrics.eventsCount >= 40)
+                    (ueMatches >= 2 && (teacherMatches >= 1 || kwMatches >= 2 || exactGroupMatch)) ||
+                    (ueMatches >= 1 && teacherMatches >= 1) ||
+                    (exactGroupMatch && (ueMatches >= 1 || teacherMatches >= 1 || kwMatches >= 1))
+                )
         }
 
         if (!isRelevant) {
@@ -2376,6 +2421,7 @@ object AdeGwtExtractor {
                     }
                     if (!profile.isAlternance && pathAlt) leafScore -= 70
                     else if (profile.isAlternance && pathAlt) leafScore += 70
+                    if (isOtherDepartmentPath(fullPath, profile)) leafScore -= 140
 
                     if (hasOnlyGenericGroup || leafScore > 55) {
                         candidates.add(ResourceCandidate(cid.toString(), child.name, leafScore, fullPath))
@@ -2397,6 +2443,7 @@ object AdeGwtExtractor {
                     }
                     if (!profile.isAlternance && pathAlt) folderPrio -= 70
                     else if (profile.isAlternance && pathAlt) folderPrio += 70
+                    if (isOtherDepartmentPath(fullPath, profile)) folderPrio -= 140
 
                     queue.add(QueueEntry(child, current.depth + 1, folderPrio, maxOf(current.parentBonus, folderPrio), fullPath))
                 }
@@ -2498,6 +2545,7 @@ object AdeGwtExtractor {
                 }
                 if (!profile.isAlternance && pathAlt) score -= 60
                 else if (profile.isAlternance && pathAlt) score += 60
+                if (isOtherDepartmentPath(fullPath, profile)) score -= 140
                 upsert(lid, leaf.name, score, fullPath)
             }
             for (sub in node.subfolders) {
