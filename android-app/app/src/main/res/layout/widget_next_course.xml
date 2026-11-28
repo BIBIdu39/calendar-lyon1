@@ -21,7 +21,7 @@
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:layout_marginTop="4dp"
-        android:text="LaDouapp"
+        android:text="Douapp"
         android:textSize="15sp"
         android:textStyle="bold"
         android:maxLines="2"

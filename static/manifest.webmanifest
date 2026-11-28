@@ -1,6 +1,6 @@
 {
-  "name": "LaDouapp - Agenda, Notes & Mail",
-  "short_name": "LaDouapp",
+  "name": "Douapp - Agenda, Notes & Mail",
+  "short_name": "Douapp",
   "description": "Application étudiante non officielle, 100 % locale et open-source",
   "start_url": "/",
   "scope": "/",

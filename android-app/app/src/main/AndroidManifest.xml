@@ -9,7 +9,7 @@
     <application
         android:allowBackup="false"
         android:fullBackupContent="false"
-        android:label="LaDouapp"
+        android:label="Douapp"
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher_round"
         android:supportsRtl="true"
@@ -44,7 +44,7 @@
         <receiver
             android:name=".widget.NextCourseWidgetProvider"
             android:exported="true"
-            android:label="Prochain cours · LaDouapp">
+            android:label="Prochain cours · Douapp">
             <intent-filter>
                 <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
             </intent-filter>

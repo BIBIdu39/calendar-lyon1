@@ -11,8 +11,8 @@ android {
         applicationId = "com.lyon1.calendar"
         minSdk = 24
         targetSdk = 34
-        versionCode = (System.getenv("APP_VERSION_CODE")?.toIntOrNull() ?: 210)
-        versionName = (System.getenv("APP_VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "2.1.0")
+        versionCode = (System.getenv("APP_VERSION_CODE")?.toIntOrNull() ?: 211)
+        versionName = (System.getenv("APP_VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "2.1.1")
     }
 
     buildFeatures {
@@ -24,6 +24,15 @@ android {
     }
 
     signingConfigs {
+        getByName("debug") {
+            val persistentDebug = rootProject.file("debug.keystore")
+            if (persistentDebug.exists()) {
+                storeFile = persistentDebug
+                storePassword = "android"
+                keyAlias = "androiddebugkey"
+                keyPassword = "android"
+            }
+        }
         create("release") {
             val keystorePath = System.getenv("KEYSTORE_PATH")
             if (!keystorePath.isNullOrBlank()) {

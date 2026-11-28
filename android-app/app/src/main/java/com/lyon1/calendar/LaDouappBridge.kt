@@ -492,7 +492,7 @@ class LaDouappBridge(
                                 reqId,
                                 JSONObject().apply {
                                     put("status", "up-to-date")
-                                    put("message", "LaDouapp v${BuildConfig.VERSION_NAME} est à jour (aucune release publiée).")
+                                    put("message", "Douapp v${BuildConfig.VERSION_NAME} est à jour (aucune release publiée).")
                                     put("releasesUrl", DomainPolicy.GITHUB_RELEASES_PAGE)
                                 }.toString()
                             )
@@ -545,7 +545,7 @@ class LaDouappBridge(
                             reqId,
                             JSONObject().apply {
                                 put("status", "up-to-date")
-                                put("message", "LaDouapp v${BuildConfig.VERSION_NAME} est à jour (aucune release publiée).")
+                                put("message", "Douapp v${BuildConfig.VERSION_NAME} est à jour (aucune release publiée).")
                                 put("releasesUrl", DomainPolicy.GITHUB_RELEASES_PAGE)
                             }.toString()
                         )

@@ -59,7 +59,7 @@
 </script>
 
 <svelte:head>
-  <title>Widget · LaDouapp</title>
+  <title>Widget · Douapp</title>
 </svelte:head>
 
 <div class="min-h-screen bg-bg text-text p-4 flex items-center justify-center">

@@ -26,6 +26,7 @@ vite.config.ts.timestamp-*
 src-tauri/*.key
 src-tauri/*.key.pub
 *.keystore
+!android-app/debug.keystore
 *.jks
 *.apk
 *.aab

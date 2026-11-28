@@ -871,7 +871,7 @@
 
 <div
   role="region"
-  aria-label="LaDouapp"
+  aria-label="Douapp"
   class="flex flex-col h-full w-full max-w-4xl mx-auto bg-background text-text overflow-hidden relative"
 >
   <!-- ================= SLIDING 4-TAB MAIN VIEWPORT ================= -->
@@ -900,7 +900,7 @@
               </span>
             </div>
             <div class="text-[11px] text-text-muted truncate mt-0.5 flex items-center gap-1.5">
-              <span>LaDouapp</span>
+              <span>Douapp</span>
               <span>· {calendarStore.preferences.lyon1?.group || weekRangeLabel}</span>
               <span>· {formatSyncForTab('agenda')}</span>
             </div>
@@ -1557,7 +1557,7 @@
           <div class="text-left min-w-0">
             <h1 class="text-lg font-bold tracking-tight truncate">Notes</h1>
             <div class="text-[11px] text-text-muted truncate mt-0.5 flex items-center gap-1.5">
-              <span>LaDouapp</span>
+              <span>Douapp</span>
               <span>· {formatSyncForTab('notes')}</span>
             </div>
           </div>
@@ -1579,7 +1579,7 @@
           <div class="text-left min-w-0">
             <h1 class="text-lg font-bold tracking-tight truncate">Options</h1>
             <div class="text-[11px] text-text-muted truncate mt-0.5 flex items-center gap-1.5">
-              <span>LaDouapp</span>
+              <span>Douapp</span>
               <span>· v{calendarStore.appVersion}</span>
             </div>
           </div>
@@ -1990,7 +1990,7 @@
           <div class="flex items-center justify-between gap-2">
             <div class="min-w-0">
               <div class="flex items-center gap-2">
-                <span class="text-xs font-bold">LaDouapp v{calendarStore.appVersion}</span>
+                <span class="text-xs font-bold">Douapp v{calendarStore.appVersion}</span>
                 {#if updateResult?.status === 'up-to-date'}
                   <span class="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-500">
                     À jour

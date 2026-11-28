@@ -164,7 +164,7 @@
           <Lock size={11} class="text-emerald-500" />
           <span>100 % local · Zéro serveur tiers</span>
         </div>
-        <h1 class="text-2xl font-bold tracking-tight">LaDouapp</h1>
+        <h1 class="text-2xl font-bold tracking-tight">Douapp</h1>
         <p class="text-xs text-text-muted mt-1 leading-relaxed px-2">
           Agenda ADE, notes Tomuss et messagerie universitaire réunis hors-ligne sur ton téléphone.
         </p>
@@ -367,7 +367,7 @@
             <CheckCircle2 size={22} />
           </div>
           <div class="min-w-0">
-            <div class="text-sm font-bold">LaDouapp est prête !</div>
+            <div class="text-sm font-bold">Douapp est prête !</div>
             <div class="text-xs text-text-muted">{statusSummary.message}</div>
           </div>
         </div>
@@ -414,7 +414,7 @@
           onclick={() => onDone?.()}
           class="w-full py-3.5 rounded-full bg-primary text-primary-fg text-sm font-bold flex items-center justify-center gap-2 active:scale-[0.98] transition-transform shadow-md"
         >
-          <span>Ouvrir LaDouapp</span>
+          <span>Ouvrir Douapp</span>
           <ArrowRight size={16} />
         </button>
 

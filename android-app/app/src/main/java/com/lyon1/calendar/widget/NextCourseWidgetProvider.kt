@@ -17,7 +17,7 @@ class NextCourseWidgetProvider : AppWidgetProvider() {
     ) {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val status = prefs.getString("status", "PROCHAIN COURS") ?: "PROCHAIN COURS"
-        val title = prefs.getString("title", "LaDouapp") ?: "LaDouapp"
+        val title = prefs.getString("title", "Douapp") ?: "Douapp"
         val meta = prefs.getString("meta", "Appuie pour ouvrir ton emploi du temps") ?: ""
 
         for (appWidgetId in appWidgetIds) {

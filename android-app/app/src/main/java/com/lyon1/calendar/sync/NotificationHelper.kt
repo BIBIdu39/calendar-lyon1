@@ -118,7 +118,7 @@ object NotificationHelper {
             context,
             CHANNEL_MAIL,
             9001,
-            "Notifications LaDouapp actives",
+            "Notifications Douapp actives",
             "Tu recevras bien tes alertes d'emploi du temps, de nouvelles notes et de mails."
         )
         return true

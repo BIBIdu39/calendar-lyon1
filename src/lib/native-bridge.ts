@@ -188,7 +188,7 @@ export const nativeBridge = {
     const devSetup = setupRaw ? JSON.parse(setupRaw) : {};
     return {
       isAndroidNative: false,
-      appVersion: '2.1.0',
+      appVersion: '2.1.1',
       setupComplete: Boolean(devSetup.setupComplete),
       authMode: devSetup.authMode || '',
       hasAdeUrl: Boolean(devSetup.hasAdeUrl),
@@ -219,7 +219,7 @@ export const nativeBridge = {
     if (!getNative()) {
       return {
         ok: false,
-        error: "La WebView CAS jetable s'exécute uniquement dans l'application Android LaDouapp."
+        error: "La WebView CAS jetable s'exécute uniquement dans l'application Android Douapp."
       };
     }
     return callNativeAsync<NativeActionResult>((n, id) => n.startCasSetup(id, enableMail), 300000);
@@ -282,7 +282,7 @@ export const nativeBridge = {
     if (!getNative()) {
       return {
         ok: false,
-        error: "Le client IMAP/TLS natif s'exécute uniquement dans l'application Android LaDouapp."
+        error: "Le client IMAP/TLS natif s'exécute uniquement dans l'application Android Douapp."
       };
     }
     return callNativeAsync<NativeActionResult>((n, id) =>
@@ -306,7 +306,7 @@ export const nativeBridge = {
     if (!getNative()) {
       return {
         ok: false,
-        error: "L'envoi SMTP natif s'exécute uniquement dans l'application Android LaDouapp."
+        error: "L'envoi SMTP natif s'exécute uniquement dans l'application Android Douapp."
       };
     }
     return callNativeAsync<NativeActionResult>((n, id) =>

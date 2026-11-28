@@ -29,7 +29,7 @@ export async function checkGithubUpdate(
     if (res.status === 'up-to-date') {
       return {
         status: 'up-to-date',
-        message: res.message || `LaDouapp v${currentAppVersion} est déjà à jour.`,
+        message: res.message || `Douapp v${currentAppVersion} est déjà à jour.`,
         releasesUrl: res.releasesUrl || GITHUB_RELEASES_PAGE
       };
     }
@@ -47,7 +47,7 @@ export async function checkGithubUpdate(
       }
       return {
         status: 'up-to-date',
-        message: `LaDouapp v${currentAppVersion} est déjà à jour.`,
+        message: `Douapp v${currentAppVersion} est déjà à jour.`,
         releasesUrl: GITHUB_RELEASES_PAGE
       };
     }
