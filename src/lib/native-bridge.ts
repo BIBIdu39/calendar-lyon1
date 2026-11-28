@@ -188,7 +188,7 @@ export const nativeBridge = {
     const devSetup = setupRaw ? JSON.parse(setupRaw) : {};
     return {
       isAndroidNative: false,
-      appVersion: '2.1.1',
+      appVersion: '2.1.2',
       setupComplete: Boolean(devSetup.setupComplete),
       authMode: devSetup.authMode || '',
       hasAdeUrl: Boolean(devSetup.hasAdeUrl),
