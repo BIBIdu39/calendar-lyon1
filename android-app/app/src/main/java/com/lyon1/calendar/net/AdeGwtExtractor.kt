@@ -3904,31 +3904,61 @@ object AdeGwtExtractor {
         name: String,
         category: String,
         teacherName: String,
-        ancestors: List<String>
+        ancestors: List<String>,
+        fromSearch: Boolean = false
     ): Triple<Int, Boolean, Int> {
-        val normName = normalizeAsciiUpper(name).replace(Regex("[^A-Z0-9\\s-]"), " ").trim()
-        val normTarget = normalizeAsciiUpper(teacherName).replace(Regex("[^A-Z0-9\\s-]"), " ").trim()
+        val normName = normalizeAsciiUpper(name).replace(Regex("[^A-Z0-9\\s-]"), " ").replace(Regex("\\s+"), " ").trim()
+        val normCategory = normalizeAsciiUpper(category).replace(Regex("[^A-Z0-9\\s-]"), " ").replace(Regex("\\s+"), " ").trim()
+        val normTarget = normalizeAsciiUpper(teacherName).replace(Regex("[^A-Z0-9\\s-]"), " ").replace(Regex("\\s+"), " ").trim()
         val targetWords = normalizeTeacherWords(teacherName)
         val candWords = normalizeTeacherWords(name)
         val ancestorText = normalizeAsciiUpper((ancestors + category).joinToString(" "))
 
         val isInstructor = Regex("INSTRUCT|ENSEIGN|PROF|INTERVENANT").containsMatchIn(ancestorText)
-        val isOtherType = !isInstructor && Regex("TRAINEE|ETUDIANT|GROUPE|CLASSROOM|SALLE|AMPHI|EQUIPEMENT").containsMatchIn(ancestorText)
+        val isOtherType = !isInstructor && Regex("TRAINEE|ETUDIANT|GROUPE|CLASSROOM|SALLE|AMPHI|EQUIPEMENT|EQUIPMENT").containsMatchIn(ancestorText)
+
+        // CRITICAL (v1 fix): In ADE method12searchResource, the server ALREADY filtered by NAME CONTAINS query
+        // and returns leaves with empty fields ([0]) and empty/category-only name — only their exact resource ID + folder (-2 = Instructors)!
+        val isUnnamedSearchLeaf = fromSearch && (
+            normName.isEmpty() ||
+                (normCategory.isNotEmpty() && normName == normCategory) ||
+                normName in setOf("INSTRUCTOR", "ENSEIGNANT", "TRAINEE", "CLASSROOM", "EQUIPMENT", "CATEGORY5", "CATEGORY6")
+            )
+        if (isUnnamedSearchLeaf) {
+            val baseScore = when {
+                isInstructor -> 200
+                isOtherType -> 15
+                else -> 60
+            }
+            return Triple(baseScore, isInstructor, 1)
+        }
+
+        var score = 0
+        if (isInstructor) score += 120
+        if (isOtherType) score -= 45
+
+        if (normName == normTarget) {
+            score += 100
+        } else if (targetWords.size >= 2) {
+            val reversed = targetWords.reversed().joinToString(" ")
+            if (normName == reversed) score += 95
+        }
 
         var matchedWords = 0
         for (tw in targetWords) {
-            if (candWords.any { cw -> cw == tw || (tw.length >= 3 && (cw.startsWith(tw) || tw.startsWith(cw))) }) {
+            if (candWords.any { it == tw }) {
+                score += 45
+                matchedWords++
+            } else if (tw.length >= 3 && (normName.contains(tw) || candWords.any { cw -> cw.startsWith(tw) || tw.startsWith(cw) })) {
+                score += 28
                 matchedWords++
             }
         }
         if (matchedWords == 0) return Triple(0, isInstructor, 0)
-
-        var score = matchedWords * 85
-        if (normName == normTarget) score += 160
-        if (targetWords.size >= 2 && matchedWords == targetWords.size) score += 110
-        if (targetWords.isNotEmpty() && candWords.any { it == targetWords[0] }) score += 65
-        if (isInstructor) score += 120
-        if (isOtherType) score -= 180
+        if (targetWords.size >= 2 && matchedWords == targetWords.size) score += 35
+        if (Regex("\\b(SALLE|AMPHI|BUT|G\\d+S\\d+|R\\d+\\.\\d+)\\b").containsMatchIn(normName)) {
+            score -= 30
+        }
         return Triple(score, isInstructor, matchedWords)
     }
 
@@ -3945,31 +3975,56 @@ object AdeGwtExtractor {
 
         for (raw in parsed.stringTable) {
             if (!raw.startsWith("{")) continue
-            val folder = parseAdeSearchResultFolder(raw) ?: continue
-            fun walk(node: AdeFolder, ancestors: List<String>) {
-                val tag = when (node.id) {
-                    -2 -> "instructor"
-                    -1 -> "trainee"
-                    -3 -> "classroom"
-                    else -> node.name.ifBlank { node.category }
+            val folder = parseAdeSearchResultFolder(raw)
+            if (folder != null) {
+                fun walk(node: AdeFolder, ancestors: List<String>) {
+                    val tag = when (node.id) {
+                        -2 -> "instructor"
+                        -1 -> "trainee"
+                        -3 -> "classroom"
+                        else -> node.name.ifBlank { node.category }
+                    }
+                    val nextAnc = if (tag.isNotBlank()) ancestors + tag else ancestors
+                    for (leaf in node.leaves) {
+                        val lid = leaf.id ?: continue
+                        if (lid <= 0) continue
+                        val (score, isInst, mw) = scoreInstructorCandidate(
+                            name = leaf.name,
+                            category = leaf.category.ifBlank { node.category },
+                            teacherName = teacherName,
+                            ancestors = nextAnc,
+                            fromSearch = true
+                        )
+                        if (mw > 0 && score > 0) {
+                            upsert(InstructorCandidate(lid.toString(), leaf.name, leaf.category, score, isInst, mw))
+                        }
+                    }
+                    for (sub in node.subfolders) walk(sub, nextAnc)
                 }
-                val nextAnc = if (tag.isNotBlank()) ancestors + tag else ancestors
-                for (leaf in node.leaves) {
-                    val lid = leaf.id ?: continue
-                    if (lid <= 0) continue
+                walk(folder, emptyList())
+            }
+
+            // Source 2 resilient fallback if wire layout differs slightly
+            if (map.isEmpty()) {
+                val leafRe = Regex("\\{\"(\\d{2,7})\"\"false\"[^\\[]{0,160}\\[\\d+\\](?:\\{[^\"]{0,40}\"[^\"]*\"\"[^\"]*\"\"[^\"]*\"\"[^\"]*\"\"[^\"]*\"\"[^\"]*\"\\s*)*?\"([^\"]*)\"")
+                for (m in leafRe.findAll(raw)) {
+                    val id = m.groupValues[1]
+                    val category = m.groupValues[2]
+                    val chunk = m.value
+                    val nameMatch = Regex("\"NAME\"\"[^\"]*\"\"([^\"]+)\"", RegexOption.IGNORE_CASE).find(chunk)
+                    val name = nameMatch?.groupValues?.getOrNull(1)?.replace("&quot;", "\"") ?: ""
                     val (score, isInst, mw) = scoreInstructorCandidate(
-                        leaf.name,
-                        leaf.category.ifBlank { node.category },
-                        teacherName,
-                        nextAnc
+                        name = name,
+                        category = category,
+                        teacherName = teacherName,
+                        ancestors = emptyList(),
+                        fromSearch = true
                     )
                     if (mw > 0 && score > 0) {
-                        upsert(InstructorCandidate(lid.toString(), leaf.name, leaf.category, score, isInst, mw))
+                        upsert(InstructorCandidate(id, name, category, score, isInst, mw))
                     }
                 }
-                for (sub in node.subfolders) walk(sub, nextAnc)
             }
-            walk(folder, emptyList())
         }
 
         return map.values.sortedByDescending { it.score }
@@ -4068,7 +4123,7 @@ object AdeGwtExtractor {
         teacherName: String
     ): TeacherScheduleOutcome? {
         val words = normalizeTeacherWords(teacherName)
-        val surname = words.firstOrNull() ?: ""
+        val significantWords = words.filter { it.length >= 3 }.ifEmpty { words }
         for (projId in projectIds.distinct().take(3)) {
             val url = buildAdeIcsUrl(cand.id, projId)
             val res = fetchWithRedirects(
@@ -4082,8 +4137,8 @@ object AdeGwtExtractor {
                 body.contains("BEGIN:VEVENT", ignoreCase = true)
             ) {
                 val normIcs = normalizeAsciiUpper(body)
-                val surnameMatch = surname.length >= 2 && normIcs.contains(surname)
-                if (surnameMatch || (cand.isInstructor && cand.matchedWords >= 1)) {
+                val nameInIcs = significantWords.any { w -> w.length >= 2 && normIcs.contains(w) }
+                if (nameInIcs || (cand.isInstructor && cand.matchedWords >= 1)) {
                     return TeacherScheduleOutcome(
                         ok = true,
                         source = "ade",
@@ -4109,7 +4164,13 @@ object AdeGwtExtractor {
         projectId: String = "1",
         userAgent: String? = null
     ): TeacherScheduleOutcome {
-        val cleanName = teacherName.trim()
+        val rawName = teacherName.trim()
+        val cleanName = rawName
+            .split(Regex("[,;/]")).firstOrNull()?.trim()
+            ?.replace(Regex("^(?:M\\.|Mme\\.?|Mr\\.?|Dr\\.?|Pr\\.?)\\s+", RegexOption.IGNORE_CASE), "")
+            ?.trim()
+            .orEmpty()
+            .ifBlank { rawName }
         val safeProj = if (Regex("^\\d{1,6}$").matches(projectId.trim())) projectId.trim() else "1"
         val safeDirectId = directResourceId?.trim()?.takeIf { Regex("^[0-9,]{1,64}$").matches(it) }
 
@@ -4132,7 +4193,12 @@ object AdeGwtExtractor {
             return TeacherScheduleOutcome(ok = false, source = "local", hint = "Nom d'enseignant vide.")
         }
 
-        val cleanUser = username?.trim() ?: ""
+        val rawUser = username?.trim() ?: ""
+        val cleanUser = if (rawUser.contains("@") && Regex("^[a-z]\\d+@", RegexOption.IGNORE_CASE).containsMatchIn(rawUser)) {
+            rawUser.substringBefore("@")
+        } else {
+            rawUser
+        }
         val cleanPass = password ?: ""
         if (cleanUser.isEmpty() || cleanPass.isEmpty()) {
             return TeacherScheduleOutcome(
@@ -4178,7 +4244,11 @@ object AdeGwtExtractor {
                 )
             ) ?: return TeacherScheduleOutcome(ok = false, source = "local", hint = "Échec d'authentification CAS.")
 
-            if (authRes.finalUrl.contains("cas.univ-lyon1.fr/cas/login") && !jar.hasCasSessionCookie()) {
+            val hasCasError = Regex(
+                "invalid credentials|identifiant ou mot de passe|authentication failed|loginErrorsPanel|errormessage",
+                RegexOption.IGNORE_CASE
+            ).containsMatchIn(authRes.body)
+            if (authRes.finalUrl.contains("cas.univ-lyon1.fr/cas/login") && (!jar.hasCasSessionCookie() || hasCasError)) {
                 return TeacherScheduleOutcome(ok = false, source = "local", hint = "Identifiants CAS refusés pour la recherche ADE.")
             }
             if (!authRes.finalUrl.contains("cas.univ-lyon1.fr/cas/login")) {
@@ -4189,14 +4259,17 @@ object AdeGwtExtractor {
         }
 
         val words = cleanName.split(Regex("\\s+")).filter { it.length >= 2 }
+        val longestWord = words.maxByOrNull { it.length }
         val queries = LinkedHashSet<String>().apply {
             add(cleanName)
             words.firstOrNull()?.let { add(it) }
             words.lastOrNull()?.let { add(it) }
+            longestWord?.let { add(it) }
         }.toList()
 
         val diags = LinkedHashSet<String>()
         var rootFoldersSeen = emptyList<String>()
+        var totalCandidatesFound = 0
 
         for ((viewIdx, targetUrl) in listOf(EDT_DIRECT_INDEX_URL, EDT_MYPLANNING_URL).withIndex()) {
             val gwtSession = establishGwtSession(
@@ -4211,7 +4284,7 @@ object AdeGwtExtractor {
                 diagnostics = diags
             ) ?: continue
 
-            val projectIds = (listOf(safeProj) + gwtSession.orderedProjectIds).distinct().take(3)
+            val projectIds = (gwtSession.orderedProjectIds + listOf(safeProj)).distinct().take(3)
             var currentLoadedProj = ""
 
             for (projId in projectIds) {
@@ -4241,7 +4314,8 @@ object AdeGwtExtractor {
                         ?: continue
                     val parsed = parseGwtResponse(raw) ?: continue
                     val candidates = extractInstructorCandidatesFromSearch(parsed, cleanName)
-                    for (cand in candidates.take(6)) {
+                    totalCandidatesFound += candidates.size
+                    for (cand in candidates.take(8)) {
                         val verified = verifyInstructorIcs(client, jar, cand, listOf(projId) + projectIds, cleanName)
                         if (verified != null) return verified
                     }
@@ -4250,6 +4324,7 @@ object AdeGwtExtractor {
                 // Strategy 2: Walk the ADE tree under Instructeurs/Enseignants
                 val (treeCandidates, roots) = walkTreeForInstructor(client, jar, cfg, gwtSession, cleanName)
                 if (roots.isNotEmpty()) rootFoldersSeen = roots
+                totalCandidatesFound += treeCandidates.size
                 for (cand in treeCandidates.take(5)) {
                     val verified = verifyInstructorIcs(client, jar, cand, listOf(projId) + projectIds, cleanName)
                     if (verified != null) return verified
@@ -4266,7 +4341,8 @@ object AdeGwtExtractor {
         ) {
             "Le profil étudiant n'expose pas le dossier Enseignants sur ADE — affichage de tes séances locales (ou lie l'ID ADE du prof)."
         } else {
-            "« $cleanName » introuvable sur ADE — affichage de tes séances locales. Tu peux aussi lier son ID ADE."
+            val diagNote = if (diags.isNotEmpty()) " [${diags.joinToString(",")}, cand=$totalCandidatesFound]" else ""
+            "« $cleanName » introuvable sur ADE$diagNote — affichage de tes séances locales. Tu peux aussi lier son ID ADE."
         }
         return TeacherScheduleOutcome(ok = false, source = "local", hint = hint)
     }

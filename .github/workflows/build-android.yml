@@ -50,10 +50,12 @@ jobs:
           echo "ANDROID_HOME=$ANDROID_HOME"
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
 
-      - name: Copy app icon to Android mipmap
+      - name: Verify app icons in Android resources
         run: |
-          mkdir -p android-app/app/src/main/res/mipmap-xxxhdpi
-          cp static/icon-512.png android-app/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png
+          if [ ! -f android-app/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png ]; then
+            mkdir -p android-app/app/src/main/res/mipmap-xxxhdpi
+            cp static/icon-512.png android-app/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png
+          fi
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
@@ -96,3 +98,4 @@ jobs:
         with:
           files: LaDouapp.apk
           generate_release_notes: true
+          make_latest: true

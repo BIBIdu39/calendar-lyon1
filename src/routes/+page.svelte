@@ -159,7 +159,9 @@
 
   let isCheckingUpdate = $state(false);
   let updateResult = $state<UpdateCheckResult | null>(null);
-  let updateBannerDismissed = $state(false);
+  let isDownloadingUpdate = $state(false);
+  let downloadProgress = $state(0);
+  let updateInstallFeedback = $state<string | null>(null);
 
   let touchStartX = 0;
   let touchStartY = 0;
@@ -805,9 +807,33 @@
   async function checkForUpdateManual() {
     triggerHaptic();
     isCheckingUpdate = true;
-    updateBannerDismissed = false;
+    updateInstallFeedback = null;
     updateResult = await checkGithubUpdate(calendarStore.appVersion, true);
     isCheckingUpdate = false;
+  }
+
+  async function installAvailableUpdate() {
+    if (!updateResult?.downloadUrl || isDownloadingUpdate) return;
+    triggerHaptic('medium');
+    isDownloadingUpdate = true;
+    downloadProgress = 0;
+    updateInstallFeedback = null;
+    try {
+      const res = await nativeBridge.downloadAndInstallApk(updateResult.downloadUrl, (pct) => {
+        downloadProgress = pct;
+      });
+      if (res.status === 'needs_permission' && res.message) {
+        updateInstallFeedback = res.message;
+      } else if (res.status === 'installing') {
+        updateInstallFeedback = 'Programme d’installation Android ouvert.';
+      } else if (!res.ok && res.error) {
+        updateInstallFeedback = res.error;
+      }
+    } catch (e: any) {
+      updateInstallFeedback = e?.message || 'Erreur lors du téléchargement de la mise à jour.';
+    } finally {
+      isDownloadingUpdate = false;
+    }
   }
 
   function formatSyncForTab(tab: MainTabKey): string {
@@ -894,35 +920,6 @@
             </button>
           </div>
         </header>
-
-        <!-- Discreet GitHub Release Banner -->
-        {#if updateResult?.status === 'apk-available' && updateResult.downloadUrl && !updateBannerDismissed}
-          <div class="mx-5 mb-2 px-3.5 py-2 rounded-2xl bg-surface border border-border text-xs flex items-center justify-between gap-2 shrink-0 shadow-sm">
-            <div class="flex items-center gap-2 min-w-0">
-              <Download size={14} class="text-emerald-500 shrink-0" />
-              <span class="truncate font-semibold">
-                Nouvelle version disponible (v{updateResult.latestVersion})
-              </span>
-            </div>
-            <div class="flex items-center gap-1.5 shrink-0">
-              <button
-                type="button"
-                onclick={() => nativeBridge.openExternalReleaseUrl(updateResult!.downloadUrl!)}
-                class="px-3 py-1 rounded-full bg-primary text-primary-fg text-[11px] font-bold"
-              >
-                Télécharger
-              </button>
-              <button
-                type="button"
-                onclick={() => (updateBannerDismissed = true)}
-                class="p-1 text-text-muted"
-                aria-label="Masquer"
-              >
-                <X size={13} />
-              </button>
-            </div>
-          </div>
-        {/if}
 
         <!-- ADE Feed Expired (401/404 semester transition) -->
         {#if calendarStore.adeExpired}
@@ -1989,7 +1986,7 @@
         {/if}
 
         <!-- Mises à jour GitHub Releases -->
-        <div class="rounded-[24px] bg-surface border border-border p-4 space-y-2.5 shadow-sm">
+        <div class="rounded-[24px] bg-surface border border-border p-4 space-y-3 shadow-sm">
           <div class="flex items-center justify-between gap-2">
             <div class="min-w-0">
               <div class="flex items-center gap-2">
@@ -1999,27 +1996,19 @@
                     À jour
                   </span>
                 {:else if updateResult?.status === 'apk-available'}
-                  <span class="text-[10px] font-bold px-2 py-0.5 rounded-full bg-indigo-500/15 text-indigo-500">
-                    v{updateResult.latestVersion}
+                  <span class="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-500">
+                    v{updateResult.latestVersion} disponible
                   </span>
                 {/if}
               </div>
               <div class="text-[11px] mt-0.5 leading-relaxed {updateResult?.status === 'error'
                 ? 'text-rose-500'
                 : 'text-text-muted'}">
-                {updateResult?.message || 'Vérification automatique 1x/jour sur GitHub Releases.'}
+                {updateResult?.message || 'Vérification automatique des nouvelles versions.'}
               </div>
             </div>
-            {#if updateResult?.status === 'apk-available' && updateResult.downloadUrl}
-              <button
-                type="button"
-                onclick={() => nativeBridge.openExternalReleaseUrl(updateResult!.downloadUrl!)}
-                class="px-3.5 py-2 rounded-full bg-primary text-primary-fg text-xs font-bold inline-flex items-center gap-1.5 shrink-0 active:scale-95"
-              >
-                <Download size={13} />
-                <span>Installer</span>
-              </button>
-            {:else}
+
+            {#if updateResult?.status !== 'apk-available'}
               <button
                 type="button"
                 onclick={checkForUpdateManual}
@@ -2030,6 +2019,39 @@
               </button>
             {/if}
           </div>
+
+          {#if updateResult?.status === 'apk-available' && updateResult.downloadUrl}
+            <div class="space-y-2">
+              <button
+                type="button"
+                onclick={installAvailableUpdate}
+                disabled={isDownloadingUpdate}
+                class="w-full py-3 rounded-full bg-primary text-primary-fg text-xs font-bold flex items-center justify-center gap-2 active:scale-[0.98] transition-transform shadow-sm disabled:opacity-75"
+              >
+                <Download size={14} />
+                {#if isDownloadingUpdate}
+                  <span>Téléchargement… {downloadProgress > 0 ? `${downloadProgress}%` : ''}</span>
+                {:else}
+                  <span>Télécharger et installer v{updateResult.latestVersion}</span>
+                {/if}
+              </button>
+
+              {#if isDownloadingUpdate}
+                <div class="w-full h-1.5 rounded-full bg-surface-elevated overflow-hidden">
+                  <div
+                    class="h-full rounded-full bg-primary transition-all duration-150"
+                    style="width: {Math.max(6, downloadProgress)}%;"
+                  ></div>
+                </div>
+              {/if}
+
+              {#if updateInstallFeedback}
+                <div class="text-[11px] text-text-muted text-center leading-snug">
+                  {updateInstallFeedback}
+                </div>
+              {/if}
+            </div>
+          {/if}
 
           <div class="flex items-center justify-between gap-2 pt-1 border-t border-border-subtle">
             <button
@@ -2046,8 +2068,8 @@
               <button
                 type="button"
                 onclick={checkForUpdateManual}
-                disabled={isCheckingUpdate}
-                class="text-[11px] font-semibold text-text-muted underline"
+                disabled={isCheckingUpdate || isDownloadingUpdate}
+                class="text-[11px] font-semibold text-text-muted underline disabled:opacity-50"
               >
                 Re-vérifier
               </button>

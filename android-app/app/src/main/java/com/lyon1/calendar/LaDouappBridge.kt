@@ -7,9 +7,11 @@ import android.os.Build
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
+import android.provider.Settings
 import android.view.HapticFeedbackConstants
 import android.webkit.JavascriptInterface
 import android.webkit.WebView
+import androidx.core.content.FileProvider
 import com.lyon1.calendar.mail.ImapMailClient
 import com.lyon1.calendar.net.AdeGwtExtractor
 import com.lyon1.calendar.net.FetchResult
@@ -26,8 +28,13 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import okhttp3.OkHttpClient
+import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
+import java.io.FileOutputStream
+import java.util.concurrent.TimeUnit
 
 /**
  * Typed bridge exposed as window.LaDouappNative to the local embedded SvelteKit UI.
@@ -598,6 +605,193 @@ class LaDouappBridge(
                 activity.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
             } catch (_: Exception) {
             }
+        }
+    }
+
+    @Volatile
+    private var lastDownloadedApkUrl: String? = null
+
+    @JavascriptInterface
+    fun downloadAndInstallApk(reqId: String, apkUrl: String) {
+        scope.launch {
+            if (!DomainPolicy.isAllowedGithubReleaseDownloadUrl(apkUrl)) {
+                resolveCallback(reqId, errorJson("URL de mise à jour refusée."))
+                return@launch
+            }
+            if (!apkUrl.endsWith(".apk", ignoreCase = true)) {
+                openExternalReleaseUrl(apkUrl)
+                resolveCallback(
+                    reqId,
+                    JSONObject().put("ok", true).put("status", "opened_browser").toString()
+                )
+                return@launch
+            }
+
+            try {
+                val updatesDir = File(activity.cacheDir, "updates").apply { mkdirs() }
+                val apkFile = File(updatesDir, "LaDouapp-update.apk")
+
+                // Reuse already downloaded APK if user just came back from enabling install permission
+                val alreadyReady = lastDownloadedApkUrl == apkUrl &&
+                    apkFile.exists() &&
+                    apkFile.length() > 500_000L
+
+                if (!alreadyReady) {
+                    emitUpdateProgress(2)
+                    val dlClient = OkHttpClient.Builder()
+                        .connectTimeout(15, TimeUnit.SECONDS)
+                        .readTimeout(60, TimeUnit.SECONDS)
+                        .followRedirects(false)
+                        .followSslRedirects(false)
+                        .build()
+
+                    var currentUrl = apkUrl
+                    var downloaded = false
+                    for (hop in 0..5) {
+                        val req = Request.Builder()
+                            .url(currentUrl)
+                            .header("User-Agent", DomainPolicy.USER_AGENT)
+                            .header("Accept", "application/octet-stream, */*")
+                            .get()
+                            .build()
+                        var nextRedirect: String? = null
+                        dlClient.newCall(req).execute().use { resp ->
+                            if (resp.code in 300..399) {
+                                val loc = resp.header("Location")
+                                val resolved = if (!loc.isNullOrBlank()) resp.request.url.resolve(loc) else null
+                                if (resolved == null ||
+                                    resolved.scheme != "https" ||
+                                    !DomainPolicy.isAllowedGithubAssetRedirectHost(resolved.host)
+                                ) {
+                                    throw IllegalStateException("Redirection GitHub invalide.")
+                                }
+                                nextRedirect = resolved.toString()
+                            } else if (resp.isSuccessful) {
+                                val body = resp.body ?: throw IllegalStateException("Fichier APK vide.")
+                                val totalBytes = body.contentLength()
+                                val tmpFile = File(updatesDir, "LaDouapp-update.apk.part")
+                                body.byteStream().use { input ->
+                                    FileOutputStream(tmpFile).use { out ->
+                                        val buf = ByteArray(16384)
+                                        var written = 0L
+                                        var lastPct = 2
+                                        while (true) {
+                                            val n = input.read(buf)
+                                            if (n <= 0) break
+                                            out.write(buf, 0, n)
+                                            written += n
+                                            if (totalBytes > 0L) {
+                                                val pct = ((written * 96L) / totalBytes).toInt().coerceIn(3, 98)
+                                                if (pct >= lastPct + 2) {
+                                                    lastPct = pct
+                                                    emitUpdateProgress(pct)
+                                                }
+                                            }
+                                        }
+                                        out.flush()
+                                    }
+                                }
+                                if (tmpFile.length() < 300_000L) {
+                                    tmpFile.delete()
+                                    throw IllegalStateException("Téléchargement APK incomplet.")
+                                }
+                                // Verify ZIP/APK signature PK\x03\x04
+                                val magic = ByteArray(4)
+                                tmpFile.inputStream().use { it.read(magic) }
+                                if (magic[0] != 0x50.toByte() || magic[1] != 0x4B.toByte()) {
+                                    tmpFile.delete()
+                                    throw IllegalStateException("Le fichier téléchargé n'est pas un APK valide.")
+                                }
+                                if (apkFile.exists()) apkFile.delete()
+                                if (!tmpFile.renameTo(apkFile)) {
+                                    tmpFile.copyTo(apkFile, overwrite = true)
+                                    tmpFile.delete()
+                                }
+                                lastDownloadedApkUrl = apkUrl
+                                downloaded = true
+                                emitUpdateProgress(100)
+                            } else {
+                                throw IllegalStateException("Erreur serveur GitHub (HTTP ${resp.code}).")
+                            }
+                        }
+                        if (downloaded) break
+                        if (nextRedirect != null) {
+                            currentUrl = nextRedirect!!
+                        } else {
+                            break
+                        }
+                    }
+                    if (!downloaded) {
+                        throw IllegalStateException("Impossible de récupérer l'APK.")
+                    }
+                } else {
+                    emitUpdateProgress(100)
+                }
+
+                // On Android 8+, check "Install unknown apps" permission for LaDouapp
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+                    !activity.packageManager.canRequestPackageInstalls()
+                ) {
+                    activity.runOnUiThread {
+                        try {
+                            val permIntent = Intent(
+                                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                Uri.parse("package:${activity.packageName}")
+                            ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            activity.startActivity(permIntent)
+                        } catch (_: Exception) {
+                        }
+                    }
+                    resolveCallback(
+                        reqId,
+                        JSONObject()
+                            .put("ok", true)
+                            .put("status", "needs_permission")
+                            .put("message", "Active « Autoriser depuis cette source » puis appuie de nouveau sur Installer.")
+                            .toString()
+                    )
+                    return@launch
+                }
+
+                val contentUri = FileProvider.getUriForFile(
+                    activity,
+                    "${activity.packageName}.fileprovider",
+                    apkFile
+                )
+                val installIntent = Intent(Intent.ACTION_VIEW).apply {
+                    setDataAndType(contentUri, "application/vnd.android.package-archive")
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                activity.runOnUiThread {
+                    activity.startActivity(installIntent)
+                }
+                resolveCallback(
+                    reqId,
+                    JSONObject().put("ok", true).put("status", "installing").toString()
+                )
+            } catch (e: Exception) {
+                SafeLog.w("Direct APK install error: ${e.javaClass.simpleName}")
+                // Clean fallback: trigger direct download via system browser
+                openExternalReleaseUrl(apkUrl)
+                resolveCallback(
+                    reqId,
+                    JSONObject()
+                        .put("ok", false)
+                        .put("error", e.message ?: "Téléchargement direct impossible — ouverture dans le navigateur.")
+                        .toString()
+                )
+            }
+        }
+    }
+
+    private fun emitUpdateProgress(percent: Int) {
+        val clamped = percent.coerceIn(0, 100)
+        activity.runOnUiThread {
+            webView.evaluateJavascript(
+                "window.__ladouappUpdateProgress && window.__ladouappUpdateProgress($clamped);",
+                null
+            )
         }
     }
 

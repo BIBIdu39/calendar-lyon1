@@ -270,7 +270,7 @@ export function createCalendarStore() {
   let adeCandidates = $state<AdeCandidate[]>([]);
   let adeSelectedResourceId = $state('');
   let lastSyncMs = $state(0);
-  let appVersion = $state('2.0.0');
+  let appVersion = $state('2.1.0');
   let notificationsGranted = $state(true);
   let syncIntervalMinutes = $state(15);
   let quietHoursEnabled = $state(false);
@@ -304,7 +304,7 @@ export function createCalendarStore() {
   }
 
   function applyBootstrap(boot: NativeBootstrapState, scope: 'all' | 'ade' = 'all') {
-    appVersion = boot.appVersion || '2.0.0';
+    appVersion = boot.appVersion || '2.1.0';
     if (typeof boot.notificationsGranted === 'boolean') {
       notificationsGranted = boot.notificationsGranted;
     }

@@ -94,12 +94,14 @@ interface LaDouappAndroidInterface {
   requestNotificationPermission(): void;
   checkGithubUpdate(reqId: string, force: boolean): void;
   openExternalReleaseUrl(url: string): void;
+  downloadAndInstallApk(reqId: string, url: string): void;
 }
 
 declare global {
   interface Window {
     LaDouappNative?: LaDouappAndroidInterface;
     __ladouappResolve?: (reqId: string, payloadJson: string) => void;
+    __ladouappUpdateProgress?: (percent: number) => void;
   }
 }
 
@@ -186,7 +188,7 @@ export const nativeBridge = {
     const devSetup = setupRaw ? JSON.parse(setupRaw) : {};
     return {
       isAndroidNative: false,
-      appVersion: '2.0.0',
+      appVersion: '2.1.0',
       setupComplete: Boolean(devSetup.setupComplete),
       authMode: devSetup.authMode || '',
       hasAdeUrl: Boolean(devSetup.hasAdeUrl),
@@ -487,6 +489,38 @@ export const nativeBridge = {
       native.openExternalReleaseUrl(url);
     } else if (typeof window !== 'undefined') {
       window.open(url, '_blank', 'noopener,noreferrer');
+    }
+  },
+
+  async downloadAndInstallApk(
+    url: string,
+    onProgress?: (percent: number) => void
+  ): Promise<{ ok: boolean; status?: string; message?: string; error?: string }> {
+    const native = getNative();
+    if (!native || typeof native.downloadAndInstallApk !== 'function') {
+      if (typeof window !== 'undefined') {
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = 'LaDouapp.apk';
+        a.rel = 'noopener noreferrer';
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+      }
+      return { ok: true, status: 'opened_browser' };
+    }
+    if (typeof window !== 'undefined' && onProgress) {
+      window.__ladouappUpdateProgress = (pct: number) => onProgress(pct);
+    }
+    try {
+      return await callNativeAsync<{ ok: boolean; status?: string; message?: string; error?: string }>(
+        (n, id) => n.downloadAndInstallApk(id, url),
+        180000
+      );
+    } finally {
+      if (typeof window !== 'undefined') {
+        delete window.__ladouappUpdateProgress;
+      }
     }
   }
 };

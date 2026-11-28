@@ -52,6 +52,12 @@ object DomainPolicy {
         return raw == GITHUB_RELEASES_PAGE || raw.startsWith(GITHUB_RELEASES_PREFIX)
     }
 
+    fun isAllowedGithubAssetRedirectHost(host: String?): Boolean {
+        val h = host?.trim()?.lowercase()?.trimEnd('.') ?: return false
+        if (h.isEmpty() || PRIVATE_HOST_REGEX.matches(h)) return false
+        return h == "github.com" || h.endsWith(".githubusercontent.com")
+    }
+
     fun isAllowedAssetUrl(url: String?): Boolean {
         val raw = url?.trim() ?: return false
         return raw.startsWith("$LOCAL_ASSET_ORIGIN/")
