@@ -1008,7 +1008,7 @@
                 {calendarStore.hasAdeSource ? `Actif · ${calendarStore.events.length} cours` : 'Non configuré'}
               </span>
             </div>
-            {#if !calendarStore.hasAdeSource && calendarStore.lastAdeDiagnostic}
+            {#if (!calendarStore.hasAdeSource || calendarStore.events.length === 0) && calendarStore.lastAdeDiagnostic}
               <div class="flex items-center justify-between gap-2 text-[10px]">
                 <span class="text-text-muted">Diagnostic ADE</span>
                 <span class="font-mono text-amber-500">{calendarStore.lastAdeDiagnostic}</span>

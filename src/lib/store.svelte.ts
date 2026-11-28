@@ -404,24 +404,31 @@ export function createCalendarStore() {
     mailError?: string;
   }> {
     error = null;
-    const res = await nativeBridge.startCasSetup(enableMail);
-    if (res.bootstrap) {
-      applyBootstrap(res.bootstrap);
-      await savePreferences();
+    try {
+      const res = await nativeBridge.startCasSetup(enableMail);
+      if (res.bootstrap) {
+        applyBootstrap(res.bootstrap);
+        await savePreferences();
+      }
+      return {
+        ok: Boolean(res.ok),
+        error: res.error,
+        hasAde: res.hasAde,
+        adeEventsCount: res.adeEventsCount,
+        adeDiagnostic: res.adeDiagnostic,
+        detectedGroup: res.detectedGroup,
+        detectedFormation: res.detectedFormation,
+        hasTomussRss: res.hasTomussRss,
+        hasTomussSnapshot: res.hasTomussSnapshot,
+        mailConnected: res.mailConnected,
+        mailError: res.mailError
+      };
+    } catch (e: any) {
+      return {
+        ok: false,
+        error: e?.message || 'Erreur lors de la configuration CAS.'
+      };
     }
-    return {
-      ok: Boolean(res.ok),
-      error: res.error,
-      hasAde: res.hasAde,
-      adeEventsCount: res.adeEventsCount,
-      adeDiagnostic: res.adeDiagnostic,
-      detectedGroup: res.detectedGroup,
-      detectedFormation: res.detectedFormation,
-      hasTomussRss: res.hasTomussRss,
-      hasTomussSnapshot: res.hasTomussSnapshot,
-      mailConnected: res.mailConnected,
-      mailError: res.mailError
-    };
   }
 
   async function setupManualLinks(

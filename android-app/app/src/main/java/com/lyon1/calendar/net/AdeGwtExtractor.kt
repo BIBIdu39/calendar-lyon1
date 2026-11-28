@@ -443,6 +443,12 @@ object AdeGwtExtractor {
                 regexGroupCounts[g] = (regexGroupCounts[g] ?: 0) + bonus
             }
         }
+        if (displayMatch != null) {
+            for (g in extractTomussGroupsFromHtml(html)) {
+                val bonus = groupSpecificityRank(g)
+                regexGroupCounts[g] = (regexGroupCounts[g] ?: 0) + bonus
+            }
+        }
 
         val structuredGroups = structuredGroupCounts.entries
             .sortedWith(
@@ -790,6 +796,7 @@ object AdeGwtExtractor {
         var lastTriedIds = ""
         var lastTreeDiag = "none"
         var lastSearchDiag = "none"
+        var lastEvalDiag = "0/0"
 
         val candidatePages = listOf(EDT_DIRECT_INDEX_URL, EDT_MYPLANNING_URL)
         for ((idx, targetPage) in candidatePages.withIndex()) {
@@ -813,6 +820,7 @@ object AdeGwtExtractor {
                 if (pageOut.triedIds.isNotEmpty()) lastTriedIds = pageOut.triedIds
                 if (pageOut.treeDiag != "none") lastTreeDiag = pageOut.treeDiag
                 if (pageOut.searchDiag != "none") lastSearchDiag = pageOut.searchDiag
+                if (pageOut.evalDiag != "0/0") lastEvalDiag = pageOut.evalDiag
                 if (pageOut.result != null) {
                     return AdeDiscoveryOutcome(pageOut.result, "ok:${pageOut.result.source}")
                 }
@@ -879,7 +887,7 @@ object AdeGwtExtractor {
         } catch (_: Exception) {
         }
 
-        val noMatchSummary = "no_match(g=${profile.groups.size},p=$projectsSeenCount,ids=$lastTriedIds,f=$foldersSeenCount,tr=$lastTreeDiag,sr=$lastSearchDiag)"
+        val noMatchSummary = "no_match(g=${profile.groups.size},p=$projectsSeenCount,ids=$lastTriedIds,f=$foldersSeenCount,tr=$lastTreeDiag,sr=$lastSearchDiag,ev=$lastEvalDiag)"
         val diag = when {
             "gwt_login_ok" in diagnostics ->
                 if ("no_events" in diagnostics) "no_events" else noMatchSummary
@@ -898,7 +906,8 @@ object AdeGwtExtractor {
         val foldersCount: Int,
         val triedIds: String = "",
         val treeDiag: String = "none",
-        val searchDiag: String = "none"
+        val searchDiag: String = "none",
+        val evalDiag: String = "0/0"
     )
 
     private fun tryDiscoverOnPage(
@@ -1040,11 +1049,38 @@ object AdeGwtExtractor {
         var totalFoldersSeen = 0
         var lastTreeDiag = "none"
         var lastSearchDiag = "none"
+        var lastEvalDiag = "0/0"
         val triedIdList = mutableListOf<String>()
         val triedProjects = orderedProjectIds.take(8)
         for (projectId in triedProjects) {
             triedIdList.add(projectId)
             callLoadProject(client, jar, cfg, clientIdToken, projectId, finalUrl)
+
+            val evaluatedMap = LinkedHashMap<String, EvaluatedCandidate>()
+            val probedIds = HashSet<String>()
+
+            fun probeCandidates(pool: List<ResourceCandidate>, maxProbes: Int, maxValidAdds: Int, budgetMs: Long) {
+                val deadline = System.currentTimeMillis() + budgetMs
+                var probes = 0
+                var validAdds = 0
+                val ordered = pool
+                    .filter { !probedIds.contains(it.id) }
+                    .sortedWith(
+                        compareByDescending<ResourceCandidate> { isAlternanceLabel(it.fullPath) == profile.isAlternance }
+                            .thenByDescending { it.score }
+                    )
+                for (cand in ordered) {
+                    if (probes >= maxProbes || validAdds >= maxValidAdds) break
+                    if (evaluatedMap.isNotEmpty() && System.currentTimeMillis() >= deadline) break
+                    probedIds.add(cand.id)
+                    probes++
+                    val icsUrl = buildAdeIcsUrl(cand.id, projectId)
+                    val ics = fetchIcsWithFallback(client, jar, icsUrl, requireEvents = true) ?: continue
+                    val eval = evaluateIcsCandidate(ics, cand, profile, profile.groups.firstOrNull() ?: "")
+                    evaluatedMap[cand.id] = EvaluatedCandidate(cand, icsUrl, ics, eval)
+                    validAdds++
+                }
+            }
 
             // Strategy A: Student's own linked resource ID (GWT String in stringTable e.g. "47168,12102", or token)
             val linkedPayload = listOf(
@@ -1061,12 +1097,13 @@ object AdeGwtExtractor {
             val linkedParsed = linkedRaw?.let { parseGwtResponse(it) }
             if (linkedParsed != null) {
                 for (resSpec in extractResourceIdsFromGwtResponse(linkedParsed)) {
+                    probedIds.add(resSpec)
                     val icsUrl = buildAdeIcsUrl(resSpec, projectId)
                     val icsContent = fetchIcsWithFallback(client, jar, icsUrl, requireEvents = true)
                     if (icsContent != null) {
                         val metrics = analyzeIcsMetrics(icsContent)
+                        val groupLabel = profile.structuredGroups.firstOrNull() ?: profile.groups.firstOrNull()
                         if (metrics.eventsCount >= 25) {
-                            val groupLabel = profile.structuredGroups.firstOrNull() ?: profile.groups.firstOrNull()
                             val info = AdeCandidateInfo(
                                 resourceId = resSpec,
                                 projectId = projectId,
@@ -1090,6 +1127,11 @@ object AdeGwtExtractor {
                                 discoveredProjects.size,
                                 totalFoldersSeen
                             )
+                        } else {
+                            val fallbackLabel = groupLabel ?: "Lié ADE ($resSpec)"
+                            val cand = ResourceCandidate(resSpec, fallbackLabel, 60, fallbackLabel)
+                            val eval = evaluateIcsCandidate(icsContent, cand, profile, fallbackLabel)
+                            evaluatedMap[resSpec] = EvaluatedCandidate(cand, icsUrl, icsContent, eval)
                         }
                     } else {
                         diagnostics.add("no_events")
@@ -1098,7 +1140,7 @@ object AdeGwtExtractor {
             }
 
             // Strategy B: Saved / favorite resources from WebClientServiceProxy.method26getSavedProperties
-            val savedResult = trySavedPropertiesStrategy(
+            val savedOut = trySavedPropertiesStrategy(
                 client = client,
                 jar = jar,
                 cfg = cfg,
@@ -1108,8 +1150,12 @@ object AdeGwtExtractor {
                 profile = profile,
                 diagnostics = diagnostics
             )
-            if (savedResult != null) {
-                return PageDiscoveryOutcome(savedResult, discoveredProjects.size, totalFoldersSeen)
+            if (savedOut.immediate != null) {
+                return PageDiscoveryOutcome(savedOut.immediate, discoveredProjects.size, totalFoldersSeen)
+            }
+            for (item in savedOut.evaluated) {
+                probedIds.add(item.cand.id)
+                evaluatedMap[item.cand.id] = item
             }
 
             // Strategy C: Search student's Tomuss groups/formation & collect matching ADE folders
@@ -1123,20 +1169,13 @@ object AdeGwtExtractor {
             )
             lastSearchDiag = searchPool.diag
             totalFoldersSeen += searchPool.seedFolders.size
+            probeCandidates(searchPool.candidates, maxProbes = 24, maxValidAdds = 6, budgetMs = 7_000L)
 
-            val mergedCandMap = LinkedHashMap<String, ResourceCandidate>()
-            for (c in searchPool.candidates) {
-                val prev = mergedCandMap[c.id]
-                if (prev == null || c.score > prev.score) {
-                    mergedCandMap[c.id] = c
-                }
+            val fullConsistentCount = evaluatedMap.values.count {
+                it.eval.eventsCount >= 40 && it.eval.activeWeeks >= 8 && it.eval.isAlternance == profile.isAlternance
             }
-
-            val matchingPoolCount = mergedCandMap.values.count {
-                isAlternanceLabel(it.fullPath) == profile.isAlternance
-            }
-            // Strategy D: Walk ADE tree whenever search didn't yield enough mode-consistent candidates
-            if (matchingPoolCount < 4) {
+            // Strategy D: Walk ADE tree whenever actual valid ICS feeds are insufficient
+            if (fullConsistentCount < 2) {
                 val treePool = collectTreeCandidatesInProject(
                     client = client,
                     jar = jar,
@@ -1148,35 +1187,12 @@ object AdeGwtExtractor {
                 )
                 lastTreeDiag = treePool.diag
                 totalFoldersSeen += treePool.openedFolders
-                for (c in treePool.candidates) {
-                    val prev = mergedCandMap[c.id]
-                    if (prev == null) {
-                        mergedCandMap[c.id] = c
-                    } else if (c.score > prev.score) {
-                        mergedCandMap[c.id] = c.copy(
-                            fullPath = if (c.fullPath.length >= prev.fullPath.length) c.fullPath else prev.fullPath
-                        )
-                    }
-                }
+                probeCandidates(treePool.candidates, maxProbes = 24, maxValidAdds = 6, budgetMs = 7_000L)
             }
 
-            val orderedCandidates = mergedCandMap.values.sortedWith(
-                compareByDescending<ResourceCandidate> { isAlternanceLabel(it.fullPath) == profile.isAlternance }
-                    .thenByDescending { it.score }
-            )
-
-            val evaluated = ArrayList<EvaluatedCandidate>()
-            val evalDeadline = System.currentTimeMillis() + 15_000L
-            for (cand in orderedCandidates.take(14)) {
-                if (evaluated.isNotEmpty() && System.currentTimeMillis() >= evalDeadline) break
-                val icsUrl = buildAdeIcsUrl(cand.id, projectId)
-                val ics = fetchIcsWithFallback(client, jar, icsUrl, requireEvents = true) ?: continue
-                val eval = evaluateIcsCandidate(ics, cand, profile, profile.groups.firstOrNull() ?: "")
-                evaluated.add(EvaluatedCandidate(cand, icsUrl, ics, eval))
-            }
-
-            if (evaluated.isNotEmpty()) {
-                val ranked = evaluated.sortedWith(
+            lastEvalDiag = "${evaluatedMap.size}/${probedIds.size}"
+            if (evaluatedMap.isNotEmpty()) {
+                val ranked = evaluatedMap.values.sortedWith(
                     compareByDescending<EvaluatedCandidate> { it.eval.score }
                         .thenByDescending { it.eval.activeWeeks }
                         .thenByDescending { it.eval.eventsCount }
@@ -1206,7 +1222,14 @@ object AdeGwtExtractor {
                     detectedFormation = profile.formation,
                     candidates = candidateInfos
                 )
-                return PageDiscoveryOutcome(result, discoveredProjects.size, totalFoldersSeen)
+                return PageDiscoveryOutcome(
+                    result = result,
+                    projectsCount = discoveredProjects.size,
+                    foldersCount = totalFoldersSeen,
+                    treeDiag = lastTreeDiag,
+                    searchDiag = lastSearchDiag,
+                    evalDiag = lastEvalDiag
+                )
             }
         }
 
@@ -1216,7 +1239,8 @@ object AdeGwtExtractor {
             foldersCount = totalFoldersSeen,
             triedIds = triedIdList.joinToString(","),
             treeDiag = lastTreeDiag,
-            searchDiag = lastSearchDiag
+            searchDiag = lastSearchDiag,
+            evalDiag = lastEvalDiag
         )
     }
 
@@ -1305,6 +1329,11 @@ object AdeGwtExtractor {
         return ids.toList()
     }
 
+    private data class SavedPropertiesOutcome(
+        val immediate: AdeDiscoveryResult? = null,
+        val evaluated: List<EvaluatedCandidate> = emptyList()
+    )
+
     private fun trySavedPropertiesStrategy(
         client: OkHttpClient,
         jar: EphemeralCookieJar,
@@ -1314,7 +1343,7 @@ object AdeGwtExtractor {
         referer: String,
         profile: TomussStudentProfile,
         diagnostics: MutableSet<String>
-    ): AdeDiscoveryResult? {
+    ): SavedPropertiesOutcome {
         val payload = listOf(
             "7", "0", "6",
             EDT_GWT_BASE,
@@ -1325,8 +1354,8 @@ object AdeGwtExtractor {
             "1", "2", "3", "4", "2", "5", "6",
             clientIdToken, "0", ""
         ).joinToString("|")
-        val raw = callGwtRpc(client, jar, cfg, "WebClientServiceProxy", payload, referer) ?: return null
-        val parsed = parseGwtResponse(raw) ?: return null
+        val raw = callGwtRpc(client, jar, cfg, "WebClientServiceProxy", payload, referer) ?: return SavedPropertiesOutcome()
+        val parsed = parseGwtResponse(raw) ?: return SavedPropertiesOutcome()
 
         val strTableSize = parsed.stringTable.size
         val tokenIds = LinkedHashSet<String>()
@@ -1385,7 +1414,7 @@ object AdeGwtExtractor {
             val eval = evaluateIcsCandidate(ics, cand, profile, groupLabel)
             evaluatedSaved.add(EvaluatedCandidate(cand, icsUrl, ics, eval))
         }
-        if (evaluatedSaved.isEmpty()) return null
+        if (evaluatedSaved.isEmpty()) return SavedPropertiesOutcome()
 
         val ranked = evaluatedSaved.sortedWith(
             compareByDescending<EvaluatedCandidate> { it.eval.score }
@@ -1393,9 +1422,11 @@ object AdeGwtExtractor {
                 .thenByDescending { it.eval.eventsCount }
         )
         val best = ranked.first()
-        // Only short-circuit with SavedProperties when the feed is full-semester & mode-consistent
-        if (best.eval.eventsCount < 40 || best.eval.activeWeeks < 8 || best.eval.isAlternance != profile.isAlternance) {
-            return null
+        val isCompleteMatch = best.eval.eventsCount >= 40 &&
+            best.eval.activeWeeks >= 8 &&
+            best.eval.isAlternance == profile.isAlternance
+        if (!isCompleteMatch) {
+            return SavedPropertiesOutcome(immediate = null, evaluated = ranked)
         }
         val candidateInfos = ranked.take(8).map { item ->
             AdeCandidateInfo(
@@ -1408,15 +1439,18 @@ object AdeGwtExtractor {
                 score = item.eval.score
             )
         }
-        return AdeDiscoveryResult(
-            icsUrl = best.icsUrl,
-            icsContent = best.icsContent,
-            projectId = projectId,
-            resourceId = best.cand.id,
-            source = "saved",
-            detectedGroup = profile.structuredGroups.firstOrNull() ?: profile.groups.firstOrNull(),
-            detectedFormation = profile.formation,
-            candidates = candidateInfos
+        return SavedPropertiesOutcome(
+            immediate = AdeDiscoveryResult(
+                icsUrl = best.icsUrl,
+                icsContent = best.icsContent,
+                projectId = projectId,
+                resourceId = best.cand.id,
+                source = "saved",
+                detectedGroup = profile.structuredGroups.firstOrNull() ?: profile.groups.firstOrNull(),
+                detectedFormation = profile.formation,
+                candidates = candidateInfos
+            ),
+            evaluated = ranked
         )
     }
 
@@ -2166,6 +2200,12 @@ object AdeGwtExtractor {
         val out = LinkedHashMap<String, ResourceCandidate>()
         val targetNorm = normalizeAsciiUpper(queryGroup.trim())
 
+        val isGenericQuery = targetNorm in setOf(
+            "INFORMATIQUE", "BUT 1", "BUT 2", "BUT 3", "BUT1", "BUT2", "BUT3",
+            "S1", "S2", "S3", "S4", "S5", "S6"
+        )
+        val isIutProfile = profile.departmentKeywords.any { it.equals("IUT", ignoreCase = true) }
+
         fun upsert(id: Int, name: String, score: Int, fullPath: String) {
             if (id <= 100) return
             val key = id.toString()
@@ -2196,6 +2236,12 @@ object AdeGwtExtractor {
             ) {
                 pathBonus += 25
             }
+            if (isIutProfile) {
+                if (ancestorNorm.contains("IUT")) pathBonus += 50
+                else if (Regex("\\b(LICENCE|MASTER|DOCTORAT|L1|L2|L3|M1|M2)\\b").containsMatchIn(ancestorNorm)) {
+                    pathBonus -= 45
+                }
+            }
 
             for (leaf in node.leaves) {
                 val lid = leaf.id ?: continue
@@ -2204,10 +2250,14 @@ object AdeGwtExtractor {
                 val fullPath = (nextAncestors + leaf.name).filter { it.isNotBlank() }.joinToString(" / ")
                 val pathAlt = isAlternanceLabel(fullPath)
                 var score = (if (bucket == -1) 160 else 50) + pathBonus
-                if (leafName == targetNorm) score += 140
-                else if (Regex("\\b${Regex.escape(targetNorm)}\\b").containsMatchIn(leafName)) score += 100
-                else if (leafName.contains(targetNorm)) score += 70
-                else if (leafName.isEmpty()) score += 40
+                if (isGenericQuery) {
+                    if (leafName.contains(targetNorm)) score += 30
+                } else {
+                    if (leafName == targetNorm) score += 140
+                    else if (Regex("\\b${Regex.escape(targetNorm)}\\b").containsMatchIn(leafName)) score += 100
+                    else if (leafName.contains(targetNorm)) score += 70
+                    else if (leafName.isEmpty()) score += 40
+                }
                 if (!profile.isAlternance && pathAlt) score -= 60
                 else if (profile.isAlternance && pathAlt) score += 60
                 upsert(lid, leaf.name, score, fullPath)
@@ -2266,11 +2316,15 @@ object AdeGwtExtractor {
 
         // 1. Prefer anonymous fetch without cookies so WorkManager can refresh cleanly offline of CAS
         val anonRes = Lyon1HttpClient.fetchLyon1Feed(url)
-        if (anonRes is FetchResult.Success && matchesCriteria(anonRes.body)) {
-            return anonRes.body
+        if (anonRes is FetchResult.Success && anonRes.body.contains("BEGIN:VCALENDAR", ignoreCase = true)) {
+            if (!requireEvents || anonRes.body.contains("BEGIN:VEVENT", ignoreCase = true)) {
+                return anonRes.body
+            }
+            // Valid anonymous VCALENDAR returned 0 events: avoid a redundant cookie-authenticated HTTP roundtrip
+            return null
         }
 
-        // 2. Fallback with ephemeral session cookies if anonymous fetch failed or returned empty
+        // 2. Fallback with ephemeral session cookies only when anonymous fetch failed or did not return an ICS
         val res = fetchWithRedirects(
             client = authedClient,
             jar = jar,

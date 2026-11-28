@@ -103,7 +103,10 @@ function getNative(): LaDouappAndroidInterface | null {
   return null;
 }
 
-function callNativeAsync<T>(invoker: (native: LaDouappAndroidInterface, reqId: string) => void): Promise<T> {
+function callNativeAsync<T>(
+  invoker: (native: LaDouappAndroidInterface, reqId: string) => void,
+  timeoutMs = 60000
+): Promise<T> {
   const native = getNative();
   if (!native) {
     return Promise.reject(new Error('Native bridge unavailable'));
@@ -115,7 +118,7 @@ function callNativeAsync<T>(invoker: (native: LaDouappAndroidInterface, reqId: s
         pendingCalls.delete(reqId);
         reject(new Error('Délai de réponse dépassé.'));
       }
-    }, 60000);
+    }, timeoutMs);
 
     pendingCalls.set(reqId, (rawJson: string) => {
       clearTimeout(timeout);
@@ -198,7 +201,7 @@ export const nativeBridge = {
         error: "La WebView CAS jetable s'exécute uniquement dans l'application Android LaDouapp."
       };
     }
-    return callNativeAsync<NativeActionResult>((n, id) => n.startCasSetup(id, enableMail));
+    return callNativeAsync<NativeActionResult>((n, id) => n.startCasSetup(id, enableMail), 300000);
   },
 
   async saveManualConfig(adeUrl: string, tomussRssUrl: string): Promise<NativeActionResult> {
