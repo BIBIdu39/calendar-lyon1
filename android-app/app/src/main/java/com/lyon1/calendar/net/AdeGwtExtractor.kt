@@ -4,11 +4,13 @@ import com.lyon1.calendar.security.DomainPolicy
 import com.lyon1.calendar.security.SafeLog
 import okhttp3.Cookie
 import okhttp3.CookieJar
+import okhttp3.FormBody
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
@@ -93,6 +95,41 @@ object AdeGwtExtractor {
         val score: Int
     )
 
+    private data class AdeResourceBaseInfo(
+        val id: Int?,
+        val isFolder: Boolean,
+        val j: Int?,
+        val f: Int?,
+        val r: Int?,
+        val g: Int?,
+        val p: Int?,
+        val o: Boolean,
+        val category: String,
+        val name: String
+    )
+
+    private data class AdeTreeNode(
+        val id: Int? = -100,
+        val isFolder: Boolean = true,
+        val j: Int? = -1,
+        val f: Int? = -1,
+        val r: Int? = -1,
+        val g: Int? = -1,
+        val p: Int? = 0,
+        val o: Boolean = false,
+        val category: String = "",
+        val name: String = "",
+        val extraA: String = "",
+        val extraB: Int = 0,
+        val extraD: Int = 0
+    )
+
+    private data class AdeTreeChildren(
+        val parent: AdeTreeNode,
+        val children: List<AdeTreeNode>,
+        val hasMore: Boolean
+    )
+
     private class EphemeralCookieJar : CookieJar {
         private val store = mutableListOf<Cookie>()
 
@@ -104,9 +141,16 @@ object AdeGwtExtractor {
                 val name = part.substring(0, eq).trim()
                 val value = part.substring(eq + 1).trim()
                 if (name.isEmpty()) continue
+                val resolvedPath = if (domain.equals("cas.univ-lyon1.fr", ignoreCase = true) &&
+                    name.startsWith("TGC", ignoreCase = true)
+                ) {
+                    "/cas"
+                } else {
+                    path
+                }
                 val cookie = Cookie.Builder()
                     .domain(domain)
-                    .path(path)
+                    .path(resolvedPath)
                     .name(name)
                     .value(value)
                     .secure()
@@ -130,7 +174,9 @@ object AdeGwtExtractor {
         }
 
         fun hasCasSessionCookie(): Boolean = store.any {
-            it.domain.equals("cas.univ-lyon1.fr", ignoreCase = true) && it.value.isNotBlank()
+            it.domain.equals("cas.univ-lyon1.fr", ignoreCase = true) &&
+                it.name.startsWith("TGC", ignoreCase = true) &&
+                it.value.isNotBlank()
         }
 
         override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
@@ -303,10 +349,10 @@ object AdeGwtExtractor {
                                 val isGroupCol = !isGradeType && (
                                     colType == "group" || colType == "groupe" ||
                                         Regex(
-                                            """^(groupe|group|groupe\s*td|groupe\s*tp|sous[-_\s]?groupe|demi[-_\s]?groupe|td|tp|classe|parcours|section)$""",
+                                            "^(groupe|group|groupe\\s*td|groupe\\s*tp|sous[-_\\s]?groupe|demi[-_\\s]?groupe|classe|parcours|section|gr|grp|gpe)$",
                                             RegexOption.IGNORE_CASE
                                         ).matches(colTitle) ||
-                                        Regex("""group|groupe""", RegexOption.IGNORE_CASE).containsMatchIn(colId)
+                                        Regex("group|groupe", RegexOption.IGNORE_CASE).containsMatchIn(colId)
                                     )
                                 if (!isGroupCol || cIdx >= line.length()) continue
 
@@ -325,11 +371,18 @@ object AdeGwtExtractor {
                                 }
                                 if (Regex("^\\d{6,}$").matches(cleanVal)) continue
 
+                                val ignoredStatus = setOf(
+                                    "ABJ", "ABI", "ABS", "NE", "NA", "NC", "OK",
+                                    "NON", "OUI", "PRESENT", "ABSENT", "DISP",
+                                    "VAL", "DEF", "ADM", "AJ", "TRUE", "FALSE"
+                                )
                                 for (part in cleanVal.split(Regex("[,;/]"))) {
                                     val token = part.trim()
-                                    if (token.length in 2..20 && !Regex("^\\d+$").matches(token)) {
-                                        groupCounts[token] = (groupCounts[token] ?: 0) + 1
-                                    }
+                                    if (token.length !in 2..20) continue
+                                    if (Regex("^\\d+(?:[.,]\\d+)?(?:\\s*/\\s*\\d+)?$").matches(token)) continue
+                                    if (token.uppercase(Locale.US) in ignoredStatus) continue
+                                    val weight = if (Regex("^G\\d+S\\d+[A-Z]?$", RegexOption.IGNORE_CASE).matches(token)) 2 else 1
+                                    groupCounts[token] = (groupCounts[token] ?: 0) + weight
                                 }
                             }
                         }
@@ -338,21 +391,26 @@ object AdeGwtExtractor {
             } catch (_: Exception) {
                 // Fallback to regex extraction below
             }
+            for (g in extractTomussGroupsFromHtml(rawJson)) {
+                val bonus = if (Regex("^G\\d+S\\d+[A-Z]?$", RegexOption.IGNORE_CASE).matches(g)) 4 else 2
+                groupCounts[g] = (groupCounts[g] ?: 0) + bonus
+            }
+        }
+
+        for (g in extractTomussGroupsFromHtml(html)) {
+            val bonus = if (Regex("^G\\d+S\\d+[A-Z]?$", RegexOption.IGNORE_CASE).matches(g)) 3 else 1
+            groupCounts[g] = (groupCounts[g] ?: 0) + bonus
         }
 
         val sortedGroups = groupCounts.entries
             .sortedWith(
-                compareByDescending<Map.Entry<String, Int>> { it.value }
-                    .thenByDescending { it.key.matches(Regex("^G\\d+S\\d+[A-Z]$", RegexOption.IGNORE_CASE)) }
+                compareByDescending<Map.Entry<String, Int>> { it.key.matches(Regex("^G\\d+S\\d+[A-Z]$", RegexOption.IGNORE_CASE)) }
                     .thenByDescending { it.key.matches(Regex("^G\\d+S\\d+$", RegexOption.IGNORE_CASE)) }
+                    .thenByDescending { it.value }
                     .thenByDescending { it.key.length }
             )
             .map { it.key }
             .toMutableList()
-
-        if (sortedGroups.isEmpty()) {
-            sortedGroups.addAll(extractTomussGroupsFromHtml(html))
-        }
 
         val ueList = ueCodes.toList()
         val combinedText = normalizeAsciiUpper((ueList + tableTitles + semesterNames).joinToString(" "))
@@ -425,11 +483,11 @@ object AdeGwtExtractor {
     }
 
     /**
-     * Regex fallback to extract group tokens from HTML if display_update had no group columns.
+     * Regex extractor for student group tokens in Tomuss HTML / display_update payloads.
      */
     fun extractTomussGroupsFromHtml(html: String?): List<String> {
         if (html.isNullOrBlank()) return emptyList()
-        return Regex("""\b(G\d+S\d+[A-Z]?|G\d+[A-Z]|TP[A-Z0-9]{1,3}|TD\s*\d+)\b""")
+        return Regex("\\b(G\\d+S\\d+[A-Z]?|G\\d+[A-Z]|BUT\\s*[1-3][A-Z0-9-]{0,8}|TP[A-Z0-9]{1,3}|TD\\s*\\d+)\\b")
             .findAll(html)
             .map { it.groupValues[1].trim() }
             .distinct()
@@ -469,19 +527,20 @@ object AdeGwtExtractor {
         currentPageUrl: String?,
         currentPageHtml: String?,
         hintGroups: List<String> = emptyList(),
-        studentProfile: TomussStudentProfile? = null
+        studentProfile: TomussStudentProfile? = null,
+        directTicketUrl: String? = null
     ): AdeDiscoveryOutcome {
         val profile = studentProfile ?: TomussStudentProfile(groups = hintGroups)
         val jar = EphemeralCookieJar().apply {
             seedHeader("edt.univ-lyon1.fr", "/", edtRootCookieHeader)
             seedHeader("edt.univ-lyon1.fr", "/direct", edtDirectCookieHeader)
-            // Seed all CAS cookies under "/" so /cas, /cas/, and /cas/login match cleanly once
             seedHeader("cas.univ-lyon1.fr", "/", casCookieHeader)
         }
 
         val hasAnySessionCookie = jar.hasCasSessionCookie() ||
             !edtDirectCookieHeader.isNullOrBlank() ||
-            !edtRootCookieHeader.isNullOrBlank()
+            !edtRootCookieHeader.isNullOrBlank() ||
+            !directTicketUrl.isNullOrBlank()
 
         val client = OkHttpClient.Builder()
             .cookieJar(jar)
@@ -491,14 +550,136 @@ object AdeGwtExtractor {
             .followSslRedirects(false)
             .build()
 
+        return runDiscoveryPipeline(
+            client = client,
+            jar = jar,
+            initialDirectPageRes = null,
+            directTicketUrl = directTicketUrl,
+            currentPageUrl = currentPageUrl,
+            currentPageHtml = currentPageHtml,
+            hasEdtSession = !edtDirectCookieHeader.isNullOrBlank(),
+            hasAnySessionCookie = hasAnySessionCookie,
+            profile = profile
+        )
+    }
+
+    /**
+     * Port of backup-v1-base authenticateLyon1(): performs an HTTPS-only CAS login against
+     * edt.univ-lyon1.fr/direct/index.jsp in RAM without touching WebView cookies, preserving the
+     * fresh ST ticket & /direct JSESSIONID immediately for GWT-RPC discovery.
+     */
+    fun discoverWithDirectCasLogin(
+        username: String,
+        password: String,
+        studentProfile: TomussStudentProfile? = null
+    ): AdeDiscoveryOutcome {
+        val cleanUser = username.trim()
+        if (cleanUser.isEmpty() || password.isEmpty()) {
+            return AdeDiscoveryOutcome(null, "direct_cas_missing_creds")
+        }
+
+        val profile = studentProfile ?: TomussStudentProfile()
+        val jar = EphemeralCookieJar()
+        val client = OkHttpClient.Builder()
+            .cookieJar(jar)
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(20, TimeUnit.SECONDS)
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .build()
+
+        val loginServiceUrl = buildCasServiceUrl(EDT_DIRECT_INDEX_URL)
+        val initPage = fetchWithRedirects(client, jar, loginServiceUrl)
+            ?: return AdeDiscoveryOutcome(null, "direct_cas_unreachable")
+
+        val execMatch = Regex(
+            "<input[^>]*name=[\"']execution[\"'][^>]*value=[\"']([^\"']+)[\"']|<input[^>]*value=[\"']([^\"']+)[\"'][^>]*name=[\"']execution[\"']",
+            RegexOption.IGNORE_CASE
+        ).find(initPage.body)
+        val execution = execMatch?.let {
+            it.groupValues[1].ifEmpty { it.groupValues[2] }
+        }?.trim()
+
+        if (execution.isNullOrEmpty()) {
+            // If CAS already auto-redirected to EDT (unlikely on fresh jar), proceed cleanly
+            if (!initPage.finalUrl.contains("cas.univ-lyon1.fr")) {
+                return runDiscoveryPipeline(
+                    client = client,
+                    jar = jar,
+                    initialDirectPageRes = initPage,
+                    directTicketUrl = null,
+                    currentPageUrl = initPage.finalUrl,
+                    currentPageHtml = initPage.body,
+                    hasEdtSession = true,
+                    hasAnySessionCookie = true,
+                    profile = profile
+                )
+            }
+            return AdeDiscoveryOutcome(null, "direct_cas_no_exec")
+        }
+
+        val formBody = FormBody.Builder()
+            .add("username", cleanUser)
+            .add("password", password)
+            .add("execution", execution)
+            .add("_eventId", "submit")
+            .add("geolocation", "")
+            .build()
+
+        val authResult = fetchWithRedirects(
+            client = client,
+            jar = jar,
+            startUrl = initPage.finalUrl,
+            method = "POST",
+            body = formBody,
+            extraHeaders = mapOf(
+                "Origin" to "https://cas.univ-lyon1.fr",
+                "Referer" to initPage.finalUrl
+            )
+        ) ?: return AdeDiscoveryOutcome(null, "direct_cas_post_fail")
+
+        val stayedOnCas = authResult.finalUrl.contains("cas.univ-lyon1.fr/cas/login")
+        val hasCasError = Regex(
+            "invalid credentials|identifiant ou mot de passe|authentication failed|loginErrorsPanel|errormessage",
+            RegexOption.IGNORE_CASE
+        ).containsMatchIn(authResult.body)
+        if ((stayedOnCas && !jar.hasCasSessionCookie()) || (stayedOnCas && hasCasError)) {
+            return AdeDiscoveryOutcome(null, "direct_cas_rejected")
+        }
+
+        val prefetchedDirect = if (!stayedOnCas) authResult else null
+        return runDiscoveryPipeline(
+            client = client,
+            jar = jar,
+            initialDirectPageRes = prefetchedDirect,
+            directTicketUrl = null,
+            currentPageUrl = authResult.finalUrl,
+            currentPageHtml = if (!stayedOnCas) authResult.body else null,
+            hasEdtSession = !stayedOnCas,
+            hasAnySessionCookie = jar.hasCasSessionCookie() || !stayedOnCas,
+            profile = profile
+        )
+    }
+
+    private fun runDiscoveryPipeline(
+        client: OkHttpClient,
+        jar: EphemeralCookieJar,
+        initialDirectPageRes: RedirectPageResult?,
+        directTicketUrl: String?,
+        currentPageUrl: String?,
+        currentPageHtml: String?,
+        hasEdtSession: Boolean,
+        hasAnySessionCookie: Boolean,
+        profile: TomussStudentProfile
+    ): AdeDiscoveryOutcome {
         // 0. Direct hints in current HTML if already present
         if (!currentPageHtml.isNullOrBlank()) {
             val directMatch = Regex(
-                """https?://(?:edt|adelb)\.univ-lyon1\.fr/jsp/custom/modules/plannings/(?:anonymous_cal|direct_cal)\.jsp[^\s"'<>]+""",
+                "https?://(?:edt|adelb)\\.univ-lyon1\\.fr/jsp/custom/modules/plannings/(?:anonymous_cal|direct_cal)\\.jsp[^\\s\"'<>]+",
                 RegexOption.IGNORE_CASE
             ).find(currentPageHtml)
             if (directMatch != null) {
-                val url = DomainPolicy.normalizeCalendarUrl(directMatch.value)
+                val url = DomainPolicy.normalizeCalendarUrl(directMatch.value.replace("&amp;", "&"))
                 val ics = fetchIcsWithFallback(client, jar, url, requireEvents = true)
                 if (ics != null) {
                     val proj = Regex("projectId=(\\d+)").find(url)?.groupValues?.get(1) ?: "1"
@@ -521,20 +702,26 @@ object AdeGwtExtractor {
 
         val cfg = fetchGwtConfig(client, jar)
         val diagnostics = LinkedHashSet<String>()
+        var projectsSeenCount = 0
 
         val candidatePages = listOf(EDT_DIRECT_INDEX_URL, EDT_MYPLANNING_URL)
-        for (targetPage in candidatePages) {
+        for ((idx, targetPage) in candidatePages.withIndex()) {
             try {
-                val discovery = tryDiscoverOnPage(
+                val overrideUrl = if (idx == 0) directTicketUrl else null
+                val prefetched = if (idx == 0) initialDirectPageRes else null
+                val (discovery, projCount) = tryDiscoverOnPage(
                     client = client,
                     jar = jar,
                     cfg = cfg,
                     targetPageUrl = targetPage,
+                    overrideEntryUrl = overrideUrl,
+                    prefetchedPageRes = prefetched,
                     currentWebViewUrl = currentPageUrl,
-                    hasEdtSession = !edtDirectCookieHeader.isNullOrBlank(),
+                    hasEdtSession = hasEdtSession,
                     profile = profile,
                     diagnostics = diagnostics
                 )
+                if (projCount > projectsSeenCount) projectsSeenCount = projCount
                 if (discovery != null) {
                     return AdeDiscoveryOutcome(discovery, "ok:${discovery.source}")
                 }
@@ -552,11 +739,11 @@ object AdeGwtExtractor {
             } else if (portalRes != null) {
                 val html = portalRes.body
                 val directMatch = Regex(
-                    """https?://(?:edt|adelb)\.univ-lyon1\.fr/jsp/custom/modules/plannings/(?:anonymous_cal|direct_cal)\.jsp[^\s"'<>]+""",
+                    "https?://(?:edt|adelb)\\.univ-lyon1\\.fr/jsp/custom/modules/plannings/(?:anonymous_cal|direct_cal)\\.jsp[^\\s\"'<>]+",
                     RegexOption.IGNORE_CASE
                 ).find(html)
                 if (directMatch != null) {
-                    val url = DomainPolicy.normalizeCalendarUrl(directMatch.value)
+                    val url = DomainPolicy.normalizeCalendarUrl(directMatch.value.replace("&amp;", "&"))
                     val ics = fetchIcsWithFallback(client, jar, url, requireEvents = true)
                     if (ics != null) {
                         val proj = Regex("projectId=(\\d+)").find(url)?.groupValues?.get(1) ?: "1"
@@ -602,12 +789,12 @@ object AdeGwtExtractor {
         }
 
         val diag = when {
-            !hasAnySessionCookie -> "no_cas_cookie"
+            !hasAnySessionCookie -> "no_tgc"
             "no_events" in diagnostics -> "no_events"
             "gwt_login_fail" in diagnostics && "cas_redirect" !in diagnostics -> "gwt_login_fail"
             "cas_redirect" in diagnostics -> "cas_redirect"
             "gwt_login_fail" in diagnostics -> "gwt_login_fail"
-            else -> "no_match"
+            else -> "no_match(g=${profile.groups.size},p=$projectsSeenCount)"
         }
         return AdeDiscoveryOutcome(null, diag)
     }
@@ -617,20 +804,25 @@ object AdeGwtExtractor {
         jar: EphemeralCookieJar,
         cfg: GwtConfig,
         targetPageUrl: String,
+        overrideEntryUrl: String?,
+        prefetchedPageRes: RedirectPageResult?,
         currentWebViewUrl: String?,
         hasEdtSession: Boolean,
         profile: TomussStudentProfile,
         diagnostics: MutableSet<String>
-    ): AdeDiscoveryResult? {
-        val initialEntryUrl = if (!hasEdtSession && jar.hasCasSessionCookie()) {
-            buildCasServiceUrl(targetPageUrl)
-        } else {
-            targetPageUrl
+    ): Pair<AdeDiscoveryResult?, Int> {
+        var pageRes = prefetchedPageRes ?: run {
+            val initialEntryUrl = when {
+                !overrideEntryUrl.isNullOrBlank() && DomainPolicy.isAllowedLyon1Url(overrideEntryUrl) -> overrideEntryUrl
+                !hasEdtSession && jar.hasCasSessionCookie() -> buildCasServiceUrl(targetPageUrl)
+                else -> targetPageUrl
+            }
+            fetchWithRedirects(client, jar, initialEntryUrl) ?: return Pair(null, 0)
         }
-        var pageRes = fetchWithRedirects(client, jar, initialEntryUrl) ?: return null
+
         if (pageRes.finalUrl.contains("cas.univ-lyon1.fr/cas/login")) {
             diagnostics.add("cas_redirect")
-            return null
+            return Pair(null, 0)
         }
 
         var ticket = extractTicket(pageRes)
@@ -648,11 +840,12 @@ object AdeGwtExtractor {
             }
         }
         if (ticket == null) {
-            ticket = extractTicketFromUrl(currentWebViewUrl)
+            ticket = extractTicketFromUrl(overrideEntryUrl) ?: extractTicketFromUrl(currentWebViewUrl)
         }
 
         val finalUrl = pageRes.finalUrl
-        val isMyPlanning = targetPageUrl.contains("myplanning", ignoreCase = true)
+        val isMyPlanning = targetPageUrl.contains("myplanning", ignoreCase = true) ||
+            finalUrl.contains("myplanning", ignoreCase = true)
         val primaryProxy = if (isMyPlanning) "MyPlanningClientServiceProxy" else "WebClientServiceProxy"
         val secondaryProxy = if (isMyPlanning) "WebClientServiceProxy" else "MyPlanningClientServiceProxy"
 
@@ -689,7 +882,7 @@ object AdeGwtExtractor {
 
         if (loginParsed == null) {
             diagnostics.add("gwt_login_fail")
-            return null
+            return Pair(null, 0)
         }
 
         val discoveredProjects = extractProjectsFromLoginResponse(loginParsed).toMutableList()
@@ -717,14 +910,17 @@ object AdeGwtExtractor {
 
         val cal = Calendar.getInstance()
         val acadStart = if (cal.get(Calendar.MONTH) >= Calendar.AUGUST) cal.get(Calendar.YEAR) else cal.get(Calendar.YEAR) - 1
-        val yearTag = "$acadStart-${acadStart + 1}"
+        val yearTagFull = "$acadStart-${acadStart + 1}"
+        val yearTagShort = "$acadStart-${(acadStart + 1) % 100}"
 
         val orderedProjectIds = mutableListOf<String>()
         if (lastProjectId != null && !orderedProjectIds.contains(lastProjectId)) {
             orderedProjectIds.add(lastProjectId)
         }
         for ((id, name) in discoveredProjects) {
-            if (name.contains(yearTag) && !orderedProjectIds.contains(id)) orderedProjectIds.add(id)
+            if ((name.contains(yearTagFull) || name.contains(yearTagShort)) && !orderedProjectIds.contains(id)) {
+                orderedProjectIds.add(id)
+            }
         }
         for (id in listOf("1", "0", "2", "3")) {
             if (discoveredProjects.any { it.first == id } && !orderedProjectIds.contains(id)) {
@@ -758,14 +954,17 @@ object AdeGwtExtractor {
                     val icsUrl = buildAdeIcsUrl(resSpec, projectId)
                     val icsContent = fetchIcsWithFallback(client, jar, icsUrl, requireEvents = true)
                     if (icsContent != null) {
-                        return AdeDiscoveryResult(
-                            icsUrl = icsUrl,
-                            icsContent = icsContent,
-                            projectId = projectId,
-                            resourceId = resSpec,
-                            source = "linked",
-                            detectedGroup = profile.groups.firstOrNull(),
-                            detectedFormation = profile.formation
+                        return Pair(
+                            AdeDiscoveryResult(
+                                icsUrl = icsUrl,
+                                icsContent = icsContent,
+                                projectId = projectId,
+                                resourceId = resSpec,
+                                source = "linked",
+                                detectedGroup = profile.groups.firstOrNull(),
+                                detectedFormation = profile.formation
+                            ),
+                            discoveredProjects.size
                         )
                     } else {
                         diagnostics.add("no_events")
@@ -784,7 +983,7 @@ object AdeGwtExtractor {
                 profile = profile,
                 diagnostics = diagnostics
             )
-            if (savedResult != null) return savedResult
+            if (savedResult != null) return Pair(savedResult, discoveredProjects.size)
 
             // Strategy C: Search student's Tomuss groups & verify ICS content against student's UEs & teachers
             if (profile.groups.isNotEmpty()) {
@@ -797,11 +996,23 @@ object AdeGwtExtractor {
                     referer = finalUrl,
                     profile = profile
                 )
-                if (groupResult != null) return groupResult
+                if (groupResult != null) return Pair(groupResult, discoveredProjects.size)
             }
+
+            // Strategy D: Walk the ADE Trainees/Students folder tree via method4getChildren
+            val treeResult = walkTreeForStudentGroup(
+                client = client,
+                jar = jar,
+                cfg = cfg,
+                clientIdToken = clientIdToken,
+                projectId = projectId,
+                referer = finalUrl,
+                profile = profile
+            )
+            if (treeResult != null) return Pair(treeResult, discoveredProjects.size)
         }
 
-        return null
+        return Pair(null, discoveredProjects.size)
     }
 
     private fun getLastProjectId(
@@ -912,19 +1123,30 @@ object AdeGwtExtractor {
         val raw = callGwtRpc(client, jar, cfg, "WebClientServiceProxy", payload, referer) ?: return null
         val parsed = parseGwtResponse(raw) ?: return null
 
-        val specs = LinkedHashSet<String>()
-        specs.addAll(extractResourceIdsFromGwtResponse(parsed))
+        val strTableSize = parsed.stringTable.size
+        val tokenIds = LinkedHashSet<String>()
+        for (tok in parsed.tokens) {
+            if (!Regex("^\\d{3,7}$").matches(tok)) continue
+            val n = tok.toIntOrNull() ?: continue
+            // SavedProperties.d is a list of ADE resources whose integer IDs (b.k) live in parsed.tokens
+            if (n in 101..999_999 && n !in 1..strTableSize && n !in 1990..2100) {
+                tokenIds.add(tok)
+            }
+        }
+
+        val stringSpecs = LinkedHashSet<String>()
+        stringSpecs.addAll(extractResourceIdsFromGwtResponse(parsed))
 
         for (entry in parsed.stringTable) {
             val s = entry.trim()
             if (s.isEmpty() || s.startsWith("com.") || s.startsWith("java.")) continue
 
             for (m in Regex("""\b(\d{4,7}(?:,\d{4,7})+)\b""").findAll(s)) {
-                specs.add(m.groupValues[1])
+                stringSpecs.add(m.groupValues[1])
             }
             for (m in Regex("""(?:resources|resourceIds?)\s*[=:]\s*["']?([0-9,]+)""", RegexOption.IGNORE_CASE).findAll(s)) {
                 val clean = m.groupValues[1].trim(',')
-                if (clean.isNotEmpty()) specs.add(clean)
+                if (clean.isNotEmpty()) stringSpecs.add(clean)
             }
             // Strip dates/years before extracting standalone 4-7 digit IDs
             val cleaned = s
@@ -933,14 +1155,21 @@ object AdeGwtExtractor {
             for (m in Regex("""\b(\d{4,7})\b""").findAll(cleaned)) {
                 val n = m.groupValues[1].toIntOrNull() ?: continue
                 if (n in 101..9_999_999 && n !in 1990..2100) {
-                    specs.add(n.toString())
+                    stringSpecs.add(n.toString())
                 }
             }
         }
 
+        val specs = LinkedHashSet<String>()
+        if (tokenIds.size >= 2) {
+            specs.add(tokenIds.take(8).joinToString(","))
+        }
+        specs.addAll(tokenIds)
+        specs.addAll(stringSpecs)
+
         var bestResult: AdeDiscoveryResult? = null
         var bestScore = Int.MIN_VALUE
-        for (resSpec in specs.take(10)) {
+        for (resSpec in specs.take(14)) {
             val icsUrl = buildAdeIcsUrl(resSpec, projectId)
             val ics = fetchIcsWithFallback(client, jar, icsUrl, requireEvents = true)
             if (ics == null) {
@@ -960,7 +1189,7 @@ object AdeGwtExtractor {
                     detectedFormation = profile.formation
                 )
             }
-            if (score >= 40) return bestResult
+            if (score >= 70) return bestResult
         }
         return bestResult
     }
@@ -1014,7 +1243,7 @@ object AdeGwtExtractor {
             val parsed = parseGwtResponse(raw) ?: continue
             val candidates = extractTraineeCandidatesFromSearch(parsed, groupQuery, profile)
 
-            for (cand in candidates.take(8)) {
+            for (cand in candidates.take(20)) {
                 val icsUrl = buildAdeIcsUrl(cand.id, projectId)
                 val ics = fetchIcsWithFallback(client, jar, icsUrl, requireEvents = true) ?: continue
                 val matchScore = scoreIcsMatch(ics, cand, profile, groupQuery)
@@ -1045,6 +1274,9 @@ object AdeGwtExtractor {
     ): Int {
         var score = 5 + (cand.score / 20)
         val normIcs = normalizeAsciiUpper(icsContent)
+
+        val eventCount = Regex("BEGIN:VEVENT", RegexOption.IGNORE_CASE).findAll(icsContent).count()
+        score += minOf(eventCount, 60) / 3
 
         var ueMatches = 0
         for (code in profile.ueCodes) {
@@ -1103,6 +1335,11 @@ object AdeGwtExtractor {
             return if (r.isEmpty()) null else r.toIntOrNull()
         }
 
+        fun readDouble(): Double? {
+            val r = readQuotedRaw()
+            return if (r.isEmpty()) null else r.toDoubleOrNull()
+        }
+
         fun readBool(): Boolean = readQuotedRaw().equals("true", ignoreCase = true)
 
         fun readCount(): Int {
@@ -1124,12 +1361,16 @@ object AdeGwtExtractor {
         }
     }
 
-    private fun readResourceBase(cur: AdeCursor): Triple<Int?, String, String> {
+    private fun readResourceBaseFull(cur: AdeCursor): AdeResourceBaseInfo {
         cur.readHeader()
         val id = cur.readInt()
-        cur.readBool() // isFolder
-        cur.readInt(); cur.readInt(); cur.readInt(); cur.readInt(); cur.readInt()
-        cur.readBool()
+        val isFolder = cur.readBool()
+        val j = cur.readInt()
+        val f = cur.readInt()
+        val r = cur.readInt()
+        val g = cur.readInt()
+        val p = cur.readInt()
+        val o = cur.readBool()
         val fieldCount = cur.readCount()
         var foundName = ""
         for (fIdx in 0 until fieldCount) {
@@ -1147,7 +1388,240 @@ object AdeGwtExtractor {
         }
         val category = cur.readString().trim()
         val finalName = foundName.ifBlank { category }
-        return Triple(id, finalName, category)
+        return AdeResourceBaseInfo(id, isFolder, j, f, r, g, p, o, category, finalName)
+    }
+
+    private fun readResourceBase(cur: AdeCursor): Triple<Int?, String, String> {
+        val b = readResourceBaseFull(cur)
+        return Triple(b.id, b.name, b.category)
+    }
+
+    private fun readTreeNode(cur: AdeCursor): AdeTreeNode {
+        val base = readResourceBaseFull(cur)
+        val extraA = cur.readString()
+        val extraB = cur.readInt() ?: 0
+        val extraD = cur.readInt() ?: 0
+        val cCount = cur.readCount()
+        for (k in 0 until cCount) {
+            cur.readHeader()
+            cur.readInt(); cur.readString(); cur.readBool(); cur.readString()
+            cur.readInt(); cur.readDouble(); cur.readDouble(); cur.readBool()
+            cur.readHeader()
+            cur.readString(); cur.readString()
+            cur.readInt(); cur.readString(); cur.readString(); cur.readString()
+        }
+        val eCount = cur.readCount()
+        for (k in 0 until eCount) {
+            cur.readHeader()
+            cur.readInt(); cur.readString(); cur.readInt(); cur.readBool(); cur.readBool()
+        }
+        return AdeTreeNode(
+            id = base.id,
+            isFolder = base.isFolder,
+            j = base.j,
+            f = base.f,
+            r = base.r,
+            g = base.g,
+            p = base.p,
+            o = base.o,
+            category = base.category,
+            name = base.name,
+            extraA = extraA,
+            extraB = extraB,
+            extraD = extraD
+        )
+    }
+
+    private fun parseAdeTreeChildren(rawStr: String): AdeTreeChildren? {
+        if (!rawStr.startsWith("{")) return null
+        return try {
+            val cur = AdeCursor(rawStr)
+            cur.readHeader()
+            cur.readQuotedRaw() // a.d (long)
+            val parent = readTreeNode(cur)
+            val childCount = cur.readCount()
+            val children = ArrayList<AdeTreeNode>(childCount)
+            for (k in 0 until childCount) {
+                children.add(readTreeNode(cur))
+            }
+            val hasMore = cur.readBool()
+            AdeTreeChildren(parent, children, hasMore)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun serializeAdeTreeNode(node: AdeTreeNode): String {
+        fun esc(v: String) = v.replace("\"", "&quot;")
+        val sb = StringBuilder()
+        sb.append('{')
+        sb.append('"').append(node.id ?: -100).append('"')
+        sb.append('"').append(node.isFolder).append('"')
+        sb.append('"').append(node.j ?: -1).append('"')
+        sb.append('"').append(node.f ?: -1).append('"')
+        sb.append('"').append(node.r ?: -1).append('"')
+        sb.append('"').append(node.g ?: -1).append('"')
+        sb.append('"').append(node.p ?: 0).append('"')
+        sb.append('"').append(node.o).append('"')
+        sb.append("[0]")
+        sb.append('"').append(esc(node.category)).append('"')
+        sb.append('"').append(esc(node.extraA)).append('"')
+        sb.append('"').append(node.extraB).append('"')
+        sb.append('"').append(node.extraD).append('"')
+        sb.append("[0][0]")
+        return sb.toString()
+    }
+
+    private fun callGetTreeChildren(
+        client: OkHttpClient,
+        jar: EphemeralCookieJar,
+        cfg: GwtConfig,
+        clientIdToken: String,
+        node: AdeTreeNode,
+        referer: String
+    ): AdeTreeChildren? {
+        val nodeStr = serializeAdeTreeNode(node)
+        val payload = listOf(
+            "7", "0", "9",
+            EDT_GWT_BASE,
+            cfg.directPlanningStrong,
+            "com.adesoft.gwt.directplan.client.rpc.DirectPlanningServiceProxy",
+            "method4getChildren",
+            "J",
+            "java.lang.String/2004016611",
+            "com.adesoft.gwt.directplan.client.ui.tree.TreeResourceConfig/2234901663",
+            nodeStr,
+            "com.adesoft.gwt.directplan.client.ui.tree.TreeResourceConfig/2234901663",
+            "1", "2", "3", "4", "3", "5", "6", "7",
+            clientIdToken,
+            "8",
+            "9", "0", "0", "0", "0", "0", "0", "0", ""
+        ).joinToString("|")
+
+        val raw = callGwtRpc(client, jar, cfg, "DirectPlanningServiceProxy", payload, referer) ?: return null
+        val parsed = parseGwtResponse(raw) ?: return null
+        for (s in parsed.stringTable) {
+            if (s.startsWith("{")) {
+                parseAdeTreeChildren(s)?.let { return it }
+            }
+        }
+        return null
+    }
+
+    private fun walkTreeForStudentGroup(
+        client: OkHttpClient,
+        jar: EphemeralCookieJar,
+        cfg: GwtConfig,
+        clientIdToken: String,
+        projectId: String,
+        referer: String,
+        profile: TomussStudentProfile
+    ): AdeDiscoveryResult? {
+        val rootRes = callGetTreeChildren(
+            client = client,
+            jar = jar,
+            cfg = cfg,
+            clientIdToken = clientIdToken,
+            node = AdeTreeNode(id = -100, isFolder = true, j = -1),
+            referer = referer
+        ) ?: return null
+        if (rootRes.children.isEmpty()) return null
+
+        val traineeRoots = rootRes.children.filter { c ->
+            val cat = normalizeAsciiUpper(c.category)
+            val nm = normalizeAsciiUpper(c.name)
+            c.id == -1 ||
+                cat.contains("TRAINEE") || cat.contains("ETUDIANT") ||
+                Regex("TRAINEE|ETUDIANT|GROUPE|PROMOTION|FORMATION").containsMatchIn(nm)
+        }.ifEmpty {
+            rootRes.children.filter { c ->
+                val cat = normalizeAsciiUpper(c.category)
+                c.isFolder && !cat.contains("INSTRUCTOR") && !cat.contains("CLASSROOM") && c.id != -2 && c.id != -3
+            }
+        }
+        if (traineeRoots.isEmpty()) return null
+
+        data class QueueEntry(val node: AdeTreeNode, val depth: Int, val prio: Int)
+
+        val queue = ArrayList<QueueEntry>()
+        for (rootNode in traineeRoots) {
+            queue.add(QueueEntry(rootNode, 0, if (rootNode.id == -1) 120 else 80))
+        }
+        val visited = HashSet<Int>()
+        val candidates = ArrayList<ResourceCandidate>()
+        var requests = 0
+        val maxRequests = 15
+        val deadline = System.currentTimeMillis() + 4500L
+
+        val normGroups = profile.groups.map { normalizeAsciiUpper(it) }
+        val normKeywords = profile.departmentKeywords.map { normalizeAsciiUpper(it) }
+        val normSem = profile.semesterHint?.let { normalizeAsciiUpper(it) }
+
+        while (queue.isNotEmpty() && requests < maxRequests && System.currentTimeMillis() < deadline) {
+            queue.sortByDescending { it.prio }
+            val current = queue.removeAt(0)
+            val nodeId = current.node.id ?: continue
+            if (!visited.add(nodeId)) continue
+            requests++
+
+            val childrenRes = callGetTreeChildren(client, jar, cfg, clientIdToken, current.node, referer) ?: continue
+            for (child in childrenRes.children) {
+                val cid = child.id ?: continue
+                val childNorm = normalizeAsciiUpper("${child.name} ${child.category}")
+                if (!child.isFolder) {
+                    if (cid <= 100) continue
+                    var leafScore = 50
+                    for ((idx, gNorm) in normGroups.withIndex()) {
+                        if (gNorm.isBlank()) continue
+                        if (childNorm == gNorm) leafScore += 180 - idx * 10
+                        else if (Regex("\\b${Regex.escape(gNorm)}\\b").containsMatchIn(childNorm)) leafScore += 130 - idx * 10
+                        else if (childNorm.contains(gNorm)) leafScore += 80 - idx * 10
+                    }
+                    for (kw in normKeywords) {
+                        if (kw.length >= 2 && childNorm.contains(kw)) leafScore += 25
+                    }
+                    if (!normSem.isNullOrBlank() && childNorm.contains(normSem)) leafScore += 25
+                    if (normGroups.isEmpty() || leafScore > 50) {
+                        candidates.add(ResourceCandidate(cid.toString(), child.name, leafScore))
+                    }
+                } else if (current.depth < 3) {
+                    var folderPrio = 10 - current.depth * 3
+                    for (kw in normKeywords) {
+                        if (kw.length >= 2 && childNorm.contains(kw)) folderPrio += 45
+                    }
+                    if (!normSem.isNullOrBlank() && childNorm.contains(normSem)) folderPrio += 35
+                    for (gNorm in normGroups) {
+                        if (gNorm.length >= 2 && childNorm.contains(gNorm)) folderPrio += 60
+                    }
+                    if (Regex("\\b(IUT|INFO|LICENCE|BUT)\\b").containsMatchIn(childNorm)) folderPrio += 20
+                    queue.add(QueueEntry(child, current.depth + 1, folderPrio))
+                }
+            }
+            if (candidates.any { it.score >= 220 }) break
+        }
+
+        val sortedCands = candidates.distinctBy { it.id }.sortedByDescending { it.score }
+        var bestResult: AdeDiscoveryResult? = null
+        var bestScore = Int.MIN_VALUE
+        for (cand in sortedCands.take(10)) {
+            val icsUrl = buildAdeIcsUrl(cand.id, projectId)
+            val ics = fetchIcsWithFallback(client, jar, icsUrl, requireEvents = true) ?: continue
+            val score = scoreIcsMatch(ics, cand, profile, profile.groups.firstOrNull() ?: "")
+            if (score > bestScore) {
+                bestScore = score
+                bestResult = AdeDiscoveryResult(
+                    icsUrl = icsUrl,
+                    icsContent = ics,
+                    projectId = projectId,
+                    resourceId = cand.id,
+                    source = "tree",
+                    detectedGroup = profile.groups.firstOrNull(),
+                    detectedFormation = profile.formation
+                )
+            }
+            if (score >= 70) return bestResult
+        }
+        return bestResult
     }
 
     private fun readSearchLeaf(cur: AdeCursor): AdeLeaf {
@@ -1233,7 +1707,7 @@ object AdeGwtExtractor {
 
         // Fallback if GWT serialization format shifts slightly: extract {"<id>""false"... leaves directly
         if (out.isEmpty()) {
-            val leafRegex = Regex("""\{\s*"(\d{3,7})"\s*"false"([^\{]{0,500})""")
+            val leafRegex = Regex("\\{\\s*\"(\\d{3,7})\"\\s*\"false\"([^\\{]{0,500})")
             for (raw in parsed.stringTable) {
                 if (!raw.startsWith("{")) continue
                 for (m in leafRegex.findAll(raw)) {
@@ -1553,25 +2027,39 @@ object AdeGwtExtractor {
         jar: EphemeralCookieJar,
         startUrl: String,
         acceptHeader: String = "text/html,application/xhtml+xml,text/calendar,*/*",
-        maxHops: Int = 10
+        maxHops: Int = 10,
+        method: String = "GET",
+        body: RequestBody? = null,
+        extraHeaders: Map<String, String> = emptyMap()
     ): RedirectPageResult? {
         var currentUrl = startUrl
+        var currentMethod = method.uppercase(Locale.US)
+        var currentBody = body
+        val currentHeaders = extraHeaders.toMutableMap()
         val hops = mutableListOf<String>()
 
         for (hop in 0 until maxHops) {
             if (!DomainPolicy.isAllowedLyon1Url(currentUrl)) return null
             hops.add(currentUrl)
 
-            val req = Request.Builder()
+            val reqBuilder = Request.Builder()
                 .url(currentUrl)
                 .header("User-Agent", DomainPolicy.USER_AGENT)
                 .header("Accept", acceptHeader)
-                .build()
+
+            for ((hk, hv) in currentHeaders) {
+                reqBuilder.header(hk, hv)
+            }
+            if (currentMethod == "POST" && currentBody != null) {
+                reqBuilder.post(currentBody)
+            } else {
+                reqBuilder.get()
+            }
 
             try {
                 var nextUrl: String? = null
                 var terminalResult: RedirectPageResult? = null
-                client.newCall(req).execute().use { resp ->
+                client.newCall(reqBuilder.build()).execute().use { resp ->
                     if (!DomainPolicy.isAllowedLyon1Host(resp.request.url.host)) return null
                     val parsedCookies = Cookie.parseAll(resp.request.url, resp.headers)
                     if (parsedCookies.isNotEmpty()) jar.saveFromResponse(resp.request.url, parsedCookies)
@@ -1582,10 +2070,16 @@ object AdeGwtExtractor {
                             terminalResult = RedirectPageResult(currentUrl, "", hops)
                         } else {
                             nextUrl = resp.request.url.resolve(loc)?.toString()
+                            if (resp.code == 301 || resp.code == 302 || resp.code == 303) {
+                                currentMethod = "GET"
+                                currentBody = null
+                                currentHeaders.remove("Content-Type")
+                                currentHeaders.remove("Origin")
+                            }
                         }
                     } else {
-                        val body = resp.body?.string() ?: ""
-                        terminalResult = RedirectPageResult(currentUrl, body, hops)
+                        val respBody = resp.body?.string() ?: ""
+                        terminalResult = RedirectPageResult(currentUrl, respBody, hops)
                     }
                 }
                 if (terminalResult != null) return terminalResult
