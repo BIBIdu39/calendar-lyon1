@@ -1,20 +1,24 @@
 <script lang="ts">
   import { mailStore } from '$lib/mail/mailStore.svelte';
   import type { MailMessage } from '$lib/mail/types';
+  import PullToRefresh from '$lib/components/PullToRefresh.svelte';
   import {
     Mail,
     Lock,
     Eye,
     EyeOff,
     Loader2,
-    RefreshCw,
     Search,
     X,
     LogOut,
     AlertCircle,
     ArrowLeft,
     MoreVertical,
-    CheckCheck
+    CheckCheck,
+    PenLine,
+    Send,
+    Reply,
+    Check
   } from 'lucide-svelte';
 
   type MailCategory = 'cours' | 'campus' | 'admin' | null;
@@ -30,6 +34,17 @@
   let activeFilter = $state<MailFilter>('all');
   let showOverflowMenu = $state(false);
   let searchInputEl = $state<HTMLInputElement | null>(null);
+
+  // Compose & Reply states
+  let showCompose = $state(false);
+  let composeTo = $state('');
+  let composeSubject = $state('');
+  let composeBody = $state('');
+  let composeFrom = $state('');
+  let showFromEditor = $state(false);
+  let composeError = $state<string | null>(null);
+  let sentSuccessToast = $state(false);
+  let toastTimer: ReturnType<typeof setTimeout> | null = null;
 
   const filterChips: { key: MailFilter; label: string }[] = [
     { key: 'all', label: 'Tous' },
@@ -97,7 +112,6 @@
       .replace(/["'()]/g, '')
       .trim();
     if (!clean) return '?';
-    // Handle email-like sender "situation.campus" or "prenom.nom@..."
     const localPart = clean.includes('@') ? clean.split('@')[0] : clean;
     const words = localPart.split(/[\s._-]+/).filter((w) => w.length > 0);
     if (words.length >= 2) {
@@ -165,6 +179,60 @@
     }
   }
 
+  function extractEmailFromText(raw: string): string {
+    const m = raw.match(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/i);
+    return m ? m[0] : '';
+  }
+
+  function openNewCompose() {
+    composeTo = '';
+    composeSubject = '';
+    composeBody = '';
+    composeFrom = mailStore.fromAddress || (mailStore.username ? `${mailStore.username}@etu.univ-lyon1.fr` : '');
+    composeError = null;
+    showFromEditor = false;
+    showCompose = true;
+  }
+
+  function openReplyCompose(msg: MailMessage) {
+    const replyEmail = msg.fromEmail || extractEmailFromText(msg.from);
+    composeTo = replyEmail;
+    composeSubject = /^re\s*:/i.test(msg.subject) ? msg.subject : `Re: ${msg.subject}`;
+    composeBody = '';
+    composeFrom = mailStore.fromAddress || (mailStore.username ? `${mailStore.username}@etu.univ-lyon1.fr` : '');
+    composeError = null;
+    showFromEditor = false;
+    showCompose = true;
+  }
+
+  async function handleSendMail(e: Event) {
+    e.preventDefault();
+    composeError = null;
+    if (!composeTo.trim()) {
+      composeError = 'Indique une adresse e-mail de destinataire.';
+      return;
+    }
+    const res = await mailStore.sendMail(
+      composeTo.trim(),
+      composeSubject.trim(),
+      composeBody,
+      composeFrom.trim()
+    );
+    if (!res.ok) {
+      composeError = res.error || "Impossible d'envoyer le message.";
+      return;
+    }
+    showCompose = false;
+    composeTo = '';
+    composeSubject = '';
+    composeBody = '';
+    sentSuccessToast = true;
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => {
+      sentSuccessToast = false;
+    }, 3000);
+  }
+
   let filteredMessages = $derived.by(() => {
     const q = mailStore.searchQuery.trim().toLowerCase();
     return mailStore.messages.filter((m) => {
@@ -216,9 +284,15 @@
   }
 </script>
 
-<div class="flex-1 flex flex-col overflow-hidden bg-background">
+<div class="flex-1 flex flex-col overflow-hidden bg-background relative">
+  {#if sentSuccessToast}
+    <div class="absolute top-3 left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-full bg-emerald-600 text-white text-xs font-bold shadow-xl flex items-center gap-1.5">
+      <Check size={14} strokeWidth={2.8} />
+      <span>Message envoyé !</span>
+    </div>
+  {/if}
+
   {#if !mailStore.configured}
-    <!-- Header even before login -->
     <header class="px-5 pt-4 pb-2 flex items-center justify-between shrink-0">
       <div>
         <h1 class="text-[26px] font-bold tracking-tight leading-tight">Mails</h1>
@@ -353,7 +427,14 @@
           <ArrowLeft size={14} />
           <span>Mails</span>
         </button>
-        <span class="text-xs text-text-muted tabular-nums">{formatRowDate(msg.dateIso)}</span>
+        <button
+          type="button"
+          onclick={() => openReplyCompose(msg)}
+          class="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-primary text-primary-fg text-xs font-bold active:scale-95 shadow-sm"
+        >
+          <Reply size={14} />
+          <span>Répondre</span>
+        </button>
       </div>
 
       <div class="flex-1 overflow-y-auto no-scrollbar touch-scroll px-5 py-4 pb-28 space-y-4">
@@ -381,7 +462,13 @@
                 </span>
               {/if}
             </div>
-            <h2 class="text-base font-bold leading-snug mt-1">{msg.subject}</h2>
+            <div class="text-[11px] text-text-muted mt-0.5 tabular-nums">
+              {formatRowDate(msg.dateIso)}
+              {#if msg.fromEmail && msg.fromEmail !== msg.from}
+                · {msg.fromEmail}
+              {/if}
+            </div>
+            <h2 class="text-base font-bold leading-snug mt-1.5">{msg.subject}</h2>
           </div>
         </div>
 
@@ -436,15 +523,14 @@
             <div class="absolute right-0 top-10 w-52 rounded-2xl bg-surface border border-border shadow-xl py-1.5 z-40 text-xs">
               <button
                 type="button"
-                disabled={mailStore.loading}
                 onclick={() => {
                   showOverflowMenu = false;
-                  mailStore.syncMail();
+                  openNewCompose();
                 }}
-                class="w-full px-3.5 py-2.5 text-left flex items-center gap-2.5 hover:bg-surface-elevated font-semibold disabled:opacity-50"
+                class="w-full px-3.5 py-2.5 text-left flex items-center gap-2.5 hover:bg-surface-elevated font-semibold"
               >
-                <RefreshCw size={14} class={mailStore.loading ? 'animate-spin' : ''} />
-                <span>Actualiser les mails</span>
+                <PenLine size={14} />
+                <span>Nouveau message</span>
               </button>
               <button
                 type="button"
@@ -526,8 +612,12 @@
       </div>
     {/if}
 
-    <!-- ================= GROUPED INBOX LIST ================= -->
-    <div class="flex-1 overflow-y-auto no-scrollbar touch-scroll pb-28">
+    <!-- ================= GROUPED INBOX LIST WITH PULL-TO-REFRESH ================= -->
+    <PullToRefresh
+      refreshing={mailStore.loading}
+      onRefresh={() => mailStore.syncMail()}
+      class="pb-32"
+    >
       {#if groupedMessages.length === 0}
         <div class="mx-5 mt-4 rounded-[24px] bg-surface border border-border p-8 text-center space-y-2">
           <Mail size={24} class="mx-auto text-text-faint" />
@@ -539,7 +629,7 @@
           <p class="text-xs text-text-muted">
             {mailStore.searchQuery || activeFilter !== 'all'
               ? 'Essaie un autre filtre ou mot-clé.'
-              : 'Appuie sur ⋮ puis Actualiser pour récupérer tes mails.'}
+              : 'Glisse vers le bas pour actualiser ta boîte de réception.'}
           </p>
         </div>
       {:else}
@@ -559,7 +649,6 @@
                 onclick={() => mailStore.openMessage(msg)}
                 class="w-full text-left px-5 py-3.5 flex items-start gap-3.5 active:bg-surface-elevated/80 transition-colors"
               >
-                <!-- Left Circular Avatar -->
                 {#if isMoodle}
                   <div class="w-11 h-11 rounded-full bg-surface-elevated border border-border-subtle flex items-center justify-center shrink-0 mt-0.5">
                     <svg viewBox="0 0 32 32" class="w-6 h-6" aria-hidden="true">
@@ -574,7 +663,6 @@
                   </div>
                 {/if}
 
-                <!-- Message Metadata & Preview -->
                 <div class="min-w-0 flex-1 space-y-0.5">
                   <div class="flex items-center justify-between gap-2">
                     <div class="flex items-center gap-1.5 min-w-0 flex-1">
@@ -610,6 +698,123 @@
           </div>
         {/each}
       {/if}
+    </PullToRefresh>
+
+    <!-- Floating Compose Button -->
+    <button
+      type="button"
+      onclick={openNewCompose}
+      aria-label="Nouveau message"
+      title="Nouveau message"
+      class="absolute bottom-[82px] right-5 z-20 h-12 px-4 rounded-full bg-primary text-primary-fg shadow-xl flex items-center gap-2 text-xs font-bold active:scale-95 transition-transform"
+    >
+      <PenLine size={16} strokeWidth={2.3} />
+      <span>Nouveau</span>
+    </button>
+  {/if}
+
+  <!-- ================= COMPOSE EMAIL MODAL ================= -->
+  {#if showCompose}
+    <button
+      type="button"
+      onclick={() => (showCompose = false)}
+      aria-label="Fermer"
+      class="fixed inset-0 bg-black/55 backdrop-blur-[3px] z-40"
+    ></button>
+    <div class="fixed inset-x-0 bottom-0 sm:left-1/2 sm:-translate-x-1/2 sm:max-w-md z-50 bg-surface text-text border-t sm:border border-border rounded-t-[30px] sm:rounded-[30px] sm:bottom-6 p-5 pb-24 sm:pb-7 sheet-enter shadow-2xl max-h-[92dvh] flex flex-col">
+      <div class="w-10 h-1 rounded-full mx-auto mb-3.5 bg-text/20 shrink-0"></div>
+      <div class="flex items-center justify-between gap-2 mb-3 shrink-0">
+        <h2 class="text-base font-bold tracking-tight">Nouveau message</h2>
+        <button
+          type="button"
+          onclick={() => (showCompose = false)}
+          aria-label="Fermer"
+          class="p-1.5 rounded-full bg-surface-elevated text-text-muted"
+        >
+          <X size={16} />
+        </button>
+      </div>
+
+      {#if composeError}
+        <div class="mb-3 p-3 rounded-2xl bg-rose-500/10 border border-rose-500/25 text-rose-500 text-xs flex items-start gap-2 shrink-0">
+          <AlertCircle size={14} class="shrink-0 mt-0.5" />
+          <span>{composeError}</span>
+        </div>
+      {/if}
+
+      <form onsubmit={handleSendMail} class="space-y-2.5 text-xs overflow-y-auto no-scrollbar">
+        <div class="flex items-center justify-between px-1">
+          <span class="text-[11px] text-text-muted truncate">
+            De : <strong class="text-text">{composeFrom || 'Adresse Lyon 1'}</strong>
+          </span>
+          <button
+            type="button"
+            onclick={() => (showFromEditor = !showFromEditor)}
+            class="text-[11px] font-semibold text-blue-600 dark:text-blue-400 shrink-0 ml-2"
+          >
+            {showFromEditor ? 'Masquer' : 'Modifier'}
+          </button>
+        </div>
+
+        {#if showFromEditor}
+          <input
+            type="email"
+            bind:value={composeFrom}
+            placeholder="prenom.nom@etu.univ-lyon1.fr"
+            class="w-full px-3.5 py-2.5 rounded-2xl bg-surface-elevated border border-border outline-none font-medium"
+          />
+        {/if}
+
+        <input
+          type="email"
+          multiple
+          bind:value={composeTo}
+          required
+          autocapitalize="none"
+          spellcheck="false"
+          placeholder="À (ex: nom@univ-lyon1.fr)"
+          class="w-full px-3.5 py-2.5 rounded-2xl bg-surface-elevated border border-border outline-none font-medium text-sm focus:border-text/40"
+        />
+
+        <input
+          type="text"
+          bind:value={composeSubject}
+          required
+          placeholder="Objet"
+          class="w-full px-3.5 py-2.5 rounded-2xl bg-surface-elevated border border-border outline-none font-medium text-sm focus:border-text/40"
+        />
+
+        <textarea
+          bind:value={composeBody}
+          required
+          rows="6"
+          placeholder="Écris ton message…"
+          class="w-full px-3.5 py-3 rounded-2xl bg-surface-elevated border border-border outline-none font-medium text-sm leading-relaxed resize-none focus:border-text/40"
+        ></textarea>
+
+        <div class="pt-1 flex gap-2">
+          <button
+            type="submit"
+            disabled={mailStore.sending}
+            class="flex-1 py-3 rounded-full bg-primary text-primary-fg text-xs font-bold flex items-center justify-center gap-2 active:scale-95 transition-transform shadow-sm disabled:opacity-50"
+          >
+            {#if mailStore.sending}
+              <Loader2 size={14} class="animate-spin" />
+              <span>Envoi en cours…</span>
+            {:else}
+              <Send size={14} />
+              <span>Envoyer</span>
+            {/if}
+          </button>
+          <button
+            type="button"
+            onclick={() => (showCompose = false)}
+            class="px-5 py-3 rounded-full bg-surface-elevated text-text-muted text-xs font-semibold active:scale-95 transition-transform"
+          >
+            Annuler
+          </button>
+        </div>
+      </form>
     </div>
   {/if}
 </div>

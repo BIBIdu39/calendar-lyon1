@@ -12,6 +12,7 @@
     parseExamCoef
   } from '$lib/notes/gradeCalculator';
   import type { UE } from '$lib/notes/types';
+  import PullToRefresh from '$lib/components/PullToRefresh.svelte';
   import {
     Search,
     X,
@@ -21,7 +22,6 @@
     Plus,
     Trash2,
     RotateCcw,
-    RefreshCw,
     ChevronDown,
     ChevronUp,
     Eye,
@@ -400,7 +400,11 @@
 <div class="flex-1 flex flex-col overflow-hidden">
   {#if showWaitingPage}
     <!-- ================= SOUS-VUE DÉDIÉE NOTES EN ATTENTE ================= -->
-    <div class="flex-1 overflow-y-auto no-scrollbar touch-scroll px-5 pb-28 space-y-3">
+    <PullToRefresh
+      refreshing={notesStore.loading}
+      onRefresh={() => notesStore.syncNotes()}
+      class="px-5 pb-28 space-y-3"
+    >
       <div class="flex items-center justify-between gap-2 pt-1">
         <button
           type="button"
@@ -458,7 +462,7 @@
           </div>
         {/each}
       {/if}
-    </div>
+    </PullToRefresh>
   {:else}
     <!-- ================= EN-TÊTE NOTES ================= -->
     <div class="px-5 pb-2.5 flex items-center justify-between gap-2 shrink-0">
@@ -511,18 +515,6 @@
         >
           <SlidersHorizontal size={15} />
         </button>
-        <button
-          type="button"
-          onclick={() => {
-            haptic();
-            notesStore.syncNotes();
-          }}
-          disabled={notesStore.loading}
-          title="Rafraîchir Tomuss"
-          class="w-9 h-9 rounded-full bg-surface border border-border flex items-center justify-center shrink-0 active:scale-95 disabled:opacity-50"
-        >
-          <RefreshCw size={15} class={notesStore.loading ? 'animate-spin' : ''} />
-        </button>
       </div>
     </div>
 
@@ -545,7 +537,11 @@
 
     {#if subTab === 'grades'}
       <!-- ================= MES NOTES ================= -->
-      <div class="flex-1 overflow-y-auto no-scrollbar touch-scroll px-5 pb-28 space-y-3">
+      <PullToRefresh
+        refreshing={notesStore.loading}
+        onRefresh={() => notesStore.syncNotes()}
+        class="px-5 pb-28 space-y-3"
+      >
         <!-- Synthesis Card (Moyenne générale + Notées + Attente) -->
         {#if notesStore.visibleUes.length > 0}
           {@const overall = notesStore.semesterCalculation.overallAverage}
@@ -837,7 +833,7 @@
             </div>
           {/each}
         {/if}
-      </div>
+      </PullToRefresh>
 
     {:else}
       <!-- ================= MOYENNES & SIMULATEUR ================= -->
@@ -845,7 +841,11 @@
       {@const compCalc = notesStore.competencyCalculation}
       {@const displayAvg = simActive ? liveSimMetrics.simAvg : liveSimMetrics.baseAvg}
 
-      <div class="flex-1 overflow-y-auto no-scrollbar touch-scroll px-5 pb-28 space-y-3.5">
+      <PullToRefresh
+        refreshing={notesStore.loading}
+        onRefresh={() => notesStore.syncNotes()}
+        class="px-5 pb-28 space-y-3.5"
+      >
         <div class="rounded-[22px] bg-surface border border-border p-3.5 space-y-2.5 shadow-sm">
           <div class="flex items-center gap-2">
             <select
@@ -1276,7 +1276,7 @@
             {/each}
           </div>
         {/if}
-      </div>
+      </PullToRefresh>
     {/if}
   {/if}
 </div>

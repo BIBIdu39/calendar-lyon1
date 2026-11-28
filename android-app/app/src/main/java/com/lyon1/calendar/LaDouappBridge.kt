@@ -58,6 +58,7 @@ class LaDouappBridge(
                 put("mailHost", vault.mailHost)
                 put("mailPort", vault.mailPort)
                 put("mailUsername", vault.mailUsername ?: "")
+                put("mailFromAddress", vault.mailFromAddress ?: "")
                 put("studentGroup", vault.studentGroup)
                 put("studentFormation", vault.studentFormation)
                 put("lastAdeDiagnostic", vault.lastAdeDiagnostic)
@@ -261,6 +262,25 @@ class LaDouappBridge(
             val payload = JSONObject().apply {
                 put("ok", true)
                 put("bootstrap", buildBootstrapJson("mail"))
+            }
+            resolveCallback(reqId, payload.toString())
+        }
+    }
+
+    @JavascriptInterface
+    fun sendMail(reqId: String, to: String, subject: String, body: String, fromAddress: String) {
+        scope.launch {
+            val outcome = ImapMailClient.sendMail(
+                context = activity,
+                toRaw = to,
+                subject = subject,
+                body = body,
+                customFrom = fromAddress.takeIf { it.isNotBlank() }
+            )
+            val payload = JSONObject().apply {
+                put("ok", outcome.ok)
+                if (outcome.error != null) put("error", outcome.error)
+                if (outcome.fromAddress != null) put("fromAddress", outcome.fromAddress)
             }
             resolveCallback(reqId, payload.toString())
         }

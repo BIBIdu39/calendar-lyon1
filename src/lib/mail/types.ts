@@ -2,6 +2,7 @@ export interface MailMessage {
   uid: number;
   subject: string;
   from: string;
+  fromEmail?: string;
   dateIso: string;
   seen: boolean;
   snippet: string;

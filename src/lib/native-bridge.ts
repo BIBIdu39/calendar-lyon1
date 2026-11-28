@@ -14,6 +14,7 @@ export interface NativeBootstrapState {
   mailHost: string;
   mailPort: number;
   mailUsername: string;
+  mailFromAddress?: string;
   studentGroup?: string;
   studentFormation?: string;
   lastAdeDiagnostic?: string;
@@ -45,6 +46,7 @@ export interface NativeActionResult {
   mailUpdated?: boolean;
   adeExpired?: boolean;
   tomussExpired?: boolean;
+  fromAddress?: string;
   bootstrap?: NativeBootstrapState;
 }
 
@@ -67,6 +69,7 @@ interface LaDouappAndroidInterface {
   selectAdeCandidate(reqId: string, resourceId: string, projectId: string, groupName: string): void;
   configureMail(reqId: string, host: string, port: number, username: string, password: string): void;
   disconnectMail(reqId: string): void;
+  sendMail(reqId: string, to: string, subject: string, body: string, fromAddress: string): void;
   logoutAll(reqId: string): void;
   saveUiPrefs(json: string): void;
   saveNotesState(json: string): void;
@@ -274,6 +277,23 @@ export const nativeBridge = {
       return callNativeAsync<NativeActionResult>((n, id) => n.disconnectMail(id));
     }
     return { ok: true, bootstrap: this.getBootstrapState() };
+  },
+
+  async sendMail(
+    to: string,
+    subject: string,
+    body: string,
+    fromAddress = ''
+  ): Promise<NativeActionResult> {
+    if (!getNative()) {
+      return {
+        ok: false,
+        error: "L'envoi SMTP natif s'exécute uniquement dans l'application Android LaDouapp."
+      };
+    }
+    return callNativeAsync<NativeActionResult>((n, id) =>
+      n.sendMail(id, to, subject, body, fromAddress)
+    );
   },
 
   async logoutAll(): Promise<NativeActionResult> {

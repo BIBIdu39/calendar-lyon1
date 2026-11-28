@@ -3,6 +3,7 @@ package com.lyon1.calendar
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Intent
+import android.graphics.Bitmap
 import android.graphics.Color
 import android.os.Bundle
 import android.os.Handler
@@ -107,6 +108,18 @@ class CasSetupActivity : AppCompatActivity() {
                 pendingMailPass = p
             }
         }
+
+        @JavascriptInterface
+        fun onCasLoginSubmitted() {
+            runOnUiThread {
+                if (!isFinishingSetup && stage == Stage.TOMUSS) {
+                    showLoadingOverlay(
+                        headline = "Connexion à Lyon 1…",
+                        detail = "Récupération de tes notes, de ton emploi du temps et de tes mails…"
+                    )
+                }
+            }
+        }
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -160,6 +173,7 @@ class CasSetupActivity : AppCompatActivity() {
         }
 
         val wv = WebView(this).apply {
+            visibility = View.INVISIBLE
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT
@@ -168,7 +182,7 @@ class CasSetupActivity : AppCompatActivity() {
         webView = wv
 
         loadingHeadline = TextView(this).apply {
-            text = "Détection automatique en cours…"
+            text = "Connexion à Lyon 1…"
             textSize = 17f
             setTextColor(Color.parseColor("#09090B"))
             gravity = Gravity.CENTER
@@ -176,7 +190,7 @@ class CasSetupActivity : AppCompatActivity() {
         }
 
         loadingDetail = TextView(this).apply {
-            text = "Analyse de ta classe, de ton groupe et de ton emploi du temps ADE…"
+            text = "Chargement du portail sécurisé CAS Lyon 1…"
             textSize = 13f
             setTextColor(Color.parseColor("#52525B"))
             gravity = Gravity.CENTER
@@ -187,7 +201,7 @@ class CasSetupActivity : AppCompatActivity() {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
             setBackgroundColor(Color.parseColor("#F6F7F9"))
-            visibility = View.GONE
+            visibility = View.VISIBLE
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT
@@ -218,14 +232,24 @@ class CasSetupActivity : AppCompatActivity() {
         }
         webViewUserAgent = wv.settings.userAgentString
 
-        if (enableMailSetup) {
-            wv.addJavascriptInterface(CasMailConsentBridge(), "LaDouappCasMail")
-        }
+        wv.addJavascriptInterface(CasMailConsentBridge(), "LaDouappCasMail")
 
         CookieManager.getInstance().setAcceptCookie(true)
         CookieManager.getInstance().setAcceptThirdPartyCookies(wv, false)
 
         wv.webViewClient = object : WebViewClient() {
+            override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                super.onPageStarted(view, url, favicon)
+                if (isFinishingSetup || url.isNullOrBlank()) return
+                val host = android.net.Uri.parse(url).host?.lowercase() ?: ""
+                if (!host.contains("cas.univ-lyon1.fr")) {
+                    showLoadingOverlay(
+                        headline = "Récupération de tes données…",
+                        detail = "Synchronisation de tes notes et de ton emploi du temps…"
+                    )
+                }
+            }
+
             override fun shouldOverrideUrlLoading(
                 view: WebView?,
                 request: WebResourceRequest?
@@ -236,6 +260,12 @@ class CasSetupActivity : AppCompatActivity() {
                     return true
                 }
                 val host = request.url?.host?.lowercase() ?: ""
+                if (!host.contains("cas.univ-lyon1.fr")) {
+                    showLoadingOverlay(
+                        headline = "Récupération de tes données…",
+                        detail = "Synchronisation de tes notes et de ton emploi du temps…"
+                    )
+                }
                 if (stage == Stage.ADE_SILENT_WEBVIEW &&
                     !ticketIntercepted &&
                     (host == "edt.univ-lyon1.fr" || host == "adelb.univ-lyon1.fr") &&
@@ -281,15 +311,19 @@ class CasSetupActivity : AppCompatActivity() {
         webView?.visibility = View.INVISIBLE
     }
 
+    private fun hideLoadingOverlayForCas() {
+        loadingOverlay.visibility = View.GONE
+        webView?.visibility = View.VISIBLE
+    }
+
     private fun handlePageFinished(wv: WebView, url: String) {
         val host = android.net.Uri.parse(url).host?.lowercase() ?: return
         if (host.contains("cas.univ-lyon1.fr")) {
             when (stage) {
                 Stage.TOMUSS -> {
                     statusLabel.text = "Connecte-toi sur le portail CAS Lyon 1…"
-                    if (enableMailSetup) {
-                        attachMailConsentSubmitHook(wv)
-                    }
+                    hideLoadingOverlayForCas()
+                    attachMailConsentSubmitHook(wv)
                 }
                 Stage.ADE_SILENT_WEBVIEW -> {
                     if (!silentFallbackStarted) {
@@ -306,7 +340,10 @@ class CasSetupActivity : AppCompatActivity() {
         when (stage) {
             Stage.TOMUSS -> {
                 if (host == "tomuss.univ-lyon1.fr") {
-                    statusLabel.text = "Récupération de tes notes et de ta classe…"
+                    showLoadingOverlay(
+                        headline = "Récupération de tes notes…",
+                        detail = "Analyse de ta classe, de ton groupe et de tes matières…"
+                    )
                     extractTomussAndProceed(wv)
                 }
             }
@@ -339,7 +376,14 @@ class CasSetupActivity : AppCompatActivity() {
                   }
                 } catch(e) {}
               }
-              document.addEventListener('submit', sendCreds, true);
+              document.addEventListener('submit', function() {
+                sendCreds();
+                try {
+                  if (window.LaDouappCasMail && window.LaDouappCasMail.onCasLoginSubmitted) {
+                    window.LaDouappCasMail.onCasLoginSubmitted();
+                  }
+                } catch(e) {}
+              }, true);
               document.addEventListener('change', sendCreds, true);
               document.addEventListener('input', function(ev) {
                 var t = ev && ev.target;

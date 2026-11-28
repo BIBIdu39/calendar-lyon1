@@ -6,11 +6,13 @@ export function createMailStore() {
   let host = $state('accesbv.univ-lyon1.fr');
   let port = $state(993);
   let username = $state('');
+  let fromAddress = $state('');
   let messages = $state<MailMessage[]>([]);
   let selectedMessage = $state<MailMessage | null>(null);
   let locallyReadUids = $state<number[]>([]);
   let lastSyncMs = $state(0);
   let loading = $state(false);
+  let sending = $state(false);
   let error = $state<string | null>(null);
   let searchQuery = $state('');
   let lastMailsJson = '';
@@ -24,6 +26,11 @@ export function createMailStore() {
     host = boot.mailHost || 'accesbv.univ-lyon1.fr';
     port = boot.mailPort || 993;
     username = boot.mailUsername || '';
+    if (boot.mailFromAddress) {
+      fromAddress = boot.mailFromAddress;
+    } else if (!fromAddress && username) {
+      fromAddress = username.includes('@') ? username : `${username}@etu.univ-lyon1.fr`;
+    }
     lastSyncMs = boot.lastSyncMailMs || 0;
 
     const rawJson = boot.mailsJson || '[]';
@@ -116,9 +123,38 @@ export function createMailStore() {
     locallyReadUids = [...new Set([...locallyReadUids, ...allUids])];
   }
 
+  async function sendMail(
+    to: string,
+    subject: string,
+    body: string,
+    customFrom?: string
+  ): Promise<{ ok: boolean; error?: string }> {
+    sending = true;
+    error = null;
+    try {
+      const res = await nativeBridge.sendMail(to, subject, body, customFrom || fromAddress);
+      if (res.fromAddress) {
+        fromAddress = res.fromAddress;
+      }
+      if (!res.ok) {
+        const msg = res.error || "Impossible d'envoyer le message.";
+        error = msg;
+        return { ok: false, error: msg };
+      }
+      return { ok: true };
+    } catch (e: any) {
+      const msg = e?.message || "Erreur lors de l'envoi du message.";
+      error = msg;
+      return { ok: false, error: msg };
+    } finally {
+      sending = false;
+    }
+  }
+
   function clearAllLocal() {
     configured = false;
     username = '';
+    fromAddress = '';
     messages = [];
     selectedMessage = null;
     locallyReadUids = [];
@@ -140,6 +176,9 @@ export function createMailStore() {
     get username() {
       return username;
     },
+    get fromAddress() {
+      return fromAddress;
+    },
     get messages() {
       return messages;
     },
@@ -158,6 +197,9 @@ export function createMailStore() {
     get loading() {
       return loading;
     },
+    get sending() {
+      return sending;
+    },
     get error() {
       return error;
     },
@@ -173,6 +215,7 @@ export function createMailStore() {
     hydrateFromBootstrap,
     configure,
     syncMail,
+    sendMail,
     disconnect,
     openMessage,
     isMessageRead,

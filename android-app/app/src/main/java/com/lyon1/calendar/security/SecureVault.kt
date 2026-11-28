@@ -149,6 +149,18 @@ class SecureVault(private val context: Context) {
         get() = prefs.getString(KEY_MAIL_PASSWORD, null)
         set(value) = edit { putStringOrRemove(KEY_MAIL_PASSWORD, value) }
 
+    var mailFromAddress: String?
+        get() = prefs.getString(KEY_MAIL_FROM_ADDRESS, null)
+        set(value) = edit { putStringOrRemove(KEY_MAIL_FROM_ADDRESS, value) }
+
+    var smtpHost: String
+        get() = prefs.getString(KEY_SMTP_HOST, DEFAULT_SMTP_HOST) ?: DEFAULT_SMTP_HOST
+        set(value) = edit { putString(KEY_SMTP_HOST, value) }
+
+    var smtpPort: Int
+        get() = prefs.getInt(KEY_SMTP_PORT, DEFAULT_SMTP_PORT)
+        set(value) = edit { putInt(KEY_SMTP_PORT, value) }
+
     var lastSyncAdeMs: Long
         get() = prefs.getLong(KEY_LAST_SYNC_ADE, 0L)
         set(value) = edit { putLong(KEY_LAST_SYNC_ADE, value) }
@@ -179,6 +191,9 @@ class SecureVault(private val context: Context) {
             remove(KEY_MAIL_PORT)
             remove(KEY_MAIL_USERNAME)
             remove(KEY_MAIL_PASSWORD)
+            remove(KEY_MAIL_FROM_ADDRESS)
+            remove(KEY_SMTP_HOST)
+            remove(KEY_SMTP_PORT)
             remove(KEY_MAIL_BACKOFF_UNTIL)
             remove(KEY_MAIL_BACKOFF_STEP)
             remove(KEY_LAST_SYNC_MAIL)
@@ -209,6 +224,8 @@ class SecureVault(private val context: Context) {
         private const val VAULT_FILE_NAME = "ladouapp_secure_vault"
         const val DEFAULT_MAIL_HOST = "accesbv.univ-lyon1.fr"
         const val DEFAULT_MAIL_PORT = 993
+        const val DEFAULT_SMTP_HOST = "smtpbv.univ-lyon1.fr"
+        const val DEFAULT_SMTP_PORT = 587
 
         private const val KEY_ADE_ICAL_URL = "ade_ical_url"
         private const val KEY_TOMUSS_RSS_URL = "tomuss_rss_url"
@@ -236,6 +253,9 @@ class SecureVault(private val context: Context) {
         private const val KEY_MAIL_PORT = "mail_port"
         private const val KEY_MAIL_USERNAME = "mail_username"
         private const val KEY_MAIL_PASSWORD = "mail_password"
+        private const val KEY_MAIL_FROM_ADDRESS = "mail_from_address"
+        private const val KEY_SMTP_HOST = "smtp_host"
+        private const val KEY_SMTP_PORT = "smtp_port"
         private const val KEY_LAST_SYNC_ADE = "last_sync_ade"
         private const val KEY_LAST_SYNC_TOMUSS = "last_sync_tomuss"
         private const val KEY_LAST_SYNC_MAIL = "last_sync_mail"

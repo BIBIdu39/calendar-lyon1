@@ -17,6 +17,7 @@
   import AddHomeworkSheet from '$lib/components/AddHomeworkSheet.svelte';
   import EventBottomSheet from '$lib/components/EventBottomSheet.svelte';
   import TeacherWeekView from '$lib/components/TeacherWeekView.svelte';
+  import PullToRefresh from '$lib/components/PullToRefresh.svelte';
   import {
     ChevronLeft,
     ChevronRight,
@@ -25,7 +26,6 @@
     Mail,
     Settings,
     Plus,
-    RefreshCw,
     MapPin,
     User,
     X,
@@ -64,10 +64,84 @@
     return isAfter18h30(now) ? addDays(now, 1) : now;
   }
 
+  const MAIN_TABS = ['agenda', 'notes', 'mail', 'settings'] as const;
+  type MainTabKey = (typeof MAIN_TABS)[number];
+
   let currentDate = $state(getEffectiveToday());
   let initialSnapDone = false;
-  let mainTab = $state<'agenda' | 'notes' | 'mail' | 'settings'>('agenda');
+  let mainTab = $state<MainTabKey>('agenda');
+  let activeTabIndex = $derived(MAIN_TABS.indexOf(mainTab));
   let agendaView = $state<'day' | 'week' | 'homework'>('day');
+
+  // Bottom dock swipe & sliding pill states
+  let dockEl = $state<HTMLElement | null>(null);
+  let dockDragging = $state(false);
+  let dockDragOffsetPx = $state(0);
+  let dockTouchStartX = 0;
+  let dockTouchStartY = 0;
+  let dockDidDrag = false;
+  let dockSlotWidth = $state(84);
+
+  let pageDragOffsetPx = $derived.by(() => {
+    if (!dockDragging || dockSlotWidth <= 0) return 0;
+    const progress = dockDragOffsetPx / dockSlotWidth;
+    const vw = typeof window !== 'undefined' ? window.innerWidth : 390;
+    return -progress * vw * 0.42;
+  });
+
+  function selectMainTab(tab: MainTabKey) {
+    if (mainTab !== tab) {
+      triggerHaptic();
+      mainTab = tab;
+    }
+  }
+
+  function handleDockTouchStart(e: TouchEvent) {
+    if (e.touches.length !== 1) return;
+    dockTouchStartX = e.touches[0].clientX;
+    dockTouchStartY = e.touches[0].clientY;
+    dockDidDrag = false;
+    dockDragging = false;
+    dockDragOffsetPx = 0;
+    if (dockEl) {
+      dockSlotWidth = Math.max(48, (dockEl.clientWidth - 12) / 4);
+    }
+  }
+
+  function handleDockTouchMove(e: TouchEvent) {
+    if (e.touches.length !== 1) return;
+    const dx = e.touches[0].clientX - dockTouchStartX;
+    const dy = e.touches[0].clientY - dockTouchStartY;
+
+    if (!dockDragging) {
+      if (Math.abs(dx) > 8 && Math.abs(dx) > Math.abs(dy)) {
+        dockDragging = true;
+        dockDidDrag = true;
+      } else {
+        return;
+      }
+    }
+
+    const slotW = dockSlotWidth;
+    let clamped = Math.max(-slotW, Math.min(slotW, dx));
+    // Soft rubber-band at edges
+    if ((activeTabIndex === 0 && clamped < 0) || (activeTabIndex === MAIN_TABS.length - 1 && clamped > 0)) {
+      clamped = clamped * 0.25;
+    }
+    dockDragOffsetPx = clamped;
+  }
+
+  function handleDockTouchEnd() {
+    if (!dockDragging) return;
+    const threshold = dockSlotWidth * 0.28;
+    if (dockDragOffsetPx > threshold && activeTabIndex < MAIN_TABS.length - 1) {
+      selectMainTab(MAIN_TABS[activeTabIndex + 1]);
+    } else if (dockDragOffsetPx < -threshold && activeTabIndex > 0) {
+      selectMainTab(MAIN_TABS[activeTabIndex - 1]);
+    }
+    dockDragging = false;
+    dockDragOffsetPx = 0;
+  }
   let selectedFilter = $state<CourseType | 'ALL'>('ALL');
   let showAddSheet = $state(false);
   let showLoginModal = $state(false);
@@ -563,6 +637,8 @@
     };
   }
 
+  let profile = $derived(calendarStore.preferences.lyon1);
+
   let uniqueSubjects = $derived.by(() => {
     const names = new Set<string>();
     for (const ev of calendarStore.events) {
@@ -734,18 +810,11 @@
     isCheckingUpdate = false;
   }
 
-  function headerTitle(): string {
-    if (mainTab === 'notes') return 'Notes';
-    if (mainTab === 'mail') return 'Mail';
-    if (mainTab === 'settings') return 'Options';
-    return monthLabel;
-  }
-
-  function formatLastSyncLabel(): string {
+  function formatSyncForTab(tab: MainTabKey): string {
     const ms =
-      mainTab === 'notes'
+      tab === 'notes'
         ? notesStore.lastSyncMs
-        : mainTab === 'mail'
+        : tab === 'mail'
           ? mailStore.lastSyncMs
           : calendarStore.lastSyncMs;
     if (!ms || ms <= 0) {
@@ -779,137 +848,113 @@
   aria-label="LaDouapp"
   class="flex flex-col h-full w-full max-w-4xl mx-auto bg-background text-text overflow-hidden relative"
 >
-  <!-- ================= TOP HEADER ================= -->
-  {#if mainTab !== 'mail'}
-  <header class="px-5 pt-3.5 pb-2.5 flex items-center justify-between shrink-0 gap-3 z-20">
-    <button
-      type="button"
-      onclick={() => {
-        if (mainTab === 'agenda') resetToday();
-      }}
-      class="text-left min-w-0 active:opacity-75 transition-opacity"
+  <!-- ================= SLIDING 4-TAB MAIN VIEWPORT ================= -->
+  <div class="flex-1 overflow-hidden relative">
+    <div
+      class="flex h-full w-[400%] will-change-transform"
+      style="
+        transform: translate3d(calc(-{activeTabIndex * 25}% + {pageDragOffsetPx}px), 0, 0);
+        transition: {dockDragging ? 'none' : 'transform 340ms cubic-bezier(0.25, 1, 0.5, 1)'};
+      "
     >
-      <div class="flex items-center gap-2">
-        <h1 class="text-lg font-bold tracking-tight capitalize truncate">
-          {headerTitle()}
-        </h1>
-        {#if mainTab === 'agenda'}
-          <span class="text-[11px] font-semibold px-2.5 py-0.5 rounded-full bg-surface-elevated border border-border text-text-muted tabular-nums shrink-0">
-            S{academicWeekNumber}
-          </span>
+      <!-- ========== PANE 0: AGENDA ========== -->
+      <section class="w-1/4 h-full flex flex-col overflow-hidden relative" style="transform: translateZ(0);">
+        <header class="px-5 pt-3.5 pb-2.5 flex items-center justify-between shrink-0 gap-3 z-20">
+          <button
+            type="button"
+            onclick={resetToday}
+            class="text-left min-w-0 active:opacity-75 transition-opacity"
+          >
+            <div class="flex items-center gap-2">
+              <h1 class="text-lg font-bold tracking-tight capitalize truncate">
+                {monthLabel}
+              </h1>
+              <span class="text-[11px] font-semibold px-2.5 py-0.5 rounded-full bg-surface-elevated border border-border text-text-muted tabular-nums shrink-0">
+                S{academicWeekNumber}
+              </span>
+            </div>
+            <div class="text-[11px] text-text-muted truncate mt-0.5 flex items-center gap-1.5">
+              <span>LaDouapp</span>
+              <span>· {calendarStore.preferences.lyon1?.group || weekRangeLabel}</span>
+              <span>· {formatSyncForTab('agenda')}</span>
+            </div>
+          </button>
+
+          <div class="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onclick={() => {
+                triggerHaptic();
+                showAddSheet = true;
+              }}
+              title="Ajouter un devoir"
+              class="w-9 h-9 rounded-full bg-primary text-primary-fg flex items-center justify-center shadow-sm active:scale-95 transition-transform"
+            >
+              <Plus size={18} strokeWidth={2.5} />
+            </button>
+          </div>
+        </header>
+
+        <!-- Discreet GitHub Release Banner -->
+        {#if updateResult?.status === 'apk-available' && updateResult.downloadUrl && !updateBannerDismissed}
+          <div class="mx-5 mb-2 px-3.5 py-2 rounded-2xl bg-surface border border-border text-xs flex items-center justify-between gap-2 shrink-0 shadow-sm">
+            <div class="flex items-center gap-2 min-w-0">
+              <Download size={14} class="text-emerald-500 shrink-0" />
+              <span class="truncate font-semibold">
+                Nouvelle version disponible (v{updateResult.latestVersion})
+              </span>
+            </div>
+            <div class="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onclick={() => nativeBridge.openExternalReleaseUrl(updateResult!.downloadUrl!)}
+                class="px-3 py-1 rounded-full bg-primary text-primary-fg text-[11px] font-bold"
+              >
+                Télécharger
+              </button>
+              <button
+                type="button"
+                onclick={() => (updateBannerDismissed = true)}
+                class="p-1 text-text-muted"
+                aria-label="Masquer"
+              >
+                <X size={13} />
+              </button>
+            </div>
+          </div>
         {/if}
-      </div>
-      <div class="text-[11px] text-text-muted truncate mt-0.5 flex items-center gap-1.5">
-        <span>LaDouapp</span>
-        {#if mainTab === 'agenda'}
-          <span>· {calendarStore.preferences.lyon1?.group || weekRangeLabel}</span>
+
+        <!-- ADE Feed Expired (401/404 semester transition) -->
+        {#if calendarStore.adeExpired}
+          <div class="mx-5 mb-2 p-3 rounded-2xl bg-amber-500/12 border border-amber-500/30 text-xs flex items-center justify-between gap-2 shrink-0">
+            <div class="flex items-center gap-2 min-w-0">
+              <AlertTriangle size={15} class="text-amber-500 shrink-0" />
+              <span class="truncate">Lien ADE expiré (changement de semestre ?).</span>
+            </div>
+            <button
+              type="button"
+              onclick={() => (showLoginModal = true)}
+              class="px-3 py-1.5 rounded-full bg-primary text-primary-fg text-[11px] font-bold shrink-0"
+            >
+              Rafraîchir en 1 clic
+            </button>
+          </div>
         {/if}
-        <span>· {formatLastSyncLabel()}</span>
-      </div>
-    </button>
 
-    <div class="flex items-center gap-2 shrink-0">
-      {#if mainTab === 'agenda'}
-        <button
-          type="button"
-          onclick={() => {
-            triggerHaptic();
-            showAddSheet = true;
-          }}
-          title="Ajouter un devoir"
-          class="w-9 h-9 rounded-full bg-primary text-primary-fg flex items-center justify-center shadow-sm active:scale-95 transition-transform"
-        >
-          <Plus size={18} strokeWidth={2.5} />
-        </button>
-      {/if}
-      {#if mainTab !== 'settings'}
-        <button
-          type="button"
-          onclick={() => {
-            triggerHaptic();
-            if (mainTab === 'notes') notesStore.syncNotes();
-            else if (mainTab === 'mail') mailStore.syncMail();
-            else calendarStore.syncEvents(true);
-          }}
-          disabled={calendarStore.loading || notesStore.loading || mailStore.loading}
-          title="Synchroniser"
-          class="w-9 h-9 rounded-full bg-surface border border-border flex items-center justify-center shadow-sm active:scale-95 transition-transform disabled:opacity-60"
-        >
-          <RefreshCw
-            size={15}
-            class={calendarStore.loading || notesStore.loading || mailStore.loading
-              ? 'animate-spin'
-              : ''}
-          />
-        </button>
-      {/if}
-    </div>
-  </header>
-  {/if}
+        <!-- Non-blocking Error Banner -->
+        {#if calendarStore.error}
+          <div class="mx-5 mb-2 px-3.5 py-2.5 rounded-2xl bg-rose-500/12 border border-rose-500/30 text-rose-500 text-xs flex items-center justify-between gap-2 shrink-0">
+            <div class="flex items-center gap-2 min-w-0">
+              <AlertCircle size={14} class="shrink-0" />
+              <span class="truncate">{calendarStore.error}</span>
+            </div>
+            <button type="button" onclick={() => (calendarStore.error = null)} class="p-1 shrink-0">
+              <X size={13} />
+            </button>
+          </div>
+        {/if}
 
-  <!-- Discreet GitHub Release Banner -->
-  {#if updateResult?.status === 'apk-available' && updateResult.downloadUrl && !updateBannerDismissed}
-    <div class="mx-5 mb-2 px-3.5 py-2 rounded-2xl bg-surface border border-border text-xs flex items-center justify-between gap-2 shrink-0 shadow-sm">
-      <div class="flex items-center gap-2 min-w-0">
-        <Download size={14} class="text-emerald-500 shrink-0" />
-        <span class="truncate font-semibold">
-          Nouvelle version disponible (v{updateResult.latestVersion})
-        </span>
-      </div>
-      <div class="flex items-center gap-1.5 shrink-0">
-        <button
-          type="button"
-          onclick={() => nativeBridge.openExternalReleaseUrl(updateResult!.downloadUrl!)}
-          class="px-3 py-1 rounded-full bg-primary text-primary-fg text-[11px] font-bold"
-        >
-          Télécharger
-        </button>
-        <button
-          type="button"
-          onclick={() => (updateBannerDismissed = true)}
-          class="p-1 text-text-muted"
-          aria-label="Masquer"
-        >
-          <X size={13} />
-        </button>
-      </div>
-    </div>
-  {/if}
-
-  <!-- ADE Feed Expired (401/404 semester transition) -->
-  {#if mainTab === 'agenda' && calendarStore.adeExpired}
-    <div class="mx-5 mb-2 p-3 rounded-2xl bg-amber-500/12 border border-amber-500/30 text-xs flex items-center justify-between gap-2 shrink-0">
-      <div class="flex items-center gap-2 min-w-0">
-        <AlertTriangle size={15} class="text-amber-500 shrink-0" />
-        <span class="truncate">Lien ADE expiré (changement de semestre ?).</span>
-      </div>
-      <button
-        type="button"
-        onclick={() => (showLoginModal = true)}
-        class="px-3 py-1.5 rounded-full bg-primary text-primary-fg text-[11px] font-bold shrink-0"
-      >
-        Rafraîchir en 1 clic
-      </button>
-    </div>
-  {/if}
-
-  <!-- Non-blocking Error Banner -->
-  {#if mainTab === 'agenda' && calendarStore.error}
-    <div class="mx-5 mb-2 px-3.5 py-2.5 rounded-2xl bg-rose-500/12 border border-rose-500/30 text-rose-500 text-xs flex items-center justify-between gap-2 shrink-0">
-      <div class="flex items-center gap-2 min-w-0">
-        <AlertCircle size={14} class="shrink-0" />
-        <span class="truncate">{calendarStore.error}</span>
-      </div>
-      <button type="button" onclick={() => (calendarStore.error = null)} class="p-1 shrink-0">
-        <X size={13} />
-      </button>
-    </div>
-  {/if}
-
-  <!-- ================= MAIN VIEWPORT ================= -->
-  <div class="flex-1 flex flex-col overflow-hidden relative">
-    {#if mainTab === 'agenda'}
-      <!-- Sub-view Switcher inside Agenda: Jour · Semaine · Devoirs -->
+        <!-- Sub-view Switcher inside Agenda: Jour · Semaine · Devoirs -->
       <div class="px-5 pb-2.5 shrink-0">
         <div class="p-1 rounded-full bg-surface border border-border grid grid-cols-3 gap-1">
           <button
@@ -1086,7 +1131,11 @@
           </div>
         {/if}
 
-        <div class="flex-1 overflow-y-auto no-scrollbar touch-scroll px-5 pt-1 pb-28 space-y-2.5">
+        <PullToRefresh
+          refreshing={calendarStore.loading}
+          onRefresh={() => calendarStore.syncEvents(true)}
+          class="px-5 pt-1 pb-28 space-y-2.5"
+        >
           {#if !calendarStore.hasAdeSource && calendarStore.events.length === 0}
             <div class="rounded-[24px] bg-surface border border-border p-7 text-center space-y-3 mt-4">
               <Calendar size={24} class="mx-auto text-text-faint" />
@@ -1184,7 +1233,7 @@
               </button>
             {/each}
           {/if}
-        </div>
+        </PullToRefresh>
         </div>
 
       {:else if agendaView === 'week'}
@@ -1251,9 +1300,14 @@
           <div
             role="region"
             aria-label="Grille hebdomadaire"
-            class="flex-1 overflow-y-auto no-scrollbar touch-scroll pr-2 pb-8"
+            class="flex-1 flex flex-col overflow-hidden"
             ontouchstart={handleSubTabTouchStart}
             ontouchend={handleSubTabTouchEnd}
+          >
+          <PullToRefresh
+            refreshing={calendarStore.loading}
+            onRefresh={() => calendarStore.syncEvents(true)}
+            class="pr-2 pb-8"
           >
             <div class="flex relative py-2">
               <div class="w-10 shrink-0 relative" style="height: {totalGridHeight}px;">
@@ -1319,6 +1373,7 @@
                 {/each}
               </div>
             </div>
+          </PullToRefresh>
           </div>
         </div>
 
@@ -1327,9 +1382,14 @@
         <div
           role="region"
           aria-label="Liste des devoirs"
-          class="flex-1 overflow-y-auto no-scrollbar touch-scroll px-5 pt-1 pb-28 space-y-4"
+          class="flex-1 flex flex-col overflow-hidden"
           ontouchstart={handleSubTabTouchStart}
           ontouchend={handleSubTabTouchEnd}
+        >
+        <PullToRefresh
+          refreshing={calendarStore.loading}
+          onRefresh={() => calendarStore.syncEvents(true)}
+          class="px-5 pt-1 pb-28 space-y-4"
         >
           {#if pendingHomeworks.length === 0 && completedHomeworks.length === 0}
             <div class="rounded-[24px] bg-surface border border-border p-8 text-center space-y-3 mt-4">
@@ -1489,21 +1549,44 @@
               </div>
             {/if}
           {/if}
+        </PullToRefresh>
         </div>
       {/if}
+      </section>
 
-    {:else if mainTab === 'notes'}
-      <NotesTab
-        onRequestReconfigure={() => (showLoginModal = true)}
-        openSettingsSignal={openNotesSettingsSignal}
-      />
+      <!-- ========== PANE 1: NOTES ========== -->
+      <section class="w-1/4 h-full flex flex-col overflow-hidden relative" style="transform: translateZ(0);">
+        <header class="px-5 pt-3.5 pb-2.5 flex items-center justify-between shrink-0 gap-3 z-20">
+          <div class="text-left min-w-0">
+            <h1 class="text-lg font-bold tracking-tight truncate">Notes</h1>
+            <div class="text-[11px] text-text-muted truncate mt-0.5 flex items-center gap-1.5">
+              <span>LaDouapp</span>
+              <span>· {formatSyncForTab('notes')}</span>
+            </div>
+          </div>
+        </header>
+        <NotesTab
+          onRequestReconfigure={() => (showLoginModal = true)}
+          openSettingsSignal={openNotesSettingsSignal}
+        />
+      </section>
 
-    {:else if mainTab === 'mail'}
-      <MailTab />
+      <!-- ========== PANE 2: MAILS ========== -->
+      <section class="w-1/4 h-full flex flex-col overflow-hidden relative" style="transform: translateZ(0);">
+        <MailTab />
+      </section>
 
-    {:else}
-      <!-- ========== OPTIONS VIEW ========== -->
-      {@const profile = calendarStore.preferences.lyon1}
+      <!-- ========== PANE 3: OPTIONS ========== -->
+      <section class="w-1/4 h-full flex flex-col overflow-hidden relative" style="transform: translateZ(0);">
+        <header class="px-5 pt-3.5 pb-2.5 flex items-center justify-between shrink-0 gap-3 z-20">
+          <div class="text-left min-w-0">
+            <h1 class="text-lg font-bold tracking-tight truncate">Options</h1>
+            <div class="text-[11px] text-text-muted truncate mt-0.5 flex items-center gap-1.5">
+              <span>LaDouapp</span>
+              <span>· v{calendarStore.appVersion}</span>
+            </div>
+          </div>
+        </header>
       <div class="flex-1 overflow-y-auto no-scrollbar touch-scroll px-5 pt-1 pb-28 space-y-4">
         <!-- Flux ADE & Tomuss -->
         <div class="rounded-[24px] bg-surface border border-border p-4 space-y-3 shadow-sm">
@@ -1861,7 +1944,8 @@
           {/if}
         </div>
       </div>
-    {/if}
+      </section>
+    </div>
   </div>
 
   <!-- ================= FLOATING "AUJOURD'HUI" PILL ================= -->
@@ -1876,69 +1960,97 @@
     </button>
   {/if}
 
-  <!-- ================= FLOATING PRO PILL DOCK ================= -->
+  <!-- ================= FLOATING PRO PILL DOCK (SWIPE 1-BY-1 + SLIDING PILL) ================= -->
   <nav
+    bind:this={dockEl}
     aria-label="Navigation principale"
-    style="background-color: var(--dock);"
-    class="fixed bottom-3 left-4 right-4 sm:left-1/2 sm:-translate-x-1/2 sm:w-[380px] h-14 rounded-full px-2.5 flex items-center justify-between shadow-2xl backdrop-blur-xl border border-white/10 z-30 pb-safe"
+    ontouchstart={handleDockTouchStart}
+    ontouchmove={handleDockTouchMove}
+    ontouchend={handleDockTouchEnd}
+    ontouchcancel={handleDockTouchEnd}
+    style="background-color: var(--dock); touch-action: pan-y;"
+    class="fixed bottom-3 left-4 right-4 sm:left-1/2 sm:-translate-x-1/2 sm:w-[380px] h-14 rounded-full p-1.5 grid grid-cols-4 items-center shadow-2xl backdrop-blur-xl border border-white/10 z-30 select-none"
   >
+    <!-- Single Smooth Sliding Active White Pill -->
+    <div
+      aria-hidden="true"
+      class="pointer-events-none absolute top-1.5 bottom-1.5 left-1.5 rounded-full bg-white shadow-sm will-change-transform"
+      style="
+        width: calc((100% - 12px) / 4);
+        transform: translate3d(calc({activeTabIndex * 100}% + {dockDragOffsetPx}px), 0, 0);
+        transition: {dockDragging ? 'none' : 'transform 340ms cubic-bezier(0.32, 0.72, 0, 1)'};
+      "
+    ></div>
+
     <button
       type="button"
       onclick={() => {
-        triggerHaptic();
-        mainTab = 'agenda';
+        if (dockDidDrag) {
+          dockDidDrag = false;
+          return;
+        }
+        selectMainTab('agenda');
       }}
-      class="flex items-center gap-1.5 px-3.5 py-2 rounded-full transition-all active:scale-95 {mainTab === 'agenda'
-        ? 'bg-white text-black font-bold shadow-sm'
+      class="relative z-10 h-full rounded-full flex items-center justify-center gap-1.5 transition-colors duration-200 {mainTab === 'agenda'
+        ? 'text-black font-bold'
         : 'text-zinc-400 hover:text-white'}"
     >
       <Calendar size={17} />
-      {#if mainTab === 'agenda'}<span class="text-xs">Agenda</span>{/if}
+      <span class="text-[11px] leading-none {mainTab === 'agenda' ? 'inline' : 'hidden sm:inline'}">Agenda</span>
     </button>
 
     <button
       type="button"
       onclick={() => {
-        triggerHaptic();
-        mainTab = 'notes';
+        if (dockDidDrag) {
+          dockDidDrag = false;
+          return;
+        }
+        selectMainTab('notes');
       }}
-      class="flex items-center gap-1.5 px-3.5 py-2 rounded-full transition-all active:scale-95 {mainTab === 'notes'
-        ? 'bg-white text-black font-bold shadow-sm'
+      class="relative z-10 h-full rounded-full flex items-center justify-center gap-1.5 transition-colors duration-200 {mainTab === 'notes'
+        ? 'text-black font-bold'
         : 'text-zinc-400 hover:text-white'}"
     >
       <GraduationCap size={17} />
-      {#if mainTab === 'notes'}<span class="text-xs">Notes</span>{/if}
+      <span class="text-[11px] leading-none {mainTab === 'notes' ? 'inline' : 'hidden sm:inline'}">Notes</span>
     </button>
 
     <button
       type="button"
       onclick={() => {
-        triggerHaptic();
-        mainTab = 'mail';
+        if (dockDidDrag) {
+          dockDidDrag = false;
+          return;
+        }
+        selectMainTab('mail');
       }}
-      class="relative flex items-center gap-1.5 px-3.5 py-2 rounded-full transition-all active:scale-95 {mainTab === 'mail'
-        ? 'bg-white text-black font-bold shadow-sm'
+      class="relative z-10 h-full rounded-full flex items-center justify-center gap-1.5 transition-colors duration-200 {mainTab === 'mail'
+        ? 'text-black font-bold'
         : 'text-zinc-400 hover:text-white'}"
     >
       <Mail size={17} />
       {#if mailStore.unreadCount > 0 && mainTab !== 'mail'}
-        <span class="w-2 h-2 rounded-full bg-blue-500 absolute top-1.5 right-2"></span>
+        <span class="w-2 h-2 rounded-full bg-blue-500 absolute top-2 right-5"></span>
       {/if}
-      {#if mainTab === 'mail'}<span class="text-xs">Mails</span>{/if}
+      <span class="text-[11px] leading-none {mainTab === 'mail' ? 'inline' : 'hidden sm:inline'}">Mails</span>
     </button>
 
     <button
       type="button"
       onclick={() => {
-        triggerHaptic();
-        mainTab = 'settings';
+        if (dockDidDrag) {
+          dockDidDrag = false;
+          return;
+        }
+        selectMainTab('settings');
       }}
-      class="flex items-center gap-1.5 px-3.5 py-2 rounded-full transition-all active:scale-95 {mainTab === 'settings'
-        ? 'bg-white text-black font-bold shadow-sm'
+      class="relative z-10 h-full rounded-full flex items-center justify-center gap-1.5 transition-colors duration-200 {mainTab === 'settings'
+        ? 'text-black font-bold'
         : 'text-zinc-400 hover:text-white'}"
     >
       <Settings size={17} />
-      {#if mainTab === 'settings'}<span class="text-xs">Options</span>{/if}
+      <span class="text-[11px] leading-none {mainTab === 'settings' ? 'inline' : 'hidden sm:inline'}">Options</span>
     </button>
   </nav>
 

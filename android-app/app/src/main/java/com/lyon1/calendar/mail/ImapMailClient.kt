@@ -12,8 +12,10 @@ import jakarta.mail.Message
 import jakarta.mail.Multipart
 import jakarta.mail.Part
 import jakarta.mail.Session
+import jakarta.mail.Transport
 import jakarta.mail.UIDFolder
 import jakarta.mail.internet.InternetAddress
+import jakarta.mail.internet.MimeMessage
 import jakarta.mail.internet.MimeUtility
 import org.json.JSONArray
 import org.json.JSONObject
@@ -27,8 +29,15 @@ data class MailSyncOutcome(
     val ok: Boolean,
     val messagesJson: String = "[]",
     val newMessages: List<MailSummary> = emptyList(),
+    val detectedFromAddress: String? = null,
     val error: String? = null,
     val isServerOrRateError: Boolean = false
+)
+
+data class MailSendOutcome(
+    val ok: Boolean,
+    val fromAddress: String? = null,
+    val error: String? = null
 )
 
 data class MailSummary(
@@ -77,6 +86,11 @@ object ImapMailClient {
         vault.mailUsername = cleanUser
         vault.mailPassword = password
         vault.mailEnabled = true
+        if (!result.detectedFromAddress.isNullOrBlank()) {
+            vault.mailFromAddress = result.detectedFromAddress
+        } else if (cleanUser.contains("@")) {
+            vault.mailFromAddress = cleanUser
+        }
         vault.mailBackoffStep = 0
         vault.mailBackoffUntil = 0L
         vault.lastSyncMailMs = System.currentTimeMillis()
@@ -103,11 +117,136 @@ object ImapMailClient {
         val outcome = fetchInboxInternal(host, port, user, pass, cachedByUid)
         if (outcome.ok) {
             cache.writeMailsJson(outcome.messagesJson)
+            if (vault.mailFromAddress.isNullOrBlank() && !outcome.detectedFromAddress.isNullOrBlank()) {
+                vault.mailFromAddress = outcome.detectedFromAddress
+            }
             vault.lastSyncMailMs = System.currentTimeMillis()
             vault.mailBackoffStep = 0
             vault.mailBackoffUntil = 0L
         }
         return outcome
+    }
+
+    fun sendMail(
+        context: Context,
+        toRaw: String,
+        subject: String,
+        body: String,
+        customFrom: String? = null
+    ): MailSendOutcome {
+        val vault = SecureVault(context)
+        if (!vault.mailEnabled) {
+            return MailSendOutcome(ok = false, error = "Messagerie non configurée.")
+        }
+        val user = vault.mailUsername?.trim()
+        val pass = vault.mailPassword
+        if (user.isNullOrBlank() || pass.isNullOrBlank()) {
+            return MailSendOutcome(ok = false, error = "Identifiants mail manquants.")
+        }
+
+        val cleanTo = toRaw.trim().replace(';', ',')
+        if (cleanTo.isBlank()) {
+            return MailSendOutcome(ok = false, error = "Indique au moins un destinataire.")
+        }
+        val recipients = try {
+            val parsed = InternetAddress.parse(cleanTo, false)
+            if (parsed.isEmpty()) throw IllegalArgumentException("Empty recipients")
+            for (addr in parsed) addr.validate()
+            parsed
+        } catch (_: Exception) {
+            return MailSendOutcome(ok = false, error = "Adresse e-mail du destinataire invalide.")
+        }
+
+        val cleanFrom = customFrom?.trim()?.takeIf { it.contains("@") }
+            ?: vault.mailFromAddress?.trim()?.takeIf { it.contains("@") }
+            ?: if (user.contains("@")) user else "$user@etu.univ-lyon1.fr"
+
+        val fromAddress = try {
+            InternetAddress(cleanFrom).also { it.validate() }
+        } catch (_: Exception) {
+            return MailSendOutcome(
+                ok = false,
+                error = "Adresse d'expéditeur invalide ($cleanFrom). Renseigne ton adresse @etu.univ-lyon1.fr."
+            )
+        }
+
+        val smtpHost = vault.smtpHost.trim().ifBlank { SecureVault.DEFAULT_SMTP_HOST }
+        if (!DomainPolicy.isAllowedLyon1Host(smtpHost)) {
+            return MailSendOutcome(ok = false, error = "Serveur SMTP non autorisé ($smtpHost).")
+        }
+
+        // Try STARTTLS on port 587 first (official Lyon 1 smtpbv.univ-lyon1.fr), then SMTPS 465 fallback
+        val attempts = listOf(
+            Triple(smtpHost, vault.smtpPort.takeIf { it in 1..65535 } ?: SecureVault.DEFAULT_SMTP_PORT, false),
+            Triple(smtpHost, 465, true)
+        ).distinct()
+
+        var lastError = "Impossible d'envoyer le message via $smtpHost."
+        for ((host, port, useSsl) in attempts) {
+            var transport: Transport? = null
+            try {
+                val props = Properties().apply {
+                    if (useSsl) {
+                        put("mail.transport.protocol", "smtps")
+                        put("mail.smtps.host", host)
+                        put("mail.smtps.port", port.toString())
+                        put("mail.smtps.auth", "true")
+                        put("mail.smtps.ssl.enable", "true")
+                        put("mail.smtps.ssl.checkserveridentity", "true")
+                        put("mail.smtps.connectiontimeout", "12000")
+                        put("mail.smtps.timeout", "15000")
+                        put("mail.smtps.writetimeout", "15000")
+                    } else {
+                        put("mail.transport.protocol", "smtp")
+                        put("mail.smtp.host", host)
+                        put("mail.smtp.port", port.toString())
+                        put("mail.smtp.auth", "true")
+                        put("mail.smtp.starttls.enable", "true")
+                        put("mail.smtp.starttls.required", "true")
+                        put("mail.smtp.ssl.checkserveridentity", "true")
+                        put("mail.smtp.connectiontimeout", "12000")
+                        put("mail.smtp.timeout", "15000")
+                        put("mail.smtp.writetimeout", "15000")
+                    }
+                }
+                val session = Session.getInstance(props)
+                val message = MimeMessage(session).apply {
+                    setFrom(fromAddress)
+                    setRecipients(Message.RecipientType.TO, recipients)
+                    setSubject(subject.trim().ifBlank { "(Sans objet)" }, "UTF-8")
+                    setText(body, "UTF-8")
+                    sentDate = Date()
+                }
+
+                transport = session.getTransport(if (useSsl) "smtps" else "smtp")
+                transport.connect(host, port, user, pass)
+                transport.sendMessage(message, message.allRecipients)
+
+                if (customFrom != null && customFrom.trim().contains("@")) {
+                    vault.mailFromAddress = customFrom.trim()
+                }
+                return MailSendOutcome(ok = true, fromAddress = cleanFrom)
+            } catch (_: jakarta.mail.AuthenticationFailedException) {
+                return MailSendOutcome(
+                    ok = false,
+                    error = "Authentification SMTP refusée par Lyon 1. Vérifie tes identifiants mail."
+                )
+            } catch (e: Exception) {
+                SafeLog.w("SMTP send attempt failed on port $port: ${e.javaClass.simpleName}")
+                val detail = e.message?.take(120)?.trim()
+                lastError = if (!detail.isNullOrBlank()) {
+                    "Envoi impossible : $detail"
+                } else {
+                    "Impossible d'envoyer le message via $host."
+                }
+            } finally {
+                try {
+                    transport?.close()
+                } catch (_: Exception) {
+                }
+            }
+        }
+        return MailSendOutcome(ok = false, error = lastError)
     }
 
     private fun fetchInboxInternal(
@@ -197,6 +336,7 @@ object ImapMailClient {
 
             val jsonArray = JSONArray()
             val newMails = mutableListOf<MailSummary>()
+            var detectedOwnAddress: String? = null
             val isoFormat = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US).apply {
                 timeZone = TimeZone.getTimeZone("UTC")
             }
@@ -209,6 +349,10 @@ object ImapMailClient {
                         ?: cached?.optString("subject", "(Sans objet)")
                         ?: "(Sans objet)"
                     val from = formatSender(msg)
+                    val fromEmail = extractSenderEmail(msg) ?: cached?.optString("fromEmail", "") ?: ""
+                    if (detectedOwnAddress == null) {
+                        detectedOwnAddress = extractOwnLyon1Recipient(msg)
+                    }
                     val date = msg.receivedDate ?: msg.sentDate ?: Date(0)
                     val seen = try {
                         msg.isSet(Flags.Flag.SEEN)
@@ -233,6 +377,7 @@ object ImapMailClient {
                         put("uid", uid)
                         put("subject", subject)
                         put("from", from)
+                        if (fromEmail.isNotBlank()) put("fromEmail", fromEmail)
                         put("dateIso", isoFormat.format(date))
                         put("seen", seen)
                         put("snippet", snippet)
@@ -251,7 +396,8 @@ object ImapMailClient {
             MailSyncOutcome(
                 ok = true,
                 messagesJson = jsonArray.toString(),
-                newMessages = newMails
+                newMessages = newMails,
+                detectedFromAddress = detectedOwnAddress
             )
         } catch (e: jakarta.mail.AuthenticationFailedException) {
             SafeLog.w("IMAP authentication failed")
@@ -305,6 +451,27 @@ object ImapMailClient {
             }
         } catch (_: Exception) {
             "Expéditeur inconnu"
+        }
+    }
+
+    private fun extractSenderEmail(msg: Message): String? {
+        return try {
+            val reply = msg.replyTo?.firstOrNull() as? InternetAddress
+            val from = msg.from?.firstOrNull() as? InternetAddress
+            (reply?.address ?: from?.address)?.trim()?.takeIf { it.contains("@") }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun extractOwnLyon1Recipient(msg: Message): String? {
+        return try {
+            val recipients = msg.getRecipients(Message.RecipientType.TO) ?: return null
+            if (recipients.size != 1) return null
+            val addr = (recipients[0] as? InternetAddress)?.address?.trim()?.lowercase(Locale.US) ?: return null
+            if (addr.endsWith("@etu.univ-lyon1.fr") || addr.endsWith("@univ-lyon1.fr")) addr else null
+        } catch (_: Exception) {
+            null
         }
     }
 
