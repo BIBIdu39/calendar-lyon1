@@ -43,7 +43,6 @@
 
   let activeFilter = $state<MailFilter>('all');
   let showOverflowMenu = $state(false);
-  let searchInputEl = $state<HTMLInputElement | null>(null);
 
   // Compose & Reply states
   let showCompose = $state(false);
@@ -314,10 +313,6 @@
       showAdvanced = false;
     }
   }
-
-  function focusSearch() {
-    searchInputEl?.focus();
-  }
 </script>
 
 <div class="flex-1 flex flex-col overflow-hidden bg-background relative">
@@ -550,16 +545,6 @@
       </div>
 
       <div class="flex items-center gap-1 pt-1 shrink-0">
-        <button
-          type="button"
-          onclick={focusSearch}
-          title="Rechercher un mail"
-          aria-label="Rechercher un mail"
-          class="w-9 h-9 rounded-full flex items-center justify-center text-text hover:bg-surface-elevated active:scale-95 transition-all"
-        >
-          <Search size={20} strokeWidth={2} />
-        </button>
-
         <div class="relative">
           <button
             type="button"
@@ -648,7 +633,6 @@
       <div class="relative">
         <Search size={16} class="absolute left-3.5 top-1/2 -translate-y-1/2 text-text-muted pointer-events-none" />
         <input
-          bind:this={searchInputEl}
           type="text"
           bind:value={mailStore.searchQuery}
           placeholder={isSentFolder ? 'Rechercher un message envoyé...' : 'Rechercher un mail...'}
@@ -800,6 +784,26 @@
             {/each}
           </div>
         {/each}
+        {#if !isSentFolder && mailStore.hasMoreOlder && mailStore.messages.length > 0}
+          <div class="px-5 pt-4 pb-2 flex justify-center">
+            <button
+              type="button"
+              disabled={mailStore.loadingOlder}
+              onclick={() => {
+                haptic();
+                mailStore.loadOlderMails();
+              }}
+              class="px-5 py-2.5 rounded-full bg-surface border border-border text-xs font-bold text-text inline-flex items-center gap-2 shadow-sm active:scale-95 transition-transform disabled:opacity-60"
+            >
+              {#if mailStore.loadingOlder}
+                <Loader2 size={14} class="animate-spin" />
+                <span>Chargement des anciens mails…</span>
+              {:else}
+                <span>Charger les mails plus anciens</span>
+              {/if}
+            </button>
+          </div>
+        {/if}
       {/if}
     </PullToRefresh>
 

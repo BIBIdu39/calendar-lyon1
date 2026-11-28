@@ -270,7 +270,7 @@ export function createCalendarStore() {
   let adeCandidates = $state<AdeCandidate[]>([]);
   let adeSelectedResourceId = $state('');
   let lastSyncMs = $state(0);
-  let appVersion = $state('2.1.2');
+  let appVersion = $state('2.1.3');
   let notificationsGranted = $state(true);
   let syncIntervalMinutes = $state(15);
   let quietHoursEnabled = $state(false);
@@ -281,30 +281,8 @@ export function createCalendarStore() {
     return computeOverlapLayout([...icsEvents, ...customList]);
   });
 
-  function pushNextCourseToWidget() {
-    const now = Date.now();
-    const sorted = [...events].sort((a, b) => new Date(a.start).getTime() - new Date(b.start).getTime());
-    const live = sorted.find(
-      (e) => new Date(e.start).getTime() <= now && new Date(e.end).getTime() >= now
-    );
-    const next = live || sorted.find((e) => new Date(e.start).getTime() > now);
-    if (!next) {
-      nativeBridge.updateWidget('EMPLOI DU TEMPS', 'Aucun cours à venir', 'Profite de ton temps libre');
-      return;
-    }
-    const fmt = (d: Date) =>
-      d.toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' });
-    const startD = new Date(next.start);
-    const endD = new Date(next.end);
-    const status = live
-      ? `EN COURS · ${fmt(startD)}–${fmt(endD)}`
-      : `PROCHAIN COURS · ${startD.toLocaleDateString('fr-FR', { weekday: 'short', day: 'numeric', month: 'short' }).toUpperCase()}`;
-    const meta = `${fmt(startD)}–${fmt(endD)} · ${next.location}${next.teacher && next.teacher !== 'Non spécifié' ? ` · ${next.teacher}` : ''}`;
-    nativeBridge.updateWidget(status, next.title, meta);
-  }
-
   function applyBootstrap(boot: NativeBootstrapState, scope: 'all' | 'ade' = 'all') {
-    appVersion = boot.appVersion || '2.1.2';
+    appVersion = boot.appVersion || '2.1.3';
     if (typeof boot.notificationsGranted === 'boolean') {
       notificationsGranted = boot.notificationsGranted;
     }
@@ -617,7 +595,6 @@ export function createCalendarStore() {
       });
       nativeBridge.saveLocalAdeIcs(rawICS);
       savePreferences();
-      pushNextCourseToWidget();
       return true;
     } catch (e: any) {
       error = e?.message || 'Erreur lors de la lecture du fichier .ics';
@@ -632,14 +609,12 @@ export function createCalendarStore() {
     };
     preferences.customEvents = [...(preferences.customEvents || []), record];
     savePreferences();
-    pushNextCourseToWidget();
   }
 
   function deleteCustomEvent(id: string) {
     preferences.customEvents = (preferences.customEvents || []).filter((e) => e.id !== id);
     if (selectedEvent?.id === id) selectedEvent = null;
     savePreferences();
-    pushNextCourseToWidget();
   }
 
   function addHomework(input: Omit<HomeworkItem, 'id' | 'done' | 'createdAt'>) {

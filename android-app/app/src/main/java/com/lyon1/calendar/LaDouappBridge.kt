@@ -23,7 +23,6 @@ import com.lyon1.calendar.security.SecureVault
 import com.lyon1.calendar.sync.LaDouappSyncWorker
 import com.lyon1.calendar.sync.NotificationHelper
 import com.lyon1.calendar.sync.SyncEngine
-import com.lyon1.calendar.widget.NextCourseWidgetProvider
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -239,7 +238,6 @@ class LaDouappBridge(
                     vault.adeExpiredError = false
                     vault.lastSyncAdeMs = System.currentTimeMillis()
                     vault.lastAdeDiagnostic = ""
-                    SyncEngine.refreshWidgetFromIcs(activity, res.body)
 
                     val payload = JSONObject().apply {
                         put("ok", true)
@@ -316,6 +314,38 @@ class LaDouappBridge(
                 if (outcome.error != null) put("error", outcome.error)
             }
             resolveCallback(reqId, payload.toString())
+        }
+    }
+
+    @JavascriptInterface
+    fun fetchOlderMails(reqId: String, oldestUid: Long) {
+        scope.launch {
+            val outcome = ImapMailClient.fetchOlderInboxMessages(activity, oldestUid)
+            val payload = JSONObject().apply {
+                put("ok", outcome.ok)
+                put("mailsJson", outcome.messagesJson)
+                put("hasMore", outcome.hasMore)
+                if (outcome.error != null) put("error", outcome.error)
+            }
+            resolveCallback(reqId, payload.toString())
+        }
+    }
+
+    @JavascriptInterface
+    fun markMailsAsRead(uidsJson: String) {
+        scope.launch {
+            val uids = mutableListOf<Long>()
+            try {
+                val arr = JSONArray(uidsJson)
+                for (i in 0 until arr.length()) {
+                    val v = arr.optLong(i, -1L)
+                    if (v > 0L) uids.add(v)
+                }
+            } catch (_: Exception) {
+            }
+            if (uids.isNotEmpty()) {
+                ImapMailClient.markMessagesAsRead(activity, uids)
+            }
         }
     }
 
@@ -444,13 +474,7 @@ class LaDouappBridge(
     fun saveLocalAdeIcs(rawIcs: String) {
         if (rawIcs.contains("BEGIN:VCALENDAR", ignoreCase = true)) {
             cache.writeAdeIcs(rawIcs)
-            SyncEngine.refreshWidgetFromIcs(activity, rawIcs)
         }
-    }
-
-    @JavascriptInterface
-    fun updateWidgetFromWeb(status: String, title: String, meta: String) {
-        NextCourseWidgetProvider.updateWidget(activity, status, title, meta)
     }
 
     @JavascriptInterface

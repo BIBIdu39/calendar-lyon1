@@ -1,6 +1,30 @@
 import { nativeBridge, type NativeBootstrapState } from '$lib/native-bridge';
 import type { MailMessage } from './types';
 
+const READ_UIDS_STORAGE_KEY = 'douapp_mail_read_uids';
+
+function loadPersistedReadUids(): number[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = window.localStorage.getItem(READ_UIDS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((n) => typeof n === 'number' && n > 0) : [];
+  } catch {
+    return [];
+  }
+}
+
+function savePersistedReadUids(uids: number[]) {
+  if (typeof window === 'undefined') return;
+  try {
+    // Keep up to the 2000 most recent read UIDs
+    window.localStorage.setItem(READ_UIDS_STORAGE_KEY, JSON.stringify(uids.slice(-2000)));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
 export function createMailStore() {
   let configured = $state(false);
   let host = $state('accesbv.univ-lyon1.fr');
@@ -11,9 +35,11 @@ export function createMailStore() {
   let sentMessages = $state<MailMessage[]>([]);
   let activeFolder = $state<'inbox' | 'sent'>('inbox');
   let selectedMessage = $state<MailMessage | null>(null);
-  let locallyReadUids = $state<number[]>([]);
+  let locallyReadUids = $state<number[]>(loadPersistedReadUids());
   let lastSyncMs = $state(0);
   let loading = $state(false);
+  let loadingOlder = $state(false);
+  let hasMoreOlder = $state(true);
   let loadingSent = $state(false);
   let sending = $state(false);
   let error = $state<string | null>(null);
@@ -126,8 +152,18 @@ export function createMailStore() {
 
   function openMessage(msg: MailMessage) {
     selectedMessage = msg;
-    if (!locallyReadUids.includes(msg.uid)) {
-      locallyReadUids = [...locallyReadUids, msg.uid];
+    if (activeFolder === 'inbox') {
+      const wasUnread = !msg.seen && !locallyReadUids.includes(msg.uid);
+      if (!locallyReadUids.includes(msg.uid)) {
+        locallyReadUids = [...locallyReadUids, msg.uid];
+        savePersistedReadUids(locallyReadUids);
+      }
+      if (!msg.seen) {
+        messages = messages.map((m) => (m.uid === msg.uid ? { ...m, seen: true } : m));
+      }
+      if (wasUnread) {
+        nativeBridge.markMailsAsRead([msg.uid]);
+      }
     }
   }
 
@@ -136,8 +172,41 @@ export function createMailStore() {
   }
 
   function markAllAsRead() {
+    const unreadUids = messages.filter((m) => !isMessageRead(m)).map((m) => m.uid);
     const allUids = messages.map((m) => m.uid);
     locallyReadUids = [...new Set([...locallyReadUids, ...allUids])];
+    savePersistedReadUids(locallyReadUids);
+    messages = messages.map((m) => (m.seen ? m : { ...m, seen: true }));
+    if (unreadUids.length > 0) {
+      nativeBridge.markMailsAsRead(unreadUids);
+    }
+  }
+
+  async function loadOlderMails() {
+    if (!configured || loadingOlder || messages.length === 0) return;
+    loadingOlder = true;
+    error = null;
+    try {
+      const oldestUid = messages.reduce((min, m) => (m.uid < min ? m.uid : min), messages[0].uid);
+      const res = await nativeBridge.fetchOlderMails(oldestUid);
+      if (res.mailsJson) {
+        try {
+          const parsed = JSON.parse(res.mailsJson);
+          if (Array.isArray(parsed)) {
+            messages = parsed;
+            lastMailsJson = res.mailsJson;
+          }
+        } catch {
+          // Ignore
+        }
+      }
+      hasMoreOlder = Boolean(res.hasMore);
+      if (!res.ok && res.error) error = res.error;
+    } catch (e: any) {
+      error = e?.message || 'Erreur lors du chargement des anciens mails.';
+    } finally {
+      loadingOlder = false;
+    }
   }
 
   async function sendMail(
@@ -213,6 +282,8 @@ export function createMailStore() {
     activeFolder = 'inbox';
     selectedMessage = null;
     locallyReadUids = [];
+    savePersistedReadUids([]);
+    hasMoreOlder = true;
     lastSyncMs = 0;
     lastMailsJson = '';
     lastSentMailsJson = '';
@@ -262,6 +333,12 @@ export function createMailStore() {
     get loading() {
       return loading;
     },
+    get loadingOlder() {
+      return loadingOlder;
+    },
+    get hasMoreOlder() {
+      return hasMoreOlder;
+    },
     get loadingSent() {
       return loadingSent;
     },
@@ -283,6 +360,7 @@ export function createMailStore() {
     hydrateFromBootstrap,
     configure,
     syncMail,
+    loadOlderMails,
     syncSentMails,
     sendMail,
     disconnect,

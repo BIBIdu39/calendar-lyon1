@@ -30,6 +30,7 @@ data class MailSyncOutcome(
     val messagesJson: String = "[]",
     val newMessages: List<MailSummary> = emptyList(),
     val detectedFromAddress: String? = null,
+    val hasMore: Boolean = false,
     val error: String? = null,
     val isServerOrRateError: Boolean = false
 )
@@ -52,7 +53,8 @@ data class MailSummary(
  */
 object ImapMailClient {
 
-    private const val MAX_MESSAGES = 30
+    private const val MAX_MESSAGES = 100
+    private const val OLDER_BATCH_SIZE = 100
     private const val MAX_BODY_CHARS = 12000
 
     fun testAndSaveCredentials(
@@ -364,7 +366,7 @@ object ImapMailClient {
                     }
                     val date = msg.receivedDate ?: msg.sentDate ?: Date(0)
                     val seen = try {
-                        msg.isSet(Flags.Flag.SEEN)
+                        msg.isSet(Flags.Flag.SEEN) || (cached?.optBoolean("seen", false) == true)
                     } catch (_: Exception) {
                         cached?.optBoolean("seen", false) ?: false
                     }
@@ -402,11 +404,23 @@ object ImapMailClient {
                 }
             }
 
+            // Preserve any older cached messages that were previously loaded beyond the latest MAX_MESSAGES window
+            if (cachedByUid.isNotEmpty()) {
+                val fetchedUids = uidByMsgNum.values.toHashSet()
+                val olderCached = cachedByUid.entries
+                    .filter { !fetchedUids.contains(it.key) }
+                    .sortedByDescending { it.key }
+                for ((_, oldObj) in olderCached) {
+                    jsonArray.put(oldObj)
+                }
+            }
+
             MailSyncOutcome(
                 ok = true,
                 messagesJson = jsonArray.toString(),
                 newMessages = newMails,
-                detectedFromAddress = detectedOwnAddress
+                detectedFromAddress = detectedOwnAddress,
+                hasMore = start > 1
             )
         } catch (e: jakarta.mail.AuthenticationFailedException) {
             SafeLog.w("IMAP authentication failed")
@@ -422,6 +436,244 @@ object ImapMailClient {
                 error = "Impossible de joindre le serveur mail ($host).",
                 isServerOrRateError = true
             )
+        } finally {
+            try {
+                if (inbox?.isOpen == true) inbox.close(false)
+            } catch (_: Exception) {
+            }
+            try {
+                store?.close()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    /**
+     * Loads the next batch of older emails strictly before oldestUid and merges them into LocalCacheStore.
+     */
+    fun fetchOlderInboxMessages(context: Context, oldestUid: Long): MailSyncOutcome {
+        val vault = SecureVault(context)
+        if (!vault.mailEnabled) {
+            return MailSyncOutcome(ok = false, error = "Messagerie non configurée.")
+        }
+        val host = vault.mailHost
+        val port = vault.mailPort
+        val user = vault.mailUsername
+        val pass = vault.mailPassword
+        if (user.isNullOrBlank() || pass.isNullOrBlank() || !DomainPolicy.isAllowedLyon1Host(host)) {
+            return MailSyncOutcome(ok = false, error = "Identifiants mail manquants ou hôte invalide.")
+        }
+
+        val cache = LocalCacheStore(context)
+        val cachedByUid = parseCachedMessagesByUid(cache.readMailsJson())
+
+        val props = Properties().apply {
+            put("mail.store.protocol", "imaps")
+            put("mail.imaps.host", host)
+            put("mail.imaps.port", port.toString())
+            put("mail.imaps.ssl.enable", "true")
+            put("mail.imaps.ssl.checkserveridentity", "true")
+            put("mail.imaps.connectiontimeout", "10000")
+            put("mail.imaps.timeout", "15000")
+            put("mail.imaps.writetimeout", "10000")
+            put("mail.imaps.partialfetch", "true")
+            put("mail.imaps.fetchsize", "131072")
+            put("mail.imaps.peek", "true")
+        }
+
+        var store: jakarta.mail.Store? = null
+        var inbox: Folder? = null
+        return try {
+            val session = Session.getInstance(props)
+            store = session.getStore("imaps")
+            store.connect(host, port, user, pass)
+
+            inbox = store.getFolder("INBOX")
+            inbox.open(Folder.READ_ONLY)
+            val total = inbox.messageCount
+            if (total <= 0) {
+                return MailSyncOutcome(ok = true, messagesJson = cache.readMailsJson(), hasMore = false)
+            }
+
+            val uidFolder = inbox as? UIDFolder
+            val endIndex: Int = if (uidFolder != null && oldestUid > 1L) {
+                val pivot = try {
+                    uidFolder.getMessageByUID(oldestUid)
+                } catch (_: Exception) {
+                    null
+                }
+                if (pivot != null) {
+                    pivot.messageNumber - 1
+                } else {
+                    maxOf(0, total - cachedByUid.size)
+                }
+            } else {
+                maxOf(0, total - cachedByUid.size)
+            }
+
+            if (endIndex < 1) {
+                return MailSyncOutcome(ok = true, messagesJson = cache.readMailsJson(), hasMore = false)
+            }
+
+            val startIndex = maxOf(1, endIndex - OLDER_BATCH_SIZE + 1)
+            val messages = inbox.getMessages(startIndex, endIndex)
+            val headerProfile = FetchProfile().apply {
+                add(FetchProfile.Item.ENVELOPE)
+                add(FetchProfile.Item.FLAGS)
+                if (uidFolder != null) add(UIDFolder.FetchProfileItem.UID)
+            }
+            try {
+                inbox.fetch(messages, headerProfile)
+            } catch (_: Exception) {
+            }
+
+            val uidByMsgNum = HashMap<Int, Long>(messages.size)
+            val uncached = ArrayList<Message>()
+            for (msg in messages) {
+                val uid = try {
+                    uidFolder?.getUID(msg) ?: msg.messageNumber.toLong()
+                } catch (_: Exception) {
+                    msg.messageNumber.toLong()
+                }
+                uidByMsgNum[msg.messageNumber] = uid
+                if (!cachedByUid.containsKey(uid)) uncached.add(msg)
+            }
+            if (uncached.isNotEmpty()) {
+                try {
+                    val cp = FetchProfile().apply { add(FetchProfile.Item.CONTENT_INFO) }
+                    inbox.fetch(uncached.toTypedArray(), cp)
+                } catch (_: Exception) {
+                }
+            }
+
+            val isoFormat = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US).apply {
+                timeZone = TimeZone.getTimeZone("UTC")
+            }
+            val mergedMap = HashMap<Long, JSONObject>(cachedByUid)
+            for (msg in messages) {
+                try {
+                    val uid = uidByMsgNum[msg.messageNumber] ?: msg.messageNumber.toLong()
+                    val existing = mergedMap[uid]
+                    if (existing != null && (existing.optString("body", "").isNotEmpty() || existing.optString("snippet", "").isNotEmpty())) {
+                        continue
+                    }
+                    val subject = safeDecodeText(msg.subject) ?: "(Sans objet)"
+                    val from = formatSender(msg)
+                    val fromEmail = extractSenderEmail(msg) ?: ""
+                    val date = msg.receivedDate ?: msg.sentDate ?: Date(0)
+                    val seen = try {
+                        msg.isSet(Flags.Flag.SEEN) || (existing?.optBoolean("seen", false) == true)
+                    } catch (_: Exception) {
+                        true
+                    }
+                    val bodyText = extractPlainTextSafely(msg)
+                    val snippet = bodyText.replace(Regex("\\s+"), " ").trim().take(160)
+                    mergedMap[uid] = JSONObject().apply {
+                        put("uid", uid)
+                        put("subject", subject)
+                        put("from", from)
+                        if (fromEmail.isNotBlank()) put("fromEmail", fromEmail)
+                        put("dateIso", isoFormat.format(date))
+                        put("seen", seen)
+                        put("snippet", snippet)
+                        put("body", bodyText)
+                    }
+                } catch (_: Exception) {
+                }
+            }
+
+            val mergedArr = JSONArray()
+            for ((_, obj) in mergedMap.entries.sortedByDescending { it.key }) {
+                mergedArr.put(obj)
+            }
+            val mergedJson = mergedArr.toString()
+            cache.writeMailsJson(mergedJson)
+            MailSyncOutcome(
+                ok = true,
+                messagesJson = mergedJson,
+                hasMore = startIndex > 1
+            )
+        } catch (e: Exception) {
+            SafeLog.w("IMAP older fetch error: ${e.javaClass.simpleName}")
+            MailSyncOutcome(
+                ok = false,
+                messagesJson = cache.readMailsJson(),
+                hasMore = true,
+                error = "Impossible de charger les anciens mails."
+            )
+        } finally {
+            try {
+                if (inbox?.isOpen == true) inbox.close(false)
+            } catch (_: Exception) {
+            }
+            try {
+                store?.close()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    /**
+     * Marks messages as \Seen both in LocalCacheStore (immediately) and on the IMAP server (READ_WRITE)
+     * so read emails never revert to unread on refresh or restart.
+     */
+    fun markMessagesAsRead(context: Context, uids: List<Long>) {
+        if (uids.isEmpty()) return
+        val uidSet = uids.toHashSet()
+
+        // 1. Update local cache immediately
+        try {
+            val cache = LocalCacheStore(context)
+            val arr = JSONArray(cache.readMailsJson())
+            var changed = false
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                if (uidSet.contains(obj.optLong("uid", -1L)) && !obj.optBoolean("seen", false)) {
+                    obj.put("seen", true)
+                    changed = true
+                }
+            }
+            if (changed) {
+                cache.writeMailsJson(arr.toString())
+            }
+        } catch (_: Exception) {
+        }
+
+        // 2. Sync \Seen flag back to IMAP server
+        val vault = SecureVault(context)
+        if (!vault.mailEnabled) return
+        val host = vault.mailHost
+        val port = vault.mailPort
+        val user = vault.mailUsername
+        val pass = vault.mailPassword
+        if (user.isNullOrBlank() || pass.isNullOrBlank() || !DomainPolicy.isAllowedLyon1Host(host)) return
+
+        var store: jakarta.mail.Store? = null
+        var inbox: Folder? = null
+        try {
+            val props = Properties().apply {
+                put("mail.store.protocol", "imaps")
+                put("mail.imaps.host", host)
+                put("mail.imaps.port", port.toString())
+                put("mail.imaps.ssl.enable", "true")
+                put("mail.imaps.ssl.checkserveridentity", "true")
+                put("mail.imaps.connectiontimeout", "8000")
+                put("mail.imaps.timeout", "10000")
+            }
+            val session = Session.getInstance(props)
+            store = session.getStore("imaps")
+            store.connect(host, port, user, pass)
+            inbox = store.getFolder("INBOX")
+            inbox.open(Folder.READ_WRITE)
+            val uidFolder = inbox as? UIDFolder
+            if (uidFolder != null) {
+                val msgs = uidFolder.getMessagesByUID(uids.toLongArray()).filterNotNull().toTypedArray()
+                if (msgs.isNotEmpty()) {
+                    inbox.setFlags(msgs, Flags(Flags.Flag.SEEN), true)
+                }
+            }
+        } catch (e: Exception) {
+            SafeLog.w("IMAP markSeen failed: ${e.javaClass.simpleName}")
         } finally {
             try {
                 if (inbox?.isOpen == true) inbox.close(false)

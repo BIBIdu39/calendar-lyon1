@@ -96,7 +96,6 @@ class MainActivity : AppCompatActivity() {
             if (trimmed.contains("..")) return@PathHandler null
             val candidates = when {
                 trimmed.isEmpty() || trimmed == "/" -> listOf("index.html")
-                trimmed == "widget" || trimmed == "widget/" -> listOf("widget.html", "widget/index.html")
                 else -> listOf(trimmed)
             }
             for (candidate in candidates) {

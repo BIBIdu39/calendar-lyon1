@@ -778,7 +778,6 @@ class CasSetupActivity : AppCompatActivity() {
                     vault.lastSyncAdeMs = System.currentTimeMillis()
                     val parsedEvents = SyncEngine.parseIcsEvents(ics)
                     adeEventsCount = parsedEvents.size
-                    SyncEngine.refreshWidgetFromIcs(this@CasSetupActivity, ics)
                 }
 
                 if (!capturedTomussRss.isNullOrBlank()) {

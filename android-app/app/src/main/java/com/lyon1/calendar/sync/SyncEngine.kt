@@ -8,7 +8,6 @@ import com.lyon1.calendar.net.Lyon1HttpClient
 import com.lyon1.calendar.security.LocalCacheStore
 import com.lyon1.calendar.security.SafeLog
 import com.lyon1.calendar.security.SecureVault
-import com.lyon1.calendar.widget.NextCourseWidgetProvider
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
@@ -180,7 +179,6 @@ object SyncEngine {
 
                     cache.writeAdeIcs(res.body)
                     val newEvents = parseIcsEvents(res.body)
-                    refreshWidgetFromParsedEvents(context, newEvents)
                     if (oldRawIcs.isNotEmpty()) {
                         val oldEvents = parseIcsEvents(oldRawIcs)
                         notifyAdeChanges(context, oldEvents, newEvents)
@@ -193,9 +191,6 @@ object SyncEngine {
                 vault.adeBackoffUntil = 0L
                 vault.adeExpiredError = false
                 vault.lastSyncAdeMs = now
-                if (!isManual) {
-                    refreshWidgetFromIcs(context, cache.readAdeIcs())
-                }
                 Pair(false, null)
             }
             is FetchResult.AuthOrFeedExpired -> {
@@ -389,40 +384,6 @@ object SyncEngine {
                 body
             )
         }
-    }
-
-    fun refreshWidgetFromIcs(context: Context, rawIcs: String) {
-        if (rawIcs.isBlank()) return
-        refreshWidgetFromParsedEvents(context, parseIcsEvents(rawIcs))
-    }
-
-    private fun refreshWidgetFromParsedEvents(context: Context, events: List<SimpleIcsEvent>) {
-        if (events.isEmpty()) return
-        val now = System.currentTimeMillis()
-        val live = events.firstOrNull { it.startMs <= now && it.endMs >= now }
-        val next = live ?: events.firstOrNull { it.startMs > now }
-
-        if (next == null) {
-            NextCourseWidgetProvider.updateWidget(
-                context,
-                "EMPLOI DU TEMPS",
-                "Aucun cours à venir",
-                "Profite de ton temps libre"
-            )
-            return
-        }
-
-        val timeFmt = SimpleDateFormat("HH:mm", Locale.FRANCE)
-        val dayFmt = SimpleDateFormat("EEE d MMM", Locale.FRANCE)
-        val status = if (live != null) {
-            "EN COURS · ${timeFmt.format(Date(next.startMs))}–${timeFmt.format(Date(next.endMs))}"
-        } else {
-            "PROCHAIN COURS · ${dayFmt.format(Date(next.startMs)).uppercase(Locale.FRANCE)}"
-        }
-        val room = next.location.ifBlank { "Salle non définie" }
-        val teacherPart = if (next.teacher.isNotBlank()) " · ${next.teacher}" else ""
-        val meta = "${timeFmt.format(Date(next.startMs))}–${timeFmt.format(Date(next.endMs))} · $room$teacherPart"
-        NextCourseWidgetProvider.updateWidget(context, status, next.summary, meta)
     }
 
     fun parseIcsEvents(rawIcs: String): List<SimpleIcsEvent> {

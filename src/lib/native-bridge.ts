@@ -51,6 +51,8 @@ export interface NativeActionResult {
   adeExpired?: boolean;
   tomussExpired?: boolean;
   fromAddress?: string;
+  mailsJson?: string;
+  hasMore?: boolean;
   sentMailsJson?: string;
   source?: 'ade' | 'local';
   resourceId?: string;
@@ -82,6 +84,8 @@ interface LaDouappAndroidInterface {
   disconnectMail(reqId: string): void;
   sendMail(reqId: string, to: string, subject: string, body: string, fromAddress: string): void;
   fetchSentMails(reqId: string): void;
+  fetchOlderMails(reqId: string, oldestUid: number): void;
+  markMailsAsRead(uidsJson: string): void;
   fetchTeacherSchedule(reqId: string, teacherName: string, explicitResourceId: string): void;
   triggerHaptic(kind: string): void;
   updateSyncSettings(intervalMinutes: number, quietHoursEnabled: boolean): void;
@@ -90,7 +94,6 @@ interface LaDouappAndroidInterface {
   saveUiPrefs(json: string): void;
   saveNotesState(json: string): void;
   saveLocalAdeIcs(rawIcs: string): void;
-  updateWidgetFromWeb(status: string, title: string, meta: string): void;
   requestNotificationPermission(): void;
   checkGithubUpdate(reqId: string, force: boolean): void;
   openExternalReleaseUrl(url: string): void;
@@ -188,7 +191,7 @@ export const nativeBridge = {
     const devSetup = setupRaw ? JSON.parse(setupRaw) : {};
     return {
       isAndroidNative: false,
-      appVersion: '2.1.2',
+      appVersion: '2.1.3',
       setupComplete: Boolean(devSetup.setupComplete),
       authMode: devSetup.authMode || '',
       hasAdeUrl: Boolean(devSetup.hasAdeUrl),
@@ -321,6 +324,27 @@ export const nativeBridge = {
     return callNativeAsync<NativeActionResult>((n, id) => n.fetchSentMails(id));
   },
 
+  async fetchOlderMails(oldestUid: number): Promise<NativeActionResult> {
+    if (!getNative()) {
+      return { ok: true, mailsJson: '[]', hasMore: false };
+    }
+    return callNativeAsync<NativeActionResult>(
+      (n, id) => n.fetchOlderMails(id, oldestUid),
+      45000
+    );
+  },
+
+  markMailsAsRead(uids: number[]): void {
+    const native = getNative();
+    if (native && typeof native.markMailsAsRead === 'function' && uids.length > 0) {
+      try {
+        native.markMailsAsRead(JSON.stringify(uids));
+      } catch {
+        // Non-blocking
+      }
+    }
+  },
+
   async fetchTeacherSchedule(
     teacherName: string,
     explicitResourceId = ''
@@ -412,10 +436,6 @@ export const nativeBridge = {
         JSON.stringify({ setupComplete: true, authMode: 'manual', lastSyncAdeMs: Date.now() })
       );
     }
-  },
-
-  updateWidget(status: string, title: string, meta: string): void {
-    getNative()?.updateWidgetFromWeb(status, title, meta);
   },
 
   requestNotificationPermission(): void {
