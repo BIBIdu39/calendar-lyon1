@@ -380,3 +380,40 @@ test('parseICS deduplicates identical VEVENTs, assigns unique IDs on colliding U
   assert.equal(mathEvents.length, 3);
   assert.equal(mathEvents[1].start.getTime() - mathEvents[0].start.getTime(), 7 * 86_400_000);
 });
+
+test('parseICS extracts BUT2 group tags and deduplicates near-identical events', () => {
+  const ics = [
+    'BEGIN:VCALENDAR',
+    'VERSION:2.0',
+    'BEGIN:VEVENT',
+    'UID:ev-a',
+    'SUMMARY:11 R3.01 Dev Web - TD',
+    'DTSTART:20260916T080000Z',
+    'DTEND:20260916T100000Z',
+    'LOCATION:S12',
+    'DESCRIPTION:\\nG2S3A\\nMARTIN Alice\\n',
+    'END:VEVENT',
+    'BEGIN:VEVENT',
+    'UID:ev-b',
+    'SUMMARY:R3.01 Dev Web - TD',
+    'DTSTART:20260916T080000Z',
+    'DTEND:20260916T100000Z',
+    'LOCATION:S12',
+    'DESCRIPTION:\\nRA1\\nMARTIN Alice\\n',
+    'END:VEVENT',
+    'BEGIN:VEVENT',
+    'UID:ev-c',
+    'SUMMARY:R3.04 Qualite - TP',
+    'DTSTART:20260916T100000Z',
+    'DTEND:20260916T120000Z',
+    'LOCATION:S14',
+    'DESCRIPTION:\\nRA1\\nDUPONT Jean\\n',
+    'END:VEVENT',
+    'END:VCALENDAR'
+  ].join('\r\n');
+
+  const events = parseICS(ics);
+  assert.equal(events.length, 2);
+  assert.equal(events[0].group, 'G2S3A');
+  assert.equal(events[1].group, 'RA1');
+});

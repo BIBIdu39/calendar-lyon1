@@ -21,7 +21,7 @@ function extractCode(text: string): string | undefined {
 
 function extractGroup(title: string, description: string): string | undefined {
   const match = `${title} ${description}`.match(
-    /\b(TP[A-Z0-9]+(?:\s*P\d+)?|TD\s*G?\d+|G\d+(?:\s*P\d+)?)\b/i
+    /\b(G\d+S\d+[A-Z]?|S[1-6][- _]?G\d+[A-Z]?|RA[1-4][A-Z]?|AGED[1-4]?[A-Z]?|DACS[1-4]?[A-Z]?|TP[A-Z0-9]+(?:\s*P\d+)?|TD\s*G?\d+|G\d+(?:\s*P\d+)?)\b/i
   );
   return match ? match[1].trim() : undefined;
 }
@@ -153,7 +153,7 @@ export function parseICS(icsData: string): CourseEvent[] {
         }
 
         for (const occ of occurrences) {
-          const sig = `${occ.start.getTime()}|${occ.end.getTime()}|${rawTitle}|${locInfo.location}`;
+          const sig = `${occ.start.getTime()}|${occ.end.getTime()}|${title.toUpperCase()}|${locInfo.location.toUpperCase()}`;
           if (seenSignatures.has(sig)) continue;
           seenSignatures.add(sig);
 

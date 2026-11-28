@@ -116,7 +116,9 @@ object AdeGwtExtractor {
         val eventsCount: Int,
         val activeWeeks: Int,
         val alternatingGapWeeks: Int,
-        val looksAlternating: Boolean
+        val looksAlternating: Boolean,
+        val overlapRatio: Double = 0.0,
+        val maxConcurrent: Int = 1
     )
 
     private data class IcsEval(
@@ -128,7 +130,9 @@ object AdeGwtExtractor {
         val ueMatches: Int,
         val teacherMatches: Int,
         val isRelevant: Boolean,
-        val inferredGroup: String?
+        val inferredGroup: String?,
+        val overlapRatio: Double = 0.0,
+        val maxConcurrent: Int = 1
     )
 
     private data class EvaluatedCandidate(
@@ -1143,7 +1147,7 @@ object AdeGwtExtractor {
                             nonRelevantCount++
                             continue
                         }
-                        if (eval.eventsCount >= 25) {
+                        if (eval.eventsCount >= 25 && eval.overlapRatio <= 0.15) {
                             val resolvedName = groupLabel ?: eval.inferredGroup ?: "Planning ADE"
                             val info = AdeCandidateInfo(
                                 resourceId = resSpec,
@@ -1220,7 +1224,9 @@ object AdeGwtExtractor {
                 it.eval.isRelevant &&
                     it.eval.eventsCount >= 40 &&
                     it.eval.activeWeeks >= 8 &&
-                    it.eval.isAlternance == profile.isAlternance
+                    it.eval.isAlternance == profile.isAlternance &&
+                    it.eval.overlapRatio <= 0.12 &&
+                    it.eval.maxConcurrent <= 2
             } >= 2
 
             // Strategy C2: Search all sibling groups & parcours for student's class/semester (Phase 2)
@@ -1472,7 +1478,9 @@ object AdeGwtExtractor {
         val isCompleteMatch = best.eval.isRelevant &&
             best.eval.eventsCount >= 40 &&
             best.eval.activeWeeks >= 8 &&
-            best.eval.isAlternance == profile.isAlternance
+            best.eval.isAlternance == profile.isAlternance &&
+            best.eval.overlapRatio <= 0.12 &&
+            best.eval.maxConcurrent <= 2
         if (!isCompleteMatch) {
             return SavedPropertiesOutcome(immediate = null, evaluated = ranked)
         }
@@ -1739,18 +1747,51 @@ object AdeGwtExtractor {
     }
 
     private fun analyzeIcsMetrics(icsContent: String): IcsMetrics {
-        val eventsCount = Regex("BEGIN:VEVENT", RegexOption.IGNORE_CASE).findAll(icsContent).count()
+        val veventChunks = icsContent.split(Regex("BEGIN:VEVENT", RegexOption.IGNORE_CASE))
+        val eventsCount = (veventChunks.size - 1).coerceAtLeast(0)
         val weekSet = TreeSet<Int>()
         val utcCal = Calendar.getInstance(TimeZone.getTimeZone("UTC")).apply {
             firstDayOfWeek = Calendar.MONDAY
             minimalDaysInFirstWeek = 4
         }
-        val dtRegex = Regex("""DTSTART(?:;[^:]*)?:(\d{4})(\d{2})(\d{2})""")
-        for (m in dtRegex.findAll(icsContent)) {
-            val y = m.groupValues[1].toIntOrNull() ?: continue
-            val mo = m.groupValues[2].toIntOrNull() ?: continue
-            val d = m.groupValues[3].toIntOrNull() ?: continue
+        val dtStartRe = Regex("""DTSTART(?:;[^:]*)?:(\d{4})(\d{2})(\d{2})(?:T(\d{2})(\d{2}))?""")
+        val dtEndRe = Regex("""DTEND(?:;[^:]*)?:(\d{4})(\d{2})(\d{2})(?:T(\d{2})(\d{2}))?""")
+        val intervals = ArrayList<Pair<Long, Long>>(eventsCount)
+
+        for (idx in 1 until veventChunks.size) {
+            val chunk = veventChunks[idx]
+            val smMatch = dtStartRe.find(chunk) ?: continue
+            val y = smMatch.groupValues[1].toIntOrNull() ?: continue
+            val mo = smMatch.groupValues[2].toIntOrNull() ?: continue
+            val d = smMatch.groupValues[3].toIntOrNull() ?: continue
             if (mo !in 1..12 || d !in 1..31) continue
+            val sh = smMatch.groupValues[4].toIntOrNull()?.coerceIn(0, 23) ?: 8
+            val sm = smMatch.groupValues[5].toIntOrNull()?.coerceIn(0, 59) ?: 0
+
+            utcCal.clear()
+            utcCal.set(y, mo - 1, d, sh, sm, 0)
+            val startMin = utcCal.timeInMillis / 60_000L
+
+            val emMatch = dtEndRe.find(chunk)
+            var endMin = if (emMatch != null) {
+                val ey = emMatch.groupValues[1].toIntOrNull() ?: y
+                val emo = emMatch.groupValues[2].toIntOrNull() ?: mo
+                val ed = emMatch.groupValues[3].toIntOrNull() ?: d
+                val eh = emMatch.groupValues[4].toIntOrNull()?.coerceIn(0, 23) ?: (sh + 2).coerceAtMost(23)
+                val em = emMatch.groupValues[5].toIntOrNull()?.coerceIn(0, 59) ?: sm
+                if (emo in 1..12 && ed in 1..31) {
+                    utcCal.clear()
+                    utcCal.set(ey, emo - 1, ed, eh, em, 0)
+                    utcCal.timeInMillis / 60_000L
+                } else {
+                    startMin + 120L
+                }
+            } else {
+                startMin + 120L
+            }
+            if (endMin <= startMin) endMin = startMin + 120L
+            intervals.add(Pair(startMin, endMin))
+
             utcCal.clear()
             utcCal.set(y, mo - 1, d, 12, 0, 0)
             val dow = utcCal.get(Calendar.DAY_OF_WEEK)
@@ -1759,12 +1800,44 @@ object AdeGwtExtractor {
             val epochWeek = (utcCal.timeInMillis / (7L * 86_400_000L)).toInt()
             weekSet.add(epochWeek)
         }
+
         val activeWeeks = weekSet.size
         val alternatingGapWeeks = weekSet.count { w -> !weekSet.contains(w + 1) && weekSet.contains(w + 2) }
         val looksAlternating = activeWeeks >= 4 &&
             alternatingGapWeeks >= 3 &&
             (alternatingGapWeeks.toDouble() / activeWeeks.toDouble()) >= 0.35
-        return IcsMetrics(eventsCount, activeWeeks, alternatingGapWeeks, looksAlternating)
+
+        var overlapRatio = 0.0
+        var maxConcurrent = if (intervals.isNotEmpty()) 1 else 0
+        if (intervals.size >= 2) {
+            intervals.sortWith(compareBy<Pair<Long, Long>> { it.first }.thenBy { it.second })
+            var overlappingCount = 0
+            var maxEndSoFar = Long.MIN_VALUE
+            val sweep = ArrayList<Pair<Long, Int>>(intervals.size * 2)
+            for ((s, e) in intervals) {
+                if (s < maxEndSoFar) overlappingCount++
+                if (e > maxEndSoFar) maxEndSoFar = e
+                sweep.add(Pair(s, 1))
+                sweep.add(Pair(e, -1))
+            }
+            // Sort end (-1) before start (+1) at equal minute so back-to-back courses are not concurrent
+            sweep.sortWith(compareBy<Pair<Long, Int>> { it.first }.thenBy { it.second })
+            var active = 0
+            for ((_, delta) in sweep) {
+                active += delta
+                if (active > maxConcurrent) maxConcurrent = active
+            }
+            overlapRatio = overlappingCount.toDouble() / intervals.size.toDouble()
+        }
+
+        return IcsMetrics(
+            eventsCount = eventsCount,
+            activeWeeks = activeWeeks,
+            alternatingGapWeeks = alternatingGapWeeks,
+            looksAlternating = looksAlternating,
+            overlapRatio = overlapRatio,
+            maxConcurrent = maxConcurrent
+        )
     }
 
     private fun inferGroupNameFromIcs(icsContent: String): String? {
@@ -1887,7 +1960,9 @@ object AdeGwtExtractor {
                 ueMatches = ueMatches,
                 teacherMatches = teacherMatches,
                 isRelevant = false,
-                inferredGroup = inferredGroup
+                inferredGroup = inferredGroup,
+                overlapRatio = metrics.overlapRatio,
+                maxConcurrent = metrics.maxConcurrent
             )
         }
 
@@ -1897,6 +1972,14 @@ object AdeGwtExtractor {
         score += groupBonus
         score += minOf(metrics.activeWeeks, 32) * 5
         score += minOf(metrics.eventsCount, 280) / 6
+
+        if (metrics.overlapRatio <= 0.05) {
+            score += 90
+        } else if (metrics.overlapRatio > 0.12) {
+            score -= (metrics.overlapRatio * 350.0).toInt()
+            if (metrics.maxConcurrent >= 3) score -= 120
+            if (metrics.eventsCount > 380) score -= 80
+        }
 
         if (metrics.eventsCount < 25 || metrics.activeWeeks < 4) {
             score -= 60
@@ -1919,7 +2002,9 @@ object AdeGwtExtractor {
             ueMatches = ueMatches,
             teacherMatches = teacherMatches,
             isRelevant = true,
-            inferredGroup = inferredGroup
+            inferredGroup = inferredGroup,
+            overlapRatio = metrics.overlapRatio,
+            maxConcurrent = metrics.maxConcurrent
         )
     }
 
@@ -2286,6 +2371,9 @@ object AdeGwtExtractor {
                         if (kw.length >= 2 && childNorm.contains(kw)) leafScore += 25
                     }
                     if (!normSem.isNullOrBlank() && childNorm.contains(normSem)) leafScore += 25
+                    if (Regex("^(?:G\\d+S\\d+[A-Z]|RA[1-4][A-Z]?|AGED[1-4]?[A-Z]?|DACS[1-4]?[A-Z]?)$").matches(normalizeAsciiUpper(child.name.trim()))) {
+                        leafScore += 25
+                    }
                     if (!profile.isAlternance && pathAlt) leafScore -= 70
                     else if (profile.isAlternance && pathAlt) leafScore += 70
 

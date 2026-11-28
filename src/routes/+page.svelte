@@ -278,6 +278,10 @@
     return [...names].sort((a, b) => a.localeCompare(b));
   });
 
+  let hasHeavyOverlaps = $derived.by(() =>
+    calendarStore.events.some((e) => !e.isCustom && (e.totalCols || 1) >= 3)
+  );
+
   function isEventLive(ev: CourseEvent): boolean {
     const nowMs = currentTime.getTime();
     return nowMs >= new Date(ev.start).getTime() && nowMs <= new Date(ev.end).getTime();
@@ -321,13 +325,15 @@
     const colIndex = event.colIndex || 0;
     const widthPct = 100 / totalCols;
     const leftPct = widthPct * colIndex;
+    const insetPx = totalCols >= 2 ? 1 : 2;
 
     const customColor = calendarStore.preferences.colors[event.title] || event.color;
     const theme = getEventTheme(event.title, customColor, event.type);
 
     return {
-      style: `top:${topPx}px; height:${heightPx}px; width:calc(${widthPct}% - 4px); left:calc(${leftPct}% + 2px); background-color:${theme.bgSolid}; box-shadow:0 2px 8px ${theme.bg};`,
-      theme
+      style: `top:${topPx}px; height:${heightPx}px; width:calc(${widthPct}% - ${insetPx * 2}px); left:calc(${leftPct}% + ${insetPx}px); background-color:${theme.bgSolid}; box-shadow:0 2px 8px ${theme.bg};`,
+      theme,
+      isDense: totalCols >= 2
     };
   }
 
@@ -601,6 +607,22 @@
         </div>
       </div>
 
+      {#if hasHeavyOverlaps && calendarStore.adeCandidates.length > 1}
+        <div class="mx-5 mb-2 px-3 py-1.5 rounded-2xl bg-surface-elevated border border-border text-[11px] flex items-center justify-between gap-2 shrink-0">
+          <span class="text-text-muted truncate">Plusieurs cours en même temps ?</span>
+          <button
+            type="button"
+            onclick={() => {
+              triggerHaptic();
+              mainTab = 'settings';
+            }}
+            class="font-bold text-primary shrink-0"
+          >
+            Choisir mon sous-groupe
+          </button>
+        </div>
+      {/if}
+
       {#if agendaView === 'day'}
         <div
           bind:this={rouletteContainer}
@@ -730,6 +752,11 @@
                     {format(new Date(ev.start), 'HH:mm')} – {format(new Date(ev.end), 'HH:mm')}
                   </span>
                   <div class="flex items-center gap-1.5">
+                    {#if ev.group}
+                      <span class="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-surface-elevated text-text-muted">
+                        {ev.group}
+                      </span>
+                    {/if}
                     {#if live}
                       <span class="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-500 inline-flex items-center gap-1">
                         <span class="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse"></span>
@@ -850,14 +877,18 @@
                           calendarStore.selectedEvent = ev;
                         }}
                         style={layout.style}
-                        class="absolute text-left rounded-xl p-1.5 overflow-hidden text-white active:scale-95 transition-transform"
+                        class="absolute text-left rounded-xl overflow-hidden text-white active:scale-95 transition-transform {layout.isDense
+                          ? 'p-1'
+                          : 'p-1.5'}"
                       >
-                        <div class="text-[9.5px] sm:text-[11px] font-bold leading-tight line-clamp-2 text-white">
+                        <div class="{layout.isDense ? 'text-[8.5px] leading-tight' : 'text-[9.5px] sm:text-[11px] leading-tight'} font-bold line-clamp-2 text-white">
                           {ev.title}
                         </div>
-                        <div class="text-[8.5px] sm:text-[10px] font-medium truncate mt-0.5 text-white/85">
-                          {ev.location}
-                        </div>
+                        {#if !layout.isDense}
+                          <div class="text-[8.5px] sm:text-[10px] font-medium truncate mt-0.5 text-white/85">
+                            {ev.location}
+                          </div>
+                        {/if}
                       </button>
                     {/each}
 
