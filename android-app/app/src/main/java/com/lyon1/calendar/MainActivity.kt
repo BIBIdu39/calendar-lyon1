@@ -22,6 +22,7 @@ import androidx.core.view.WindowCompat
 import androidx.webkit.WebViewAssetLoader
 import com.lyon1.calendar.security.DomainPolicy
 import com.lyon1.calendar.security.SafeLog
+import com.lyon1.calendar.security.SecureVault
 import com.lyon1.calendar.sync.LaDouappSyncWorker
 import com.lyon1.calendar.sync.NotificationHelper
 import org.json.JSONObject
@@ -65,7 +66,10 @@ class MainActivity : AppCompatActivity() {
         WindowCompat.getInsetsController(window, window.decorView).isAppearanceLightStatusBars = true
 
         NotificationHelper.ensureChannels(this)
-        LaDouappSyncWorker.schedule(this)
+        LaDouappSyncWorker.schedule(this, forceUpdate = true)
+        if (SecureVault(this).isSetupComplete()) {
+            requestPostNotificationsIfNeeded()
+        }
 
         webView = WebView(this)
         setContentView(webView)

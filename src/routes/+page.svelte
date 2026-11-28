@@ -21,6 +21,8 @@
   import {
     ChevronLeft,
     ChevronRight,
+    ChevronDown,
+    ChevronUp,
     Calendar,
     GraduationCap,
     Mail,
@@ -41,7 +43,9 @@
     Trash2,
     Clock,
     CheckCircle2,
-    Circle
+    Circle,
+    Bell,
+    Vibrate
   } from 'lucide-svelte';
   import {
     format,
@@ -149,6 +153,8 @@
   let confirmLogoutAll = $state(false);
   let activeTeacherView = $state<string | null>(null);
   let selectedSubjectForColor = $state<string | null>(null);
+  let showSubjectColors = $state(false);
+  let testNotifFeedback = $state<string | null>(null);
   let currentTime = $state(new Date());
 
   let isCheckingUpdate = $state(false);
@@ -208,15 +214,9 @@
     };
   });
 
-  function triggerHaptic() {
+  function triggerHaptic(kind: 'light' | 'medium' | 'selection' = 'light') {
     if (!notesStore.hapticsEnabled) return;
-    if (typeof navigator !== 'undefined' && 'vibrate' in navigator) {
-      try {
-        navigator.vibrate(8);
-      } catch {
-        // Ignore on unsupported devices
-      }
-    }
+    nativeBridge.haptic(kind);
   }
 
   function getAcademicWeek(date: Date): number {
@@ -1587,7 +1587,7 @@
             </div>
           </div>
         </header>
-      <div class="flex-1 overflow-y-auto no-scrollbar touch-scroll px-5 pt-1 pb-28 space-y-4">
+      <div class="flex-1 overflow-y-auto no-scrollbar touch-scroll px-5 pt-1 pb-40 space-y-4">
         <!-- Flux ADE & Tomuss -->
         <div class="rounded-[24px] bg-surface border border-border p-4 space-y-3 shadow-sm">
           <div class="flex items-center justify-between gap-2">
@@ -1779,48 +1779,212 @@
           </div>
         </div>
 
-        <!-- Couleurs des matières -->
-        {#if uniqueSubjects.length > 0}
-          <div class="rounded-[24px] bg-surface border border-border p-4 space-y-2.5 shadow-sm">
-            <span class="text-xs font-bold uppercase tracking-wider text-text-muted block">Couleurs des matières</span>
-            <div class="space-y-2">
-              {#each uniqueSubjects as subject}
-                {@const theme = getEventTheme(subject, calendarStore.preferences.colors[subject])}
-                <div class="space-y-2">
-                  <button
-                    type="button"
-                    onclick={() => (selectedSubjectForColor = selectedSubjectForColor === subject ? null : subject)}
-                    class="w-full flex items-center justify-between py-1 text-left"
-                  >
-                    <span class="text-xs font-semibold truncate pr-3">{subject}</span>
-                    <span
-                      class="w-6 h-6 rounded-full shrink-0 border-2 border-white/20 shadow-sm"
-                      style="background-color: {theme.accent};"
-                    ></span>
-                  </button>
-                  {#if selectedSubjectForColor === subject}
-                    <div class="flex flex-wrap gap-2 pb-1">
-                      {#each MODERN_PALETTES as hex}
-                        <button
-                          type="button"
-                          onclick={() => {
-                            calendarStore.setSubjectColor(subject, hex);
-                            selectedSubjectForColor = null;
-                          }}
-                          class="w-6 h-6 rounded-full flex items-center justify-center active:scale-90 transition-transform"
-                          style="background-color: {hex};"
-                          aria-label="Choisir couleur {hex}"
-                        >
-                          {#if theme.accent.toLowerCase() === hex.toLowerCase()}
-                            <Check size={12} class="text-white" />
-                          {/if}
-                        </button>
-                      {/each}
-                    </div>
-                  {/if}
-                </div>
+        <!-- Notifications & retours haptiques -->
+        <div class="rounded-[24px] bg-surface border border-border p-4 space-y-3.5 shadow-sm">
+          <div class="flex items-center justify-between gap-2">
+            <div class="flex items-center gap-2">
+              <Bell size={16} class="text-text-muted" />
+              <span class="text-xs font-bold uppercase tracking-wider text-text-muted">Notifications & Sync</span>
+            </div>
+            {#if calendarStore.notificationsGranted}
+              <span class="text-[10px] font-bold px-2.5 py-0.5 rounded-full bg-emerald-500/15 text-emerald-500">
+                Autorisées
+              </span>
+            {:else}
+              <button
+                type="button"
+                onclick={() => {
+                  triggerHaptic();
+                  nativeBridge.requestNotificationPermission();
+                }}
+                class="text-[10px] font-bold px-2.5 py-1 rounded-full bg-amber-500/15 text-amber-600 dark:text-amber-400 active:scale-95"
+              >
+                Autoriser
+              </button>
+            {/if}
+          </div>
+
+          <div class="space-y-1.5">
+            <div class="text-[11px] font-semibold text-text-muted">
+              Fréquence de synchronisation (Agenda, Notes & Mails)
+            </div>
+            <div class="grid grid-cols-4 gap-1.5">
+              {#each [15, 30, 45, 60] as mins}
+                <button
+                  type="button"
+                  onclick={() => {
+                    triggerHaptic('selection');
+                    calendarStore.updateSyncSettings(mins, calendarStore.quietHoursEnabled);
+                  }}
+                  class="py-2 rounded-2xl text-xs font-bold transition-all active:scale-95 {calendarStore.syncIntervalMinutes === mins
+                    ? 'bg-primary text-primary-fg shadow-sm'
+                    : 'bg-surface-elevated text-text-muted border border-border'}"
+                >
+                  {mins === 60 ? '1h' : `${mins} min`}
+                </button>
               {/each}
             </div>
+          </div>
+
+          <div class="flex items-center justify-between gap-3 pt-1 border-t border-border-subtle">
+            <div class="min-w-0">
+              <div class="text-xs font-semibold">Pause nuit (22h–07h)</div>
+              <div class="text-[10.5px] text-text-muted">
+                Met en pause la sync en arrière-plan la nuit
+              </div>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={calendarStore.quietHoursEnabled}
+              aria-label="Activer la pause nuit"
+              onclick={() => {
+                triggerHaptic('selection');
+                calendarStore.updateSyncSettings(
+                  calendarStore.syncIntervalMinutes,
+                  !calendarStore.quietHoursEnabled
+                );
+              }}
+              class="w-11 h-6 rounded-full transition-colors relative shrink-0 {calendarStore.quietHoursEnabled
+                ? 'bg-primary'
+                : 'bg-surface-elevated border border-border'}"
+            >
+              <span
+                class="block w-4 h-4 rounded-full transition-transform absolute top-1 left-1 {calendarStore.quietHoursEnabled
+                  ? 'translate-x-5 bg-primary-fg'
+                  : 'translate-x-0 bg-text-muted'}"
+              ></span>
+            </button>
+          </div>
+
+          <div class="flex items-center justify-between gap-3 pt-1 border-t border-border-subtle">
+            <div class="flex items-center gap-2 min-w-0">
+              <Vibrate size={15} class="text-text-muted shrink-0" />
+              <div class="min-w-0">
+                <div class="text-xs font-semibold">Retours haptiques</div>
+                <div class="text-[10.5px] text-text-muted">
+                  Vibrations subtiles aux interactions
+                </div>
+              </div>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={notesStore.hapticsEnabled}
+              aria-label="Activer les retours haptiques"
+              onclick={() => {
+                const next = !notesStore.hapticsEnabled;
+                notesStore.setHapticsEnabled(next);
+                if (next) nativeBridge.haptic('medium');
+              }}
+              class="w-11 h-6 rounded-full transition-colors relative shrink-0 {notesStore.hapticsEnabled
+                ? 'bg-primary'
+                : 'bg-surface-elevated border border-border'}"
+            >
+              <span
+                class="block w-4 h-4 rounded-full transition-transform absolute top-1 left-1 {notesStore.hapticsEnabled
+                  ? 'translate-x-5 bg-primary-fg'
+                  : 'translate-x-0 bg-text-muted'}"
+              ></span>
+            </button>
+          </div>
+
+          <div class="pt-1 border-t border-border-subtle space-y-1.5">
+            <button
+              type="button"
+              onclick={async () => {
+                triggerHaptic();
+                testNotifFeedback = null;
+                const res = await calendarStore.sendTestNotification();
+                testNotifFeedback = res.ok
+                  ? 'Notification de test envoyée !'
+                  : res.error || 'Permission notifications requise.';
+              }}
+              class="w-full py-2.5 rounded-full bg-surface-elevated border border-border text-xs font-bold active:scale-95 transition-transform"
+            >
+              Tester une notification
+            </button>
+            {#if testNotifFeedback}
+              <div class="text-[11px] text-center font-medium text-text-muted">
+                {testNotifFeedback}
+              </div>
+            {/if}
+          </div>
+        </div>
+
+        <!-- Couleurs des matières (repliable) -->
+        {#if uniqueSubjects.length > 0}
+          <div class="rounded-[24px] bg-surface border border-border p-4 shadow-sm">
+            <button
+              type="button"
+              onclick={() => {
+                triggerHaptic('selection');
+                showSubjectColors = !showSubjectColors;
+              }}
+              aria-expanded={showSubjectColors}
+              class="w-full flex items-center justify-between gap-2 text-left"
+            >
+              <div class="flex items-center gap-2 min-w-0">
+                <span class="text-xs font-bold uppercase tracking-wider text-text-muted">
+                  Couleurs des matières
+                </span>
+                <span class="text-[10px] font-bold px-2 py-0.5 rounded-full bg-surface-elevated text-text-muted tabular-nums">
+                  {uniqueSubjects.length}
+                </span>
+              </div>
+              <span class="w-7 h-7 rounded-full bg-surface-elevated flex items-center justify-center text-text-muted shrink-0">
+                {#if showSubjectColors}
+                  <ChevronUp size={15} />
+                {:else}
+                  <ChevronDown size={15} />
+                {/if}
+              </span>
+            </button>
+
+            {#if showSubjectColors}
+              <div class="space-y-2 mt-3 pt-2.5 border-t border-border-subtle">
+                {#each uniqueSubjects as subject}
+                  {@const theme = getEventTheme(subject, calendarStore.preferences.colors[subject])}
+                  <div class="space-y-2">
+                    <button
+                      type="button"
+                      onclick={() => {
+                        triggerHaptic();
+                        selectedSubjectForColor = selectedSubjectForColor === subject ? null : subject;
+                      }}
+                      class="w-full flex items-center justify-between py-1 text-left"
+                    >
+                      <span class="text-xs font-semibold truncate pr-3">{subject}</span>
+                      <span
+                        class="w-6 h-6 rounded-full shrink-0 border-2 border-white/20 shadow-sm"
+                        style="background-color: {theme.accent};"
+                      ></span>
+                    </button>
+                    {#if selectedSubjectForColor === subject}
+                      <div class="flex flex-wrap gap-2 pb-1">
+                        {#each MODERN_PALETTES as hex}
+                          <button
+                            type="button"
+                            onclick={() => {
+                              triggerHaptic('selection');
+                              calendarStore.setSubjectColor(subject, hex);
+                              selectedSubjectForColor = null;
+                            }}
+                            class="w-6 h-6 rounded-full flex items-center justify-center active:scale-90 transition-transform"
+                            style="background-color: {hex};"
+                            aria-label="Choisir couleur {hex}"
+                          >
+                            {#if theme.accent.toLowerCase() === hex.toLowerCase()}
+                              <Check size={12} class="text-white" />
+                            {/if}
+                          </button>
+                        {/each}
+                      </div>
+                    {/if}
+                  </div>
+                {/each}
+              </div>
+            {/if}
           </div>
         {/if}
 
@@ -1902,7 +2066,7 @@
             <p>100 % locale et open-source : vos données ne quittent jamais votre téléphone.</p>
             <p>Seul l’emploi du temps officiel sur ADE fait foi.</p>
             <p class="pt-1 font-mono text-[10px] text-text-faint">
-              Licence MIT · Synchronisation fond toutes les 45 min (pause 21h–07h & dimanche)
+              Licence MIT · Sync fond toutes les {calendarStore.syncIntervalMinutes} min{calendarStore.quietHoursEnabled ? ' (pause 22h–07h)' : ''}
             </p>
           </div>
         </div>
@@ -1943,6 +2107,9 @@
             </div>
           {/if}
         </div>
+
+        <!-- Safe bottom spacer so the floating dock never overlaps the last card -->
+        <div class="h-10 shrink-0" aria-hidden="true"></div>
       </div>
       </section>
     </div>

@@ -225,6 +225,15 @@ object ImapMailClient {
                 if (customFrom != null && customFrom.trim().contains("@")) {
                     vault.mailFromAddress = customFrom.trim()
                 }
+                appendSentToLocalCacheAndImap(
+                    context = context,
+                    vault = vault,
+                    fromAddr = cleanFrom,
+                    toAddr = cleanTo,
+                    subject = subject.trim().ifBlank { "(Sans objet)" },
+                    body = body,
+                    mimeMessage = message
+                )
                 return MailSendOutcome(ok = true, fromAddress = cleanFrom)
             } catch (_: jakarta.mail.AuthenticationFailedException) {
                 return MailSendOutcome(
@@ -422,6 +431,268 @@ object ImapMailClient {
                 store?.close()
             } catch (_: Exception) {
             }
+        }
+    }
+
+    fun fetchSentFolder(context: Context): MailSyncOutcome {
+        val vault = SecureVault(context)
+        if (!vault.mailEnabled) {
+            return MailSyncOutcome(ok = false, error = "Messagerie non configurée.")
+        }
+        val host = vault.mailHost
+        val port = vault.mailPort
+        val user = vault.mailUsername
+        val pass = vault.mailPassword
+        if (user.isNullOrBlank() || pass.isNullOrBlank() || !DomainPolicy.isAllowedLyon1Host(host)) {
+            return MailSyncOutcome(ok = false, error = "Identifiants mail manquants ou hôte invalide.")
+        }
+
+        val cache = LocalCacheStore(context)
+        val cachedByUid = parseCachedMessagesByUid(cache.readSentMailsJson())
+
+        val props = Properties().apply {
+            put("mail.store.protocol", "imaps")
+            put("mail.imaps.host", host)
+            put("mail.imaps.port", port.toString())
+            put("mail.imaps.ssl.enable", "true")
+            put("mail.imaps.ssl.checkserveridentity", "true")
+            put("mail.imaps.connectiontimeout", "10000")
+            put("mail.imaps.timeout", "12000")
+            put("mail.imaps.writetimeout", "10000")
+            put("mail.imaps.partialfetch", "true")
+            put("mail.imaps.fetchsize", "131072")
+            put("mail.imaps.peek", "true")
+        }
+
+        var store: jakarta.mail.Store? = null
+        var sentFolder: Folder? = null
+        return try {
+            val session = Session.getInstance(props)
+            store = session.getStore("imaps")
+            store.connect(host, port, user, pass)
+
+            sentFolder = findSentImapFolder(store)
+            if (sentFolder == null) {
+                return MailSyncOutcome(ok = true, messagesJson = cache.readSentMailsJson())
+            }
+            sentFolder.open(Folder.READ_ONLY)
+            val total = sentFolder.messageCount
+            if (total <= 0) {
+                return MailSyncOutcome(ok = true, messagesJson = cache.readSentMailsJson())
+            }
+
+            val start = maxOf(1, total - MAX_MESSAGES + 1)
+            val messages = sentFolder.getMessages(start, total)
+            val uidFolder = sentFolder as? UIDFolder
+
+            val headerProfile = FetchProfile().apply {
+                add(FetchProfile.Item.ENVELOPE)
+                add(FetchProfile.Item.FLAGS)
+                if (uidFolder != null) add(UIDFolder.FetchProfileItem.UID)
+            }
+            try {
+                sentFolder.fetch(messages, headerProfile)
+            } catch (_: Exception) {
+            }
+
+            val uidByMsgNum = HashMap<Int, Long>(messages.size)
+            val uncached = ArrayList<Message>()
+            for (msg in messages) {
+                val uid = try {
+                    uidFolder?.getUID(msg) ?: msg.messageNumber.toLong()
+                } catch (_: Exception) {
+                    msg.messageNumber.toLong()
+                }
+                uidByMsgNum[msg.messageNumber] = uid
+                val cached = cachedByUid[uid]
+                val hasCached = cached != null && (
+                    cached.optString("body", "").isNotEmpty() ||
+                        cached.optString("snippet", "").isNotEmpty()
+                    )
+                if (!hasCached) uncached.add(msg)
+            }
+
+            if (uncached.isNotEmpty()) {
+                try {
+                    val cp = FetchProfile().apply { add(FetchProfile.Item.CONTENT_INFO) }
+                    sentFolder.fetch(uncached.toTypedArray(), cp)
+                } catch (_: Exception) {
+                }
+            }
+
+            val jsonArray = JSONArray()
+            val isoFormat = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US).apply {
+                timeZone = TimeZone.getTimeZone("UTC")
+            }
+
+            for (msg in messages.reversed()) {
+                try {
+                    val uid = uidByMsgNum[msg.messageNumber] ?: msg.messageNumber.toLong()
+                    val cached = cachedByUid[uid]
+                    val subject = safeDecodeText(msg.subject) ?: "(Sans objet)"
+                    val toDisplay = formatRecipients(msg)
+                    val fromDisplay = formatSender(msg)
+                    val date = msg.sentDate ?: msg.receivedDate ?: Date(0)
+                    val bodyText: String
+                    val snippet: String
+                    if (cached != null && (cached.optString("body", "").isNotEmpty() || cached.optString("snippet", "").isNotEmpty())) {
+                        bodyText = cached.optString("body", "")
+                        snippet = cached.optString("snippet", "")
+                    } else {
+                        bodyText = extractPlainTextSafely(msg)
+                        snippet = bodyText.replace(Regex("\\s+"), " ").trim().take(160)
+                    }
+                    jsonArray.put(JSONObject().apply {
+                        put("uid", uid)
+                        put("subject", subject)
+                        put("from", fromDisplay)
+                        put("to", toDisplay)
+                        put("dateIso", isoFormat.format(date))
+                        put("seen", true)
+                        put("snippet", snippet)
+                        put("body", bodyText)
+                    })
+                } catch (_: Exception) {
+                }
+            }
+
+            val jsonStr = jsonArray.toString()
+            cache.writeSentMailsJson(jsonStr)
+            MailSyncOutcome(ok = true, messagesJson = jsonStr)
+        } catch (e: Exception) {
+            SafeLog.w("IMAP Sent fetch error: ${e.javaClass.simpleName}")
+            MailSyncOutcome(
+                ok = false,
+                messagesJson = cache.readSentMailsJson(),
+                error = "Impossible de charger les messages envoyés."
+            )
+        } finally {
+            try {
+                if (sentFolder?.isOpen == true) sentFolder.close(false)
+            } catch (_: Exception) {
+            }
+            try {
+                store?.close()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun findSentImapFolder(store: jakarta.mail.Store): Folder? {
+        val preferred = listOf("Sent", "Sent Items", "Sent Messages", "Envoyés", "Éléments envoyés", "INBOX.Sent")
+        for (name in preferred) {
+            try {
+                val f = store.getFolder(name)
+                if (f != null && f.exists()) return f
+            } catch (_: Exception) {
+            }
+        }
+        return try {
+            val all = store.defaultFolder.list("*")
+            all.firstOrNull { f ->
+                val n = f.name.lowercase(Locale.US)
+                n == "sent" || n.contains("sent") || n.contains("envoy")
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun appendSentToLocalCacheAndImap(
+        context: Context,
+        vault: SecureVault,
+        fromAddr: String,
+        toAddr: String,
+        subject: String,
+        body: String,
+        mimeMessage: MimeMessage
+    ) {
+        // 1. Immediately prepend to local sent cache so user sees it right away
+        try {
+            val cache = LocalCacheStore(context)
+            val existing = try {
+                JSONArray(cache.readSentMailsJson())
+            } catch (_: Exception) {
+                JSONArray()
+            }
+            val isoFormat = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US).apply {
+                timeZone = TimeZone.getTimeZone("UTC")
+            }
+            val newObj = JSONObject().apply {
+                put("uid", System.currentTimeMillis())
+                put("subject", subject)
+                put("from", fromAddr)
+                put("to", toAddr)
+                put("dateIso", isoFormat.format(Date()))
+                put("seen", true)
+                put("snippet", body.replace(Regex("\\s+"), " ").trim().take(160))
+                put("body", body.take(MAX_BODY_CHARS))
+            }
+            val merged = JSONArray().apply {
+                put(newObj)
+                for (i in 0 until minOf(existing.length(), MAX_MESSAGES - 1)) {
+                    put(existing.get(i))
+                }
+            }
+            cache.writeSentMailsJson(merged.toString())
+        } catch (_: Exception) {
+        }
+
+        // 2. Best-effort append to IMAP Sent folder so it appears in Zimbra too
+        val host = vault.mailHost
+        val port = vault.mailPort
+        val user = vault.mailUsername
+        val pass = vault.mailPassword
+        if (user.isNullOrBlank() || pass.isNullOrBlank() || !DomainPolicy.isAllowedLyon1Host(host)) return
+
+        var store: jakarta.mail.Store? = null
+        var sentFolder: Folder? = null
+        try {
+            val props = Properties().apply {
+                put("mail.store.protocol", "imaps")
+                put("mail.imaps.host", host)
+                put("mail.imaps.port", port.toString())
+                put("mail.imaps.ssl.enable", "true")
+                put("mail.imaps.ssl.checkserveridentity", "true")
+                put("mail.imaps.connectiontimeout", "8000")
+                put("mail.imaps.timeout", "8000")
+            }
+            val session = Session.getInstance(props)
+            store = session.getStore("imaps")
+            store.connect(host, port, user, pass)
+            sentFolder = findSentImapFolder(store)
+            if (sentFolder != null && sentFolder.exists()) {
+                sentFolder.open(Folder.READ_WRITE)
+                mimeMessage.setFlag(Flags.Flag.SEEN, true)
+                sentFolder.appendMessages(arrayOf(mimeMessage))
+            }
+        } catch (_: Exception) {
+            // Non-blocking: email was already sent over SMTP
+        } finally {
+            try {
+                if (sentFolder?.isOpen == true) sentFolder.close(false)
+            } catch (_: Exception) {
+            }
+            try {
+                store?.close()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun formatRecipients(msg: Message): String {
+        return try {
+            val recs = msg.getRecipients(Message.RecipientType.TO) ?: return "Destinataire inconnu"
+            recs.joinToString(", ") { addr ->
+                if (addr is InternetAddress) {
+                    val personal = safeDecodeText(addr.personal)
+                    if (!personal.isNullOrBlank()) personal else (addr.address ?: "")
+                } else {
+                    safeDecodeText(addr.toString()) ?: ""
+                }
+            }.ifBlank { "Destinataire inconnu" }
+        } catch (_: Exception) {
+            "Destinataire inconnu"
         }
     }
 

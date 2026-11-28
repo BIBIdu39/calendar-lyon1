@@ -67,6 +67,7 @@ const defaultPreferences: Preferences = {
   notes: {},
   customEvents: [],
   homeworks: [],
+  teacherIds: {},
   lyon1: { ...defaultLyon1 },
   lastSync: undefined
 };
@@ -251,6 +252,7 @@ function mergePreferences(parsed: Partial<Preferences>): Preferences {
     notes: parsed.notes || {},
     customEvents: Array.isArray(parsed.customEvents) ? parsed.customEvents : [],
     homeworks: Array.isArray(parsed.homeworks) ? parsed.homeworks : [],
+    teacherIds: parsed.teacherIds || {},
     lyon1: { ...defaultLyon1, ...(parsed.lyon1 || {}) }
   };
 }
@@ -269,6 +271,9 @@ export function createCalendarStore() {
   let adeSelectedResourceId = $state('');
   let lastSyncMs = $state(0);
   let appVersion = $state('2.0.0');
+  let notificationsGranted = $state(true);
+  let syncIntervalMinutes = $state(15);
+  let quietHoursEnabled = $state(false);
   let selectedEvent = $state<CourseEvent | null>(null);
 
   let events = $derived.by(() => {
@@ -300,6 +305,15 @@ export function createCalendarStore() {
 
   function applyBootstrap(boot: NativeBootstrapState, scope: 'all' | 'ade' = 'all') {
     appVersion = boot.appVersion || '2.0.0';
+    if (typeof boot.notificationsGranted === 'boolean') {
+      notificationsGranted = boot.notificationsGranted;
+    }
+    if (typeof boot.syncIntervalMinutes === 'number' && boot.syncIntervalMinutes >= 15) {
+      syncIntervalMinutes = boot.syncIntervalMinutes;
+    }
+    if (typeof boot.quietHoursEnabled === 'boolean') {
+      quietHoursEnabled = boot.quietHoursEnabled;
+    }
     adeExpired = Boolean(boot.adeExpired);
     hasAdeSource = Boolean(boot.hasAdeUrl || boot.adeIcs);
     lastAdeDiagnostic = boot.lastAdeDiagnostic || '';
@@ -511,8 +525,42 @@ export function createCalendarStore() {
     }
   }
 
-  async function getTeacherSchedule(teacherName: string): Promise<TeacherScheduleResult> {
+  async function getTeacherSchedule(
+    teacherName: string,
+    explicitResourceId?: string
+  ): Promise<TeacherScheduleResult> {
     const cleanName = (teacherName || '').trim();
+    const savedId = (explicitResourceId || preferences.teacherIds?.[cleanName] || '').trim();
+
+    if (explicitResourceId && cleanName) {
+      preferences.teacherIds = { ...(preferences.teacherIds || {}), [cleanName]: explicitResourceId.trim() };
+      savePreferences();
+    }
+
+    let remoteHint: string | undefined;
+    try {
+      const res = await nativeBridge.fetchTeacherSchedule(cleanName, savedId);
+      if (res.ok && res.icsContent && res.icsContent.toUpperCase().includes('BEGIN:VCALENDAR')) {
+        const parsed = computeOverlapLayout(parseICS(res.icsContent));
+        if (res.resourceId && cleanName) {
+          preferences.teacherIds = { ...(preferences.teacherIds || {}), [cleanName]: res.resourceId };
+          savePreferences();
+        }
+        return {
+          source: 'ade',
+          teacherName: cleanName,
+          events: parsed,
+          resourceId: res.resourceId || savedId || undefined,
+          hint: parsed.length > 0
+            ? 'Emploi du temps complet de cet enseignant sur ADE Lyon 1.'
+            : 'Aucun cours trouvé sur ADE pour cet enseignant cette année.'
+        };
+      }
+      if (res.hint) remoteHint = res.hint;
+    } catch {
+      // Fall back to local schedule matches
+    }
+
     const needle = cleanName.toLowerCase();
     const localMatches = computeOverlapLayout(
       icsEvents.filter((e) => e.teacher && e.teacher.toLowerCase().includes(needle))
@@ -522,8 +570,23 @@ export function createCalendarStore() {
       source: 'local',
       teacherName: cleanName,
       events: localMatches,
-      hint: 'Séances détectées dans ton emploi du temps local (100 % hors-ligne).'
+      resourceId: savedId || undefined,
+      hint: remoteHint || 'Séances détectées dans ton emploi du temps local.'
     };
+  }
+
+  function updateSyncSettings(intervalMin: number, quietEnabled: boolean) {
+    syncIntervalMinutes = Math.max(15, Math.min(120, Math.round(intervalMin)));
+    quietHoursEnabled = quietEnabled;
+    nativeBridge.updateSyncSettings(syncIntervalMinutes, quietHoursEnabled);
+  }
+
+  async function sendTestNotification(): Promise<{ ok: boolean; error?: string }> {
+    const res = await nativeBridge.sendTestNotification();
+    if (res.notificationsGranted) {
+      notificationsGranted = true;
+    }
+    return { ok: Boolean(res.ok), error: res.error };
   }
 
   function importICSContent(rawICS: string): boolean {
@@ -670,6 +733,15 @@ export function createCalendarStore() {
     get appVersion() {
       return appVersion;
     },
+    get notificationsGranted() {
+      return notificationsGranted;
+    },
+    get syncIntervalMinutes() {
+      return syncIntervalMinutes;
+    },
+    get quietHoursEnabled() {
+      return quietHoursEnabled;
+    },
     get selectedEvent() {
       return selectedEvent;
     },
@@ -685,6 +757,8 @@ export function createCalendarStore() {
     setStudentGroup,
     selectAdeCandidate,
     getTeacherSchedule,
+    updateSyncSettings,
+    sendTestNotification,
     importICSContent,
     addCustomEvent,
     deleteCustomEvent,

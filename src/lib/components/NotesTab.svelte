@@ -12,6 +12,7 @@
     parseExamCoef
   } from '$lib/notes/gradeCalculator';
   import type { UE } from '$lib/notes/types';
+  import { nativeBridge } from '$lib/native-bridge';
   import PullToRefresh from '$lib/components/PullToRefresh.svelte';
   import {
     Search,
@@ -99,13 +100,7 @@
 
   function haptic() {
     if (!notesStore.hapticsEnabled) return;
-    if (typeof navigator !== 'undefined' && 'vibrate' in navigator) {
-      try {
-        navigator.vibrate(8);
-      } catch {
-        // Ignore unsupported devices
-      }
-    }
+    nativeBridge.haptic('light');
   }
 
   $effect(() => {
@@ -1289,7 +1284,7 @@
     aria-label="Fermer les réglages Notes"
     class="fixed inset-0 bg-black/55 backdrop-blur-[3px] z-40"
   ></button>
-  <div class="fixed left-0 right-0 bottom-0 sm:left-1/2 sm:-translate-x-1/2 sm:max-w-md z-50 bg-surface text-text border-t sm:border border-border rounded-t-[30px] sm:rounded-[30px] sm:bottom-6 p-5 pb-7 sheet-enter shadow-2xl max-h-[88dvh] flex flex-col space-y-3.5">
+  <div class="fixed left-0 right-0 bottom-0 sm:left-1/2 sm:-translate-x-1/2 sm:max-w-md z-50 bg-surface text-text border-t sm:border border-border rounded-t-[30px] sm:rounded-[30px] sm:bottom-6 p-5 pb-24 sm:pb-7 sheet-enter shadow-2xl max-h-[88dvh] flex flex-col space-y-3.5">
     <div class="flex items-center justify-between">
       <div>
         <div class="text-[10px] font-bold uppercase tracking-wider text-text-muted">Centre de contrôle</div>
@@ -1840,7 +1835,7 @@
     aria-label="Fermer"
     class="fixed inset-0 bg-black/60 backdrop-blur-[3px] z-50"
   ></button>
-  <div class="fixed left-0 right-0 bottom-0 sm:left-1/2 sm:-translate-x-1/2 sm:max-w-md z-[60] bg-surface text-text border-t sm:border border-border rounded-t-[30px] sm:rounded-[30px] sm:bottom-6 p-5 pb-7 sheet-enter shadow-2xl max-h-[85dvh] flex flex-col space-y-3">
+  <div class="fixed left-0 right-0 bottom-0 sm:left-1/2 sm:-translate-x-1/2 sm:max-w-md z-[60] bg-surface text-text border-t sm:border border-border rounded-t-[30px] sm:rounded-[30px] sm:bottom-6 p-5 pb-24 sm:pb-7 sheet-enter shadow-2xl max-h-[85dvh] flex flex-col space-y-3">
     <div class="flex items-center justify-between">
       <div>
         <div class="text-[10px] font-bold uppercase tracking-wider text-text-muted">Profil « {notesStore.activeProfile.name} »</div>
@@ -1923,7 +1918,7 @@
     aria-label="Fermer"
     class="fixed inset-0 bg-black/55 backdrop-blur-[3px] z-[55]"
   ></button>
-  <div class="fixed left-0 right-0 bottom-0 sm:left-1/2 sm:-translate-x-1/2 sm:max-w-md z-[65] bg-surface text-text border-t sm:border border-border rounded-t-[30px] sm:rounded-[30px] sm:bottom-6 p-5 pb-7 sheet-enter shadow-2xl max-h-[85dvh] flex flex-col space-y-3.5">
+  <div class="fixed left-0 right-0 bottom-0 sm:left-1/2 sm:-translate-x-1/2 sm:max-w-md z-[65] bg-surface text-text border-t sm:border border-border rounded-t-[30px] sm:rounded-[30px] sm:bottom-6 p-5 pb-24 sm:pb-7 sheet-enter shadow-2xl max-h-[85dvh] flex flex-col space-y-3.5">
     <div class="flex items-center justify-between">
       <h3 class="text-base font-bold">Profils de coefficients</h3>
       <button type="button" onclick={() => (showProfileModal = false)} class="p-1 text-text-muted">

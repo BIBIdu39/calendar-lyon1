@@ -60,6 +60,15 @@ data class AdeDiscoveryOutcome(
     val diagnostic: String
 )
 
+data class TeacherScheduleOutcome(
+    val ok: Boolean,
+    val source: String = "local",
+    val resourceId: String? = null,
+    val projectId: String? = null,
+    val icsContent: String? = null,
+    val hint: String? = null
+)
+
 /**
  * Native Kotlin port of the Lyon 1 ADE Direct Planning GWT-RPC discovery protocol
  * with structured Tomuss profile extraction (group, class/department, UE codes, teachers)
@@ -3873,5 +3882,392 @@ object AdeGwtExtractor {
             }
         }
         return null
+    }
+
+    private data class InstructorCandidate(
+        val id: String,
+        val name: String,
+        val category: String,
+        val score: Int,
+        val isInstructor: Boolean,
+        val matchedWords: Int
+    )
+
+    private fun normalizeTeacherWords(text: String): List<String> {
+        return normalizeAsciiUpper(text)
+            .replace(Regex("[^A-Z0-9\\s-]"), " ")
+            .split(Regex("[\\s-]+"))
+            .filter { it.length >= 2 }
+    }
+
+    private fun scoreInstructorCandidate(
+        name: String,
+        category: String,
+        teacherName: String,
+        ancestors: List<String>
+    ): Triple<Int, Boolean, Int> {
+        val normName = normalizeAsciiUpper(name).replace(Regex("[^A-Z0-9\\s-]"), " ").trim()
+        val normTarget = normalizeAsciiUpper(teacherName).replace(Regex("[^A-Z0-9\\s-]"), " ").trim()
+        val targetWords = normalizeTeacherWords(teacherName)
+        val candWords = normalizeTeacherWords(name)
+        val ancestorText = normalizeAsciiUpper((ancestors + category).joinToString(" "))
+
+        val isInstructor = Regex("INSTRUCT|ENSEIGN|PROF|INTERVENANT").containsMatchIn(ancestorText)
+        val isOtherType = !isInstructor && Regex("TRAINEE|ETUDIANT|GROUPE|CLASSROOM|SALLE|AMPHI|EQUIPEMENT").containsMatchIn(ancestorText)
+
+        var matchedWords = 0
+        for (tw in targetWords) {
+            if (candWords.any { cw -> cw == tw || (tw.length >= 3 && (cw.startsWith(tw) || tw.startsWith(cw))) }) {
+                matchedWords++
+            }
+        }
+        if (matchedWords == 0) return Triple(0, isInstructor, 0)
+
+        var score = matchedWords * 85
+        if (normName == normTarget) score += 160
+        if (targetWords.size >= 2 && matchedWords == targetWords.size) score += 110
+        if (targetWords.isNotEmpty() && candWords.any { it == targetWords[0] }) score += 65
+        if (isInstructor) score += 120
+        if (isOtherType) score -= 180
+        return Triple(score, isInstructor, matchedWords)
+    }
+
+    private fun extractInstructorCandidatesFromSearch(
+        parsed: GwtParsed,
+        teacherName: String
+    ): List<InstructorCandidate> {
+        val map = LinkedHashMap<String, InstructorCandidate>()
+        fun upsert(c: InstructorCandidate) {
+            if (!Regex("^\\d{1,7}$").matches(c.id)) return
+            val prev = map[c.id]
+            if (prev == null || c.score > prev.score) map[c.id] = c
+        }
+
+        for (raw in parsed.stringTable) {
+            if (!raw.startsWith("{")) continue
+            val folder = parseAdeSearchResultFolder(raw) ?: continue
+            fun walk(node: AdeFolder, ancestors: List<String>) {
+                val tag = when (node.id) {
+                    -2 -> "instructor"
+                    -1 -> "trainee"
+                    -3 -> "classroom"
+                    else -> node.name.ifBlank { node.category }
+                }
+                val nextAnc = if (tag.isNotBlank()) ancestors + tag else ancestors
+                for (leaf in node.leaves) {
+                    val lid = leaf.id ?: continue
+                    if (lid <= 0) continue
+                    val (score, isInst, mw) = scoreInstructorCandidate(
+                        leaf.name,
+                        leaf.category.ifBlank { node.category },
+                        teacherName,
+                        nextAnc
+                    )
+                    if (mw > 0 && score > 0) {
+                        upsert(InstructorCandidate(lid.toString(), leaf.name, leaf.category, score, isInst, mw))
+                    }
+                }
+                for (sub in node.subfolders) walk(sub, nextAnc)
+            }
+            walk(folder, emptyList())
+        }
+
+        return map.values.sortedByDescending { it.score }
+    }
+
+    private fun walkTreeForInstructor(
+        client: OkHttpClient,
+        jar: EphemeralCookieJar,
+        cfg: GwtConfig,
+        gwtSession: EstablishedGwtSession,
+        teacherName: String
+    ): Pair<List<InstructorCandidate>, List<String>> {
+        val rootRes = callGetTreeChildren(
+            client,
+            jar,
+            cfg,
+            gwtSession.clientIdToken,
+            AdeTreeNode(id = -100, isFolder = true, j = -1),
+            gwtSession.targetPageUrl
+        ).tree ?: return Pair(emptyList(), emptyList())
+
+        val rootNames = rootRes.children.mapNotNull { it.name.ifBlank { it.category }.takeIf { s -> s.isNotBlank() } }
+        val instructorRoots = rootRes.children.filter { child ->
+            val combined = normalizeAsciiUpper("${child.category} ${child.name}")
+            child.id == -2 || Regex("INSTRUCT|ENSEIGN|PROF|INTERVENANT").containsMatchIn(combined)
+        }
+        if (instructorRoots.isEmpty()) return Pair(emptyList(), rootNames)
+
+        val targetWords = normalizeTeacherWords(teacherName)
+        val surnameFirstChar = targetWords.firstOrNull()?.firstOrNull()
+        val candidates = ArrayList<InstructorCandidate>()
+        data class QueueItem(val node: AdeTreeNode, val depth: Int, val priority: Int)
+        val queue = ArrayList<QueueItem>()
+        for (r in instructorRoots) queue.add(QueueItem(r, 0, 100))
+
+        val visited = HashSet<Int>()
+        var requests = 0
+        val deadline = System.currentTimeMillis() + 4500L
+
+        while (queue.isNotEmpty() && requests < 12 && System.currentTimeMillis() < deadline) {
+            queue.sortByDescending { it.priority }
+            val current = queue.removeAt(0)
+            val nodeId = current.node.id ?: continue
+            if (!visited.add(nodeId)) continue
+            requests++
+
+            val children = callGetTreeChildren(
+                client,
+                jar,
+                cfg,
+                gwtSession.clientIdToken,
+                current.node,
+                gwtSession.targetPageUrl
+            ).tree?.children ?: continue
+
+            for (child in children) {
+                if (!child.isFolder) {
+                    val cid = child.id ?: continue
+                    if (cid <= 0) continue
+                    val (score, _, mw) = scoreInstructorCandidate(
+                        child.name,
+                        child.category.ifBlank { "instructor" },
+                        teacherName,
+                        listOf("instructor", current.node.name)
+                    )
+                    if (mw > 0 && score >= 140) {
+                        candidates.add(InstructorCandidate(cid.toString(), child.name, "instructor", score, true, mw))
+                    }
+                } else if (current.depth < 3) {
+                    val fn = normalizeAsciiUpper(child.name).trim()
+                    var prio = 10 - current.depth * 2
+                    val rangeMatch = Regex("^([A-Z])\\s*[-AÀ]\\s*([A-Z])$").find(fn)
+                    if (rangeMatch != null && surnameFirstChar != null) {
+                        val c1 = rangeMatch.groupValues[1][0]
+                        val c2 = rangeMatch.groupValues[2][0]
+                        prio += if (surnameFirstChar in c1..c2) 85 else -50
+                    } else if (fn.length == 1 && surnameFirstChar != null) {
+                        prio += if (fn[0] == surnameFirstChar) 90 else -50
+                    } else if (Regex("\\b(IUT|INFO|DOUA|TOUS|ALL|PERMANENT|VACATAIRE|ENSEIGNANT)\\b").containsMatchIn(fn)) {
+                        prio += 35
+                    }
+                    queue.add(QueueItem(child, current.depth + 1, prio))
+                }
+            }
+            if (candidates.any { it.score >= 240 }) break
+        }
+
+        return Pair(candidates.sortedByDescending { it.score }, rootNames)
+    }
+
+    private fun verifyInstructorIcs(
+        client: OkHttpClient,
+        jar: EphemeralCookieJar,
+        cand: InstructorCandidate,
+        projectIds: List<String>,
+        teacherName: String
+    ): TeacherScheduleOutcome? {
+        val words = normalizeTeacherWords(teacherName)
+        val surname = words.firstOrNull() ?: ""
+        for (projId in projectIds.distinct().take(3)) {
+            val url = buildAdeIcsUrl(cand.id, projId)
+            val res = fetchWithRedirects(
+                client = client,
+                jar = jar,
+                startUrl = url,
+                acceptHeader = "text/calendar, text/plain, */*"
+            ) ?: continue
+            val body = res.body
+            if (body.contains("BEGIN:VCALENDAR", ignoreCase = true) &&
+                body.contains("BEGIN:VEVENT", ignoreCase = true)
+            ) {
+                val normIcs = normalizeAsciiUpper(body)
+                val surnameMatch = surname.length >= 2 && normIcs.contains(surname)
+                if (surnameMatch || (cand.isInstructor && cand.matchedWords >= 1)) {
+                    return TeacherScheduleOutcome(
+                        ok = true,
+                        source = "ade",
+                        resourceId = cand.id,
+                        projectId = projId,
+                        icsContent = body
+                    )
+                }
+            }
+        }
+        return null
+    }
+
+    /**
+     * Port of v1 fetchTeacherSchedule: resolves a professor's full ADE Lyon 1 timetable
+     * directly by cached resourceId or via authenticated GWT-RPC search + instructor tree walk.
+     */
+    fun discoverTeacherSchedule(
+        teacherName: String,
+        username: String?,
+        password: String?,
+        directResourceId: String? = null,
+        projectId: String = "1",
+        userAgent: String? = null
+    ): TeacherScheduleOutcome {
+        val cleanName = teacherName.trim()
+        val safeProj = if (Regex("^\\d{1,6}$").matches(projectId.trim())) projectId.trim() else "1"
+        val safeDirectId = directResourceId?.trim()?.takeIf { Regex("^[0-9,]{1,64}$").matches(it) }
+
+        // Case 1: Direct ADE resource ID already cached/linked
+        if (!safeDirectId.isNullOrBlank()) {
+            val url = buildAdeIcsUrl(safeDirectId, safeProj)
+            val res = Lyon1HttpClient.fetchLyon1Feed(url)
+            if (res is FetchResult.Success && res.body.contains("BEGIN:VCALENDAR", ignoreCase = true)) {
+                return TeacherScheduleOutcome(
+                    ok = true,
+                    source = "ade",
+                    resourceId = safeDirectId,
+                    projectId = safeProj,
+                    icsContent = res.body
+                )
+            }
+        }
+
+        if (cleanName.isBlank()) {
+            return TeacherScheduleOutcome(ok = false, source = "local", hint = "Nom d'enseignant vide.")
+        }
+
+        val cleanUser = username?.trim() ?: ""
+        val cleanPass = password ?: ""
+        if (cleanUser.isEmpty() || cleanPass.isEmpty()) {
+            return TeacherScheduleOutcome(
+                ok = false,
+                source = "local",
+                hint = "Connecte ta messagerie Lyon 1 (ou lie l'ID ADE du prof) pour charger l'emploi du temps complet du professeur."
+            )
+        }
+
+        val jar = EphemeralCookieJar()
+        val client = buildAdeHttpClient(jar, userAgent)
+        val cfg = fetchGwtConfig(client, jar)
+
+        // Direct in-RAM CAS authentication to edt.univ-lyon1.fr
+        val loginUrl = buildCasServiceUrl(EDT_DIRECT_INDEX_URL)
+        val initPage = fetchWithRedirects(client, jar, loginUrl)
+            ?: return TeacherScheduleOutcome(ok = false, source = "local", hint = "Portail CAS Lyon 1 injoignable.")
+
+        var prefetchedDirect: RedirectPageResult? = null
+        val execMatch = Regex(
+            "<input[^>]*name=[\"']execution[\"'][^>]*value=[\"']([^\"']+)[\"']|<input[^>]*value=[\"']([^\"']+)[\"'][^>]*name=[\"']execution[\"']",
+            RegexOption.IGNORE_CASE
+        ).find(initPage.body)
+        val execution = execMatch?.let { it.groupValues[1].ifEmpty { it.groupValues[2] } }?.trim()
+
+        if (!execution.isNullOrEmpty()) {
+            val formBody = FormBody.Builder()
+                .add("username", cleanUser)
+                .add("password", cleanPass)
+                .add("execution", execution)
+                .add("_eventId", "submit")
+                .add("geolocation", "")
+                .build()
+            val authRes = fetchWithRedirects(
+                client = client,
+                jar = jar,
+                startUrl = initPage.finalUrl,
+                method = "POST",
+                body = formBody,
+                extraHeaders = mapOf(
+                    "Origin" to "https://cas.univ-lyon1.fr",
+                    "Referer" to initPage.finalUrl
+                )
+            ) ?: return TeacherScheduleOutcome(ok = false, source = "local", hint = "Échec d'authentification CAS.")
+
+            if (authRes.finalUrl.contains("cas.univ-lyon1.fr/cas/login") && !jar.hasCasSessionCookie()) {
+                return TeacherScheduleOutcome(ok = false, source = "local", hint = "Identifiants CAS refusés pour la recherche ADE.")
+            }
+            if (!authRes.finalUrl.contains("cas.univ-lyon1.fr/cas/login")) {
+                prefetchedDirect = authRes
+            }
+        } else if (!initPage.finalUrl.contains("cas.univ-lyon1.fr")) {
+            prefetchedDirect = initPage
+        }
+
+        val words = cleanName.split(Regex("\\s+")).filter { it.length >= 2 }
+        val queries = LinkedHashSet<String>().apply {
+            add(cleanName)
+            words.firstOrNull()?.let { add(it) }
+            words.lastOrNull()?.let { add(it) }
+        }.toList()
+
+        val diags = LinkedHashSet<String>()
+        var rootFoldersSeen = emptyList<String>()
+
+        for ((viewIdx, targetUrl) in listOf(EDT_DIRECT_INDEX_URL, EDT_MYPLANNING_URL).withIndex()) {
+            val gwtSession = establishGwtSession(
+                client = client,
+                jar = jar,
+                cfg = cfg,
+                targetPageUrl = targetUrl,
+                overrideEntryUrl = null,
+                prefetchedPageRes = if (viewIdx == 0) prefetchedDirect else null,
+                currentWebViewUrl = null,
+                hasEdtSession = viewIdx == 0 && prefetchedDirect != null,
+                diagnostics = diags
+            ) ?: continue
+
+            val projectIds = (listOf(safeProj) + gwtSession.orderedProjectIds).distinct().take(3)
+            var currentLoadedProj = ""
+
+            for (projId in projectIds) {
+                if (projId != currentLoadedProj) {
+                    callLoadProject(client, jar, cfg, gwtSession.clientIdToken, projId, gwtSession.targetPageUrl)
+                    currentLoadedProj = projId
+                }
+
+                // Strategy 1: DirectPlanningServiceProxy.method12searchResource
+                for (q in queries) {
+                    val searchStr = buildAdeSearchString(q)
+                    val payload = listOf(
+                        "7", "0", "7",
+                        EDT_GWT_BASE,
+                        cfg.directPlanningStrong,
+                        "com.adesoft.gwt.directplan.client.rpc.DirectPlanningServiceProxy",
+                        "method12searchResource",
+                        "J",
+                        "java.lang.String/2004016611",
+                        searchStr,
+                        "1", "2", "3", "4", "2", "5", "6",
+                        gwtSession.clientIdToken,
+                        "7", ""
+                    ).joinToString("|")
+
+                    val raw = callGwtRpc(client, jar, cfg, "DirectPlanningServiceProxy", payload, gwtSession.targetPageUrl)
+                        ?: continue
+                    val parsed = parseGwtResponse(raw) ?: continue
+                    val candidates = extractInstructorCandidatesFromSearch(parsed, cleanName)
+                    for (cand in candidates.take(6)) {
+                        val verified = verifyInstructorIcs(client, jar, cand, listOf(projId) + projectIds, cleanName)
+                        if (verified != null) return verified
+                    }
+                }
+
+                // Strategy 2: Walk the ADE tree under Instructeurs/Enseignants
+                val (treeCandidates, roots) = walkTreeForInstructor(client, jar, cfg, gwtSession, cleanName)
+                if (roots.isNotEmpty()) rootFoldersSeen = roots
+                for (cand in treeCandidates.take(5)) {
+                    val verified = verifyInstructorIcs(client, jar, cand, listOf(projId) + projectIds, cleanName)
+                    if (verified != null) return verified
+                }
+            }
+
+            if (rootFoldersSeen.any { Regex("INSTRUCT|ENSEIGN|PROF|INTERVENANT").containsMatchIn(normalizeAsciiUpper(it)) }) {
+                break
+            }
+        }
+
+        val hint = if (rootFoldersSeen.isNotEmpty() &&
+            rootFoldersSeen.none { Regex("INSTRUCT|ENSEIGN|PROF|INTERVENANT").containsMatchIn(normalizeAsciiUpper(it)) }
+        ) {
+            "Le profil étudiant n'expose pas le dossier Enseignants sur ADE — affichage de tes séances locales (ou lie l'ID ADE du prof)."
+        } else {
+            "« $cleanName » introuvable sur ADE — affichage de tes séances locales. Tu peux aussi lier son ID ADE."
+        }
+        return TeacherScheduleOutcome(ok = false, source = "local", hint = hint)
     }
 }

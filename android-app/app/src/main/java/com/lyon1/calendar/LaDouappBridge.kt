@@ -1,7 +1,13 @@
 package com.lyon1.calendar
 
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
+import android.view.HapticFeedbackConstants
 import android.webkit.JavascriptInterface
 import android.webkit.WebView
 import com.lyon1.calendar.mail.ImapMailClient
@@ -12,6 +18,8 @@ import com.lyon1.calendar.security.DomainPolicy
 import com.lyon1.calendar.security.LocalCacheStore
 import com.lyon1.calendar.security.SafeLog
 import com.lyon1.calendar.security.SecureVault
+import com.lyon1.calendar.sync.LaDouappSyncWorker
+import com.lyon1.calendar.sync.NotificationHelper
 import com.lyon1.calendar.sync.SyncEngine
 import com.lyon1.calendar.widget.NextCourseWidgetProvider
 import kotlinx.coroutines.CoroutineScope
@@ -59,6 +67,9 @@ class LaDouappBridge(
                 put("mailPort", vault.mailPort)
                 put("mailUsername", vault.mailUsername ?: "")
                 put("mailFromAddress", vault.mailFromAddress ?: "")
+                put("notificationsGranted", NotificationHelper.hasNotificationPermission(activity))
+                put("syncIntervalMinutes", vault.syncIntervalMinutes)
+                put("quietHoursEnabled", vault.quietHoursEnabled)
                 put("studentGroup", vault.studentGroup)
                 put("studentFormation", vault.studentFormation)
                 put("lastAdeDiagnostic", vault.lastAdeDiagnostic)
@@ -68,6 +79,7 @@ class LaDouappBridge(
                 put("tomussHtml", if (includeTomuss) cache.readTomussHtml() else "")
                 put("tomussRss", if (includeTomuss) cache.readTomussRss() else "")
                 put("mailsJson", if (includeMail) cache.readMailsJson() else "[]")
+                put("sentMailsJson", if (includeMail) cache.readSentMailsJson() else "[]")
                 put("uiPrefsJson", if (includeUiPrefs) cache.readUiPrefsJson() else "{}")
                 put("notesStateJson", if (includeTomuss) cache.readNotesStateJson() else "{}")
             }
@@ -281,8 +293,121 @@ class LaDouappBridge(
                 put("ok", outcome.ok)
                 if (outcome.error != null) put("error", outcome.error)
                 if (outcome.fromAddress != null) put("fromAddress", outcome.fromAddress)
+                if (outcome.ok) put("sentMailsJson", cache.readSentMailsJson())
             }
             resolveCallback(reqId, payload.toString())
+        }
+    }
+
+    @JavascriptInterface
+    fun fetchSentMails(reqId: String) {
+        scope.launch {
+            val outcome = ImapMailClient.fetchSentFolder(activity)
+            val payload = JSONObject().apply {
+                put("ok", outcome.ok)
+                put("sentMailsJson", outcome.messagesJson)
+                if (outcome.error != null) put("error", outcome.error)
+            }
+            resolveCallback(reqId, payload.toString())
+        }
+    }
+
+    @JavascriptInterface
+    fun fetchTeacherSchedule(reqId: String, teacherName: String, explicitResourceId: String) {
+        scope.launch {
+            val outcome = AdeGwtExtractor.discoverTeacherSchedule(
+                teacherName = teacherName,
+                username = vault.mailUsername,
+                password = vault.mailPassword,
+                directResourceId = explicitResourceId.takeIf { it.isNotBlank() },
+                projectId = "1"
+            )
+            val payload = JSONObject().apply {
+                put("ok", outcome.ok)
+                put("source", outcome.source)
+                if (outcome.resourceId != null) put("resourceId", outcome.resourceId)
+                if (outcome.projectId != null) put("projectId", outcome.projectId)
+                if (outcome.icsContent != null) put("icsContent", outcome.icsContent)
+                if (outcome.hint != null) put("hint", outcome.hint)
+            }
+            resolveCallback(reqId, payload.toString())
+        }
+    }
+
+    @JavascriptInterface
+    fun triggerHaptic(kind: String) {
+        activity.runOnUiThread {
+            try {
+                val constant = when (kind) {
+                    "medium" -> HapticFeedbackConstants.CONTEXT_CLICK
+                    "selection" -> HapticFeedbackConstants.CLOCK_TICK
+                    else -> HapticFeedbackConstants.KEYBOARD_TAP
+                }
+                @Suppress("DEPRECATION")
+                val performed = webView.performHapticFeedback(
+                    constant,
+                    HapticFeedbackConstants.FLAG_IGNORE_GLOBAL_SETTING
+                )
+                if (!performed || kind == "medium") {
+                    val vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        val vm = activity.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager
+                        vm?.defaultVibrator
+                    } else {
+                        @Suppress("DEPRECATION")
+                        activity.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+                    }
+                    if (vibrator?.hasVibrator() == true) {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                            val effectId = when (kind) {
+                                "medium" -> VibrationEffect.EFFECT_CLICK
+                                else -> VibrationEffect.EFFECT_TICK
+                            }
+                            vibrator.vibrate(VibrationEffect.createPredefined(effectId))
+                        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                            val ms = if (kind == "medium") 18L else 10L
+                            vibrator.vibrate(VibrationEffect.createOneShot(ms, VibrationEffect.DEFAULT_AMPLITUDE))
+                        } else {
+                            @Suppress("DEPRECATION")
+                            vibrator.vibrate(if (kind == "medium") 18L else 10L)
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    @JavascriptInterface
+    fun updateSyncSettings(intervalMinutes: Int, quietHoursEnabled: Boolean) {
+        vault.syncIntervalMinutes = intervalMinutes.coerceIn(15, 120)
+        vault.quietHoursEnabled = quietHoursEnabled
+        LaDouappSyncWorker.schedule(activity, forceUpdate = true)
+    }
+
+    @JavascriptInterface
+    fun sendTestNotification(reqId: String) {
+        scope.launch {
+            if (!NotificationHelper.hasNotificationPermission(activity)) {
+                activity.runOnUiThread {
+                    activity.requestPostNotificationsIfNeeded()
+                }
+                resolveCallback(
+                    reqId,
+                    JSONObject()
+                        .put("ok", false)
+                        .put("error", "Autorise d'abord les notifications dans la fenêtre Android puis réessaie.")
+                        .toString()
+                )
+                return@launch
+            }
+            val sent = NotificationHelper.sendTestNotification(activity)
+            resolveCallback(
+                reqId,
+                JSONObject()
+                    .put("ok", sent)
+                    .put("notificationsGranted", true)
+                    .toString()
+            )
         }
     }
 

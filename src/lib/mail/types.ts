@@ -3,6 +3,7 @@ export interface MailMessage {
   subject: string;
   from: string;
   fromEmail?: string;
+  to?: string;
   dateIso: string;
   seen: boolean;
   snippet: string;

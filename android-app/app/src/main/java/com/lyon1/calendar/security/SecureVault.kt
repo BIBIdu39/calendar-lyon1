@@ -177,6 +177,14 @@ class SecureVault(private val context: Context) {
         get() = prefs.getLong(KEY_LAST_UPDATE_CHECK, 0L)
         set(value) = edit { putLong(KEY_LAST_UPDATE_CHECK, value) }
 
+    var syncIntervalMinutes: Int
+        get() = prefs.getInt(KEY_SYNC_INTERVAL_MIN, DEFAULT_SYNC_INTERVAL_MIN).coerceIn(15, 120)
+        set(value) = edit { putInt(KEY_SYNC_INTERVAL_MIN, value.coerceIn(15, 120)) }
+
+    var quietHoursEnabled: Boolean
+        get() = prefs.getBoolean(KEY_QUIET_HOURS_ENABLED, false)
+        set(value) = edit { putBoolean(KEY_QUIET_HOURS_ENABLED, value) }
+
     fun isSetupComplete(): Boolean {
         return !adeIcalUrl.isNullOrBlank() ||
             !tomussRssUrl.isNullOrBlank() ||
@@ -226,6 +234,7 @@ class SecureVault(private val context: Context) {
         const val DEFAULT_MAIL_PORT = 993
         const val DEFAULT_SMTP_HOST = "smtpbv.univ-lyon1.fr"
         const val DEFAULT_SMTP_PORT = 587
+        const val DEFAULT_SYNC_INTERVAL_MIN = 15
 
         private const val KEY_ADE_ICAL_URL = "ade_ical_url"
         private const val KEY_TOMUSS_RSS_URL = "tomuss_rss_url"
@@ -260,6 +269,8 @@ class SecureVault(private val context: Context) {
         private const val KEY_LAST_SYNC_TOMUSS = "last_sync_tomuss"
         private const val KEY_LAST_SYNC_MAIL = "last_sync_mail"
         private const val KEY_LAST_UPDATE_CHECK = "last_update_check_ms"
+        private const val KEY_SYNC_INTERVAL_MIN = "sync_interval_minutes"
+        private const val KEY_QUIET_HOURS_ENABLED = "quiet_hours_enabled"
 
         fun purgeWebViewSessionData() {
             try {

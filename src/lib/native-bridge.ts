@@ -15,6 +15,9 @@ export interface NativeBootstrapState {
   mailPort: number;
   mailUsername: string;
   mailFromAddress?: string;
+  notificationsGranted?: boolean;
+  syncIntervalMinutes?: number;
+  quietHoursEnabled?: boolean;
   studentGroup?: string;
   studentFormation?: string;
   lastAdeDiagnostic?: string;
@@ -24,6 +27,7 @@ export interface NativeBootstrapState {
   tomussHtml: string;
   tomussRss: string;
   mailsJson: string;
+  sentMailsJson?: string;
   uiPrefsJson: string;
   notesStateJson: string;
 }
@@ -47,6 +51,13 @@ export interface NativeActionResult {
   adeExpired?: boolean;
   tomussExpired?: boolean;
   fromAddress?: string;
+  sentMailsJson?: string;
+  source?: 'ade' | 'local';
+  resourceId?: string;
+  projectId?: string;
+  icsContent?: string;
+  hint?: string;
+  notificationsGranted?: boolean;
   bootstrap?: NativeBootstrapState;
 }
 
@@ -70,6 +81,11 @@ interface LaDouappAndroidInterface {
   configureMail(reqId: string, host: string, port: number, username: string, password: string): void;
   disconnectMail(reqId: string): void;
   sendMail(reqId: string, to: string, subject: string, body: string, fromAddress: string): void;
+  fetchSentMails(reqId: string): void;
+  fetchTeacherSchedule(reqId: string, teacherName: string, explicitResourceId: string): void;
+  triggerHaptic(kind: string): void;
+  updateSyncSettings(intervalMinutes: number, quietHoursEnabled: boolean): void;
+  sendTestNotification(reqId: string): void;
   logoutAll(reqId: string): void;
   saveUiPrefs(json: string): void;
   saveNotesState(json: string): void;
@@ -294,6 +310,63 @@ export const nativeBridge = {
     return callNativeAsync<NativeActionResult>((n, id) =>
       n.sendMail(id, to, subject, body, fromAddress)
     );
+  },
+
+  async fetchSentMails(): Promise<NativeActionResult> {
+    if (!getNative()) {
+      return { ok: true, sentMailsJson: '[]' };
+    }
+    return callNativeAsync<NativeActionResult>((n, id) => n.fetchSentMails(id));
+  },
+
+  async fetchTeacherSchedule(
+    teacherName: string,
+    explicitResourceId = ''
+  ): Promise<NativeActionResult> {
+    if (!getNative()) {
+      return {
+        ok: false,
+        source: 'local',
+        hint: "La recherche ADE directe des enseignants s'exécute sur l'application Android."
+      };
+    }
+    return callNativeAsync<NativeActionResult>(
+      (n, id) => n.fetchTeacherSchedule(id, teacherName, explicitResourceId),
+      35000
+    );
+  },
+
+  haptic(kind: 'light' | 'medium' | 'selection' = 'light'): void {
+    const native = getNative();
+    if (native && typeof native.triggerHaptic === 'function') {
+      try {
+        native.triggerHaptic(kind);
+        return;
+      } catch {
+        // Fallback below
+      }
+    }
+    if (typeof navigator !== 'undefined' && 'vibrate' in navigator) {
+      try {
+        navigator.vibrate(kind === 'medium' ? 16 : 9);
+      } catch {
+        // Ignore on unsupported devices
+      }
+    }
+  },
+
+  updateSyncSettings(intervalMinutes: number, quietHoursEnabled: boolean): void {
+    getNative()?.updateSyncSettings(intervalMinutes, quietHoursEnabled);
+  },
+
+  async sendTestNotification(): Promise<NativeActionResult> {
+    if (!getNative()) {
+      return {
+        ok: false,
+        error: "Les notifications natives Android se testent sur l'application mobile."
+      };
+    }
+    return callNativeAsync<NativeActionResult>((n, id) => n.sendTestNotification(id), 15000);
   },
 
   async logoutAll(): Promise<NativeActionResult> {

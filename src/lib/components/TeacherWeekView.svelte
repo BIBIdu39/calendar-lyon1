@@ -5,6 +5,8 @@
     getEventTheme,
     TYPE_STYLES
   } from '$lib/store.svelte';
+  import { notesStore } from '$lib/notes/notesStore.svelte';
+  import { nativeBridge } from '$lib/native-bridge';
   import type { CourseEvent, TeacherScheduleResult } from '$lib/types';
   import {
     ArrowLeft,
@@ -13,6 +15,7 @@
     Loader2,
     MapPin,
     Clock,
+    Link2,
     X
   } from 'lucide-svelte';
   import {
@@ -40,6 +43,10 @@
   let result = $state<TeacherScheduleResult | null>(null);
   let inspectedEvent = $state<CourseEvent | null>(null);
   let currentTime = $state(new Date());
+  let showManualIdInput = $state(false);
+  let manualIdInput = $state('');
+  let swipeStartX = 0;
+  let swipeStartY = 0;
 
   const HOUR_HEIGHT = 54;
   const startHour = 8;
@@ -48,19 +55,55 @@
   const totalGridHeight = totalHours * HOUR_HEIGHT;
   const hours = Array.from({ length: totalHours + 1 }).map((_, i) => i + startHour);
 
-  const SEMESTER_START_MONDAY = new Date('2026-09-07T00:00:00');
+  function haptic(kind: 'light' | 'medium' | 'selection' = 'light') {
+    if (notesStore.hapticsEnabled) {
+      nativeBridge.haptic(kind);
+    }
+  }
+
   function getAcademicWeek(date: Date): number {
     const monday = startOfWeek(date, { weekStartsOn: 1 });
+    const acadYear = date.getMonth() >= 8 ? date.getFullYear() : date.getFullYear() - 1;
+    const sept1 = new Date(acadYear, 8, 1);
+    const diffToMonday = (8 - sept1.getDay()) % 7;
+    const semesterStartMonday = startOfWeek(addDays(sept1, diffToMonday), { weekStartsOn: 1 });
     const diffWeeks = Math.floor(
-      (monday.getTime() - SEMESTER_START_MONDAY.getTime()) / (7 * 24 * 3600 * 1000)
+      (monday.getTime() - semesterStartMonday.getTime()) / (7 * 24 * 3600 * 1000)
     );
     return Math.max(1, diffWeeks + 1);
   }
 
-  async function loadSchedule() {
+  async function loadSchedule(explicitResourceId?: string) {
     loading = true;
-    result = await calendarStore.getTeacherSchedule(teacherName);
+    result = await calendarStore.getTeacherSchedule(teacherName, explicitResourceId);
+    if (result.source === 'ade') {
+      showManualIdInput = false;
+    }
     loading = false;
+  }
+
+  function handleWeekSwipeStart(e: TouchEvent) {
+    if (e.touches.length !== 1) return;
+    swipeStartX = e.touches[0].clientX;
+    swipeStartY = e.touches[0].clientY;
+  }
+
+  function handleWeekSwipeEnd(e: TouchEvent) {
+    if (e.changedTouches.length !== 1) return;
+    const dx = e.changedTouches[0].clientX - swipeStartX;
+    const dy = e.changedTouches[0].clientY - swipeStartY;
+    if (Math.abs(dx) > 48 && Math.abs(dx) > Math.abs(dy) * 1.35) {
+      haptic('selection');
+      currentDate = addDays(currentDate, dx < 0 ? 7 : -7);
+    }
+  }
+
+  async function submitManualId(e: Event) {
+    e.preventDefault();
+    const cleaned = manualIdInput.replace(/\D+/g, '').trim();
+    if (!cleaned) return;
+    haptic('medium');
+    await loadSchedule(cleaned);
   }
 
   onMount(() => {
@@ -143,7 +186,10 @@
       <div class="flex items-center gap-2.5 min-w-0">
         <button
           type="button"
-          onclick={onBack}
+          onclick={() => {
+            haptic();
+            onBack();
+          }}
           aria-label="Retour à mon emploi du temps"
           class="w-10 h-10 rounded-full bg-surface/90 backdrop-blur-md border border-border flex items-center justify-center shadow-sm active:scale-95 transition-transform shrink-0"
         >
@@ -151,12 +197,55 @@
         </button>
         <div class="min-w-0">
           <div class="text-[10px] font-bold uppercase tracking-wider text-text-muted">
-            Séances avec cet enseignant
+            {result?.source === 'ade' ? 'Emploi du temps enseignant' : 'Séances avec cet enseignant'}
           </div>
           <h1 class="text-base font-bold tracking-tight truncate">{teacherName}</h1>
         </div>
       </div>
+
+      {#if !loading && result}
+        <div class="flex items-center gap-1.5 shrink-0">
+          {#if result.source === 'ade'}
+            <span class="px-2.5 py-1 rounded-full bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 border border-emerald-500/25 text-[10px] font-bold">
+              ADE Lyon 1
+            </span>
+          {:else}
+            <button
+              type="button"
+              onclick={() => {
+                haptic();
+                showManualIdInput = !showManualIdInput;
+              }}
+              class="px-2.5 py-1 rounded-full bg-surface/90 backdrop-blur-md border border-border text-[10px] font-bold text-text inline-flex items-center gap-1 active:scale-95 shadow-sm"
+            >
+              <Link2 size={11} />
+              <span>ID ADE</span>
+            </button>
+          {/if}
+        </div>
+      {/if}
     </header>
+
+    {#if showManualIdInput}
+      <form
+        onsubmit={submitManualId}
+        class="mx-4 mb-2 p-2.5 rounded-2xl bg-surface/92 backdrop-blur-md border border-border flex items-center gap-2 shrink-0"
+      >
+        <input
+          type="text"
+          inputmode="numeric"
+          bind:value={manualIdInput}
+          placeholder="ID ressource ADE (ex: 12345)"
+          class="flex-1 min-w-0 px-3 py-1.5 rounded-xl bg-surface-elevated border border-border text-xs font-mono outline-none"
+        />
+        <button
+          type="submit"
+          class="px-3 py-1.5 rounded-xl bg-primary text-primary-fg text-xs font-bold active:scale-95 shrink-0"
+        >
+          Charger
+        </button>
+      </form>
+    {/if}
 
     {#if !loading && result?.hint}
       <div class="mx-4 mb-2 px-3.5 py-2 rounded-2xl bg-surface/85 backdrop-blur-md border border-border text-[11px] text-text-muted shrink-0">
@@ -164,10 +253,20 @@
       </div>
     {/if}
 
+    <div
+      role="region"
+      aria-label="Semaine enseignant"
+      class="shrink-0"
+      ontouchstart={handleWeekSwipeStart}
+      ontouchend={handleWeekSwipeEnd}
+    >
     <div class="px-5 pb-2 flex items-center justify-between gap-2 shrink-0">
       <button
         type="button"
-        onclick={() => (currentDate = addDays(currentDate, -7))}
+        onclick={() => {
+          haptic('selection');
+          currentDate = addDays(currentDate, -7);
+        }}
         aria-label="Semaine précédente"
         class="w-8 h-8 rounded-full bg-surface/85 backdrop-blur-md border border-border flex items-center justify-center active:scale-95 transition-transform shadow-sm"
       >
@@ -178,7 +277,10 @@
       </span>
       <button
         type="button"
-        onclick={() => (currentDate = addDays(currentDate, 7))}
+        onclick={() => {
+          haptic('selection');
+          currentDate = addDays(currentDate, 7);
+        }}
         aria-label="Semaine suivante"
         class="w-8 h-8 rounded-full bg-surface/85 backdrop-blur-md border border-border flex items-center justify-center active:scale-95 transition-transform shadow-sm"
       >
@@ -209,11 +311,12 @@
         {/each}
       </div>
     </div>
+    </div>
 
     {#if loading}
       <div class="flex-1 flex flex-col items-center justify-center gap-2.5 text-xs text-text-muted">
         <Loader2 size={24} class="animate-spin text-text" />
-        <span>Chargement…</span>
+        <span>Recherche ADE Lyon 1…</span>
       </div>
     {:else}
       <div class="flex-1 overflow-y-auto no-scrollbar touch-scroll pr-2 pb-16">
@@ -247,7 +350,10 @@
                 {#each colEvents as ev (ev.id)}
                   <button
                     type="button"
-                    onclick={() => (inspectedEvent = ev)}
+                    onclick={() => {
+                      haptic();
+                      inspectedEvent = ev;
+                    }}
                     style={calculateCardStyle(ev)}
                     class="absolute text-left rounded-xl p-1.5 overflow-hidden text-white active:scale-95 transition-transform"
                   >
@@ -279,7 +385,10 @@
     {#if !isCurrentWeek}
       <button
         type="button"
-        onclick={() => (currentDate = new Date())}
+        onclick={() => {
+          haptic();
+          currentDate = new Date();
+        }}
         class="fixed bottom-6 left-1/2 -translate-x-1/2 px-4 py-2 rounded-full bg-primary text-primary-fg text-xs font-bold flex items-center gap-1.5 shadow-xl active:scale-95 transition-all z-30"
       >
         <span>↩</span>

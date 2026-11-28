@@ -8,6 +8,7 @@ import androidx.work.Constraints
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
+import com.lyon1.calendar.security.SecureVault
 import java.util.concurrent.TimeUnit
 
 class LaDouappSyncWorker(
@@ -23,22 +24,24 @@ class LaDouappSyncWorker(
     companion object {
         private const val WORK_NAME = "ladouapp_periodic_sync"
 
-        fun schedule(context: Context) {
+        fun schedule(context: Context, forceUpdate: Boolean = false) {
+            val intervalMin = SecureVault(context).syncIntervalMinutes.toLong().coerceIn(15L, 120L)
+            val flexMin = (intervalMin / 3L).coerceIn(5L, 15L)
+
             val constraints = Constraints.Builder()
                 .setRequiredNetworkType(NetworkType.CONNECTED)
                 .build()
 
-            // 45 min period with 15 min flex window to avoid synchronized XX:00:00 bursts
             val request = PeriodicWorkRequestBuilder<LaDouappSyncWorker>(
-                45, TimeUnit.MINUTES,
-                15, TimeUnit.MINUTES
+                intervalMin, TimeUnit.MINUTES,
+                flexMin, TimeUnit.MINUTES
             )
                 .setConstraints(constraints)
                 .build()
 
             WorkManager.getInstance(context.applicationContext).enqueueUniquePeriodicWork(
                 WORK_NAME,
-                ExistingPeriodicWorkPolicy.KEEP,
+                if (forceUpdate) ExistingPeriodicWorkPolicy.UPDATE else ExistingPeriodicWorkPolicy.KEEP,
                 request
             )
         }

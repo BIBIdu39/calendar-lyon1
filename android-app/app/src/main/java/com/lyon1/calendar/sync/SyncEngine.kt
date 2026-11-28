@@ -60,18 +60,17 @@ object SyncEngine {
     private const val ONE_HOUR_MS = 3_600_000L
 
     fun isInQuietHours(cal: Calendar = Calendar.getInstance()): Boolean {
-        if (cal.get(Calendar.DAY_OF_WEEK) == Calendar.SUNDAY) return true
         val hour = cal.get(Calendar.HOUR_OF_DAY)
-        return hour >= 21 || hour < 7
+        return hour >= 22 || hour < 7
     }
 
     fun syncAll(context: Context, isManual: Boolean, targetService: String? = null): SyncSummary {
-        if (!isManual && isInQuietHours()) {
-            SafeLog.d("Background sync skipped during quiet hours / Sunday")
+        val vault = SecureVault(context)
+        if (!isManual && vault.quietHoursEnabled && isInQuietHours()) {
+            SafeLog.d("Background sync skipped during user-enabled night quiet hours")
             return SyncSummary(skippedQuietHours = true)
         }
 
-        val vault = SecureVault(context)
         val cache = LocalCacheStore(context)
         var adeUpdated = false
         var tomussUpdated = false

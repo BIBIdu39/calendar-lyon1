@@ -20,7 +20,7 @@ object NotificationHelper {
     const val CHANNEL_NOTES_NORMAL = "ladouapp_notes_normal"
     const val CHANNEL_NOTES_SILENT = "ladouapp_notes_silent"
     const val CHANNEL_NOTES = CHANNEL_NOTES_HIGH
-    const val CHANNEL_MAIL = "ladouapp_mail"
+    const val CHANNEL_MAIL = "ladouapp_mail_alerts"
 
     fun ensureChannels(context: Context) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
@@ -35,12 +35,36 @@ object NotificationHelper {
             enableVibration(false)
         }
 
+        val mailChannel = NotificationChannel(
+            CHANNEL_MAIL,
+            "Messagerie Lyon 1",
+            NotificationManager.IMPORTANCE_HIGH
+        ).apply {
+            enableVibration(true)
+        }
+
+        val agendaChannel = NotificationChannel(
+            CHANNEL_AGENDA,
+            "Agenda & Emploi du temps",
+            NotificationManager.IMPORTANCE_DEFAULT
+        ).apply {
+            enableVibration(true)
+        }
+
+        val notesHighChannel = NotificationChannel(
+            CHANNEL_NOTES_HIGH,
+            "Notes Tomuss",
+            NotificationManager.IMPORTANCE_HIGH
+        ).apply {
+            enableVibration(true)
+        }
+
         val channels = listOf(
-            NotificationChannel(CHANNEL_AGENDA, "Agenda & Emploi du temps", NotificationManager.IMPORTANCE_DEFAULT),
-            NotificationChannel(CHANNEL_NOTES_HIGH, "Notes Tomuss", NotificationManager.IMPORTANCE_HIGH),
+            agendaChannel,
+            notesHighChannel,
             NotificationChannel(CHANNEL_NOTES_NORMAL, "Notes Tomuss (Standard)", NotificationManager.IMPORTANCE_DEFAULT),
             silentNotes,
-            NotificationChannel(CHANNEL_MAIL, "Messagerie Lyon 1", NotificationManager.IMPORTANCE_DEFAULT)
+            mailChannel
         )
         channels.forEach { nm.createNotificationChannel(it) }
     }
@@ -77,13 +101,26 @@ object NotificationHelper {
 
         if (channelId == CHANNEL_NOTES_SILENT) {
             builder.setPriority(NotificationCompat.PRIORITY_LOW).setSilent(true)
-        } else if (channelId == CHANNEL_NOTES_HIGH) {
+        } else if (channelId == CHANNEL_NOTES_HIGH || channelId == CHANNEL_MAIL) {
             builder.setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setDefaults(NotificationCompat.DEFAULT_ALL)
         }
 
         try {
             NotificationManagerCompat.from(context).notify(notificationId, builder.build())
         } catch (_: SecurityException) {
         }
+    }
+
+    fun sendTestNotification(context: Context): Boolean {
+        if (!hasNotificationPermission(context)) return false
+        notify(
+            context,
+            CHANNEL_MAIL,
+            9001,
+            "Notifications LaDouapp actives",
+            "Tu recevras bien tes alertes d'emploi du temps, de nouvelles notes et de mails."
+        )
+        return true
     }
 }

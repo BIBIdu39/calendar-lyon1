@@ -8,14 +8,18 @@ export function createMailStore() {
   let username = $state('');
   let fromAddress = $state('');
   let messages = $state<MailMessage[]>([]);
+  let sentMessages = $state<MailMessage[]>([]);
+  let activeFolder = $state<'inbox' | 'sent'>('inbox');
   let selectedMessage = $state<MailMessage | null>(null);
   let locallyReadUids = $state<number[]>([]);
   let lastSyncMs = $state(0);
   let loading = $state(false);
+  let loadingSent = $state(false);
   let sending = $state(false);
   let error = $state<string | null>(null);
   let searchQuery = $state('');
   let lastMailsJson = '';
+  let lastSentMailsJson = '';
 
   let unreadCount = $derived(
     messages.filter((m) => !m.seen && !locallyReadUids.includes(m.uid)).length
@@ -34,14 +38,27 @@ export function createMailStore() {
     lastSyncMs = boot.lastSyncMailMs || 0;
 
     const rawJson = boot.mailsJson || '[]';
-    if (rawJson === lastMailsJson) return;
-    try {
-      const parsed = JSON.parse(rawJson);
-      messages = Array.isArray(parsed) ? parsed : [];
-      lastMailsJson = rawJson;
-    } catch {
-      messages = [];
-      lastMailsJson = '';
+    if (rawJson !== lastMailsJson) {
+      try {
+        const parsed = JSON.parse(rawJson);
+        messages = Array.isArray(parsed) ? parsed : [];
+        lastMailsJson = rawJson;
+      } catch {
+        messages = [];
+        lastMailsJson = '';
+      }
+    }
+
+    const rawSent = boot.sentMailsJson || '[]';
+    if (rawSent !== lastSentMailsJson) {
+      try {
+        const parsedSent = JSON.parse(rawSent);
+        sentMessages = Array.isArray(parsedSent) ? parsedSent : [];
+        lastSentMailsJson = rawSent;
+      } catch {
+        sentMessages = [];
+        lastSentMailsJson = '';
+      }
     }
   }
 
@@ -136,6 +153,17 @@ export function createMailStore() {
       if (res.fromAddress) {
         fromAddress = res.fromAddress;
       }
+      if (res.sentMailsJson) {
+        try {
+          const parsedSent = JSON.parse(res.sentMailsJson);
+          if (Array.isArray(parsedSent)) {
+            sentMessages = parsedSent;
+            lastSentMailsJson = res.sentMailsJson;
+          }
+        } catch {
+          // Ignore
+        }
+      }
       if (!res.ok) {
         const msg = res.error || "Impossible d'envoyer le message.";
         error = msg;
@@ -151,15 +179,43 @@ export function createMailStore() {
     }
   }
 
+  async function syncSentMails() {
+    if (!configured) return;
+    loadingSent = true;
+    error = null;
+    try {
+      const res = await nativeBridge.fetchSentMails();
+      if (res.sentMailsJson) {
+        try {
+          const parsed = JSON.parse(res.sentMailsJson);
+          if (Array.isArray(parsed)) {
+            sentMessages = parsed;
+            lastSentMailsJson = res.sentMailsJson;
+          }
+        } catch {
+          // Ignore
+        }
+      }
+      if (!res.ok && res.error) error = res.error;
+    } catch (e: any) {
+      error = e?.message || 'Erreur lors du chargement des messages envoyés.';
+    } finally {
+      loadingSent = false;
+    }
+  }
+
   function clearAllLocal() {
     configured = false;
     username = '';
     fromAddress = '';
     messages = [];
+    sentMessages = [];
+    activeFolder = 'inbox';
     selectedMessage = null;
     locallyReadUids = [];
     lastSyncMs = 0;
     lastMailsJson = '';
+    lastSentMailsJson = '';
     error = null;
   }
 
@@ -182,6 +238,15 @@ export function createMailStore() {
     get messages() {
       return messages;
     },
+    get sentMessages() {
+      return sentMessages;
+    },
+    get activeFolder() {
+      return activeFolder;
+    },
+    set activeFolder(folder: 'inbox' | 'sent') {
+      activeFolder = folder;
+    },
     get selectedMessage() {
       return selectedMessage;
     },
@@ -196,6 +261,9 @@ export function createMailStore() {
     },
     get loading() {
       return loading;
+    },
+    get loadingSent() {
+      return loadingSent;
     },
     get sending() {
       return sending;
@@ -215,6 +283,7 @@ export function createMailStore() {
     hydrateFromBootstrap,
     configure,
     syncMail,
+    syncSentMails,
     sendMail,
     disconnect,
     openMessage,

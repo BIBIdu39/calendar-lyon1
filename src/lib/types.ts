@@ -63,9 +63,10 @@ export interface Lyon1Profile {
 }
 
 export interface TeacherScheduleResult {
-  source: 'local';
+  source: 'ade' | 'local';
   teacherName: string;
   events: CourseEvent[];
+  resourceId?: string;
   hint?: string;
 }
 
@@ -81,6 +82,7 @@ export interface Preferences {
   notes: Record<string, string>;
   customEvents: CustomEventRecord[];
   homeworks: HomeworkItem[];
+  teacherIds?: Record<string, string>;
   lyon1: Lyon1Profile;
   lastSync?: string;
 }

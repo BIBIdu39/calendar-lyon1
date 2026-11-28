@@ -1,6 +1,8 @@
 <script lang="ts">
   import type { Snippet } from 'svelte';
   import { Check, ArrowDown } from 'lucide-svelte';
+  import { nativeBridge } from '$lib/native-bridge';
+  import { notesStore } from '$lib/notes/notesStore.svelte';
 
   let {
     onRefresh,
@@ -43,13 +45,8 @@
   });
 
   function hapticTick() {
-    if (typeof navigator !== 'undefined' && 'vibrate' in navigator) {
-      try {
-        navigator.vibrate(10);
-      } catch {
-        // Ignore on unsupported devices
-      }
-    }
+    if (!notesStore.hapticsEnabled) return;
+    nativeBridge.haptic('selection');
   }
 
   $effect(() => {

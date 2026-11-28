@@ -33,8 +33,11 @@ class LocalCacheStore(private val context: Context) {
 
     fun readMailsJson(): String = readText(FILE_MAIL_JSON).ifBlank { "[]" }
     fun writeMailsJson(json: String) = writeText(FILE_MAIL_JSON, json)
+    fun readSentMailsJson(): String = readText(FILE_SENT_MAIL_JSON).ifBlank { "[]" }
+    fun writeSentMailsJson(json: String) = writeText(FILE_SENT_MAIL_JSON, json)
     fun clearMails() {
         file(FILE_MAIL_JSON).delete()
+        file(FILE_SENT_MAIL_JSON).delete()
     }
 
     fun readUiPrefsJson(): String = readText(FILE_UI_PREFS).ifBlank { "{}" }
@@ -50,6 +53,7 @@ class LocalCacheStore(private val context: Context) {
             FILE_TOMUSS_RSS,
             FILE_TOMUSS_RSS_IDS,
             FILE_MAIL_JSON,
+            FILE_SENT_MAIL_JSON,
             FILE_UI_PREFS,
             FILE_NOTES_STATE
         ).forEach { file(it).delete() }
@@ -79,6 +83,7 @@ class LocalCacheStore(private val context: Context) {
         private const val FILE_TOMUSS_RSS = "cache_tomuss_rss.xml"
         private const val FILE_TOMUSS_RSS_IDS = "cache_tomuss_rss_ids.txt"
         private const val FILE_MAIL_JSON = "cache_mail.json"
+        private const val FILE_SENT_MAIL_JSON = "cache_mail_sent.json"
         private const val FILE_UI_PREFS = "ui_prefs.json"
         private const val FILE_NOTES_STATE = "notes_state.json"
     }
