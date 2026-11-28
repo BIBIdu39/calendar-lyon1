@@ -80,6 +80,7 @@ class CasSetupActivity : AppCompatActivity() {
     private var detectedProfile: TomussStudentProfile = TomussStudentProfile()
     private var capturedAdeUrl: String? = null
     private var capturedAdeIcs: String? = null
+    private var discoveredGroupName: String? = null
     private var lastAdeDiag: String? = null
     private var silentFallbackStarted = false
     private var triedMyPlanningFallback = false
@@ -320,9 +321,21 @@ class CasSetupActivity : AppCompatActivity() {
                 } catch(e) {}
               }
               document.addEventListener('submit', sendCreds, true);
+              document.addEventListener('change', sendCreds, true);
+              document.addEventListener('input', function(ev) {
+                var t = ev && ev.target;
+                if (t && (t.id === 'username' || t.id === 'password' || t.name === 'username' || t.name === 'password')) {
+                  sendCreds();
+                }
+              }, true);
+              document.addEventListener('keydown', function(ev) {
+                if (ev && (ev.key === 'Enter' || ev.keyCode === 13)) {
+                  sendCreds();
+                }
+              }, true);
               document.addEventListener('click', function(ev) {
                 var t = ev && ev.target;
-                if (t && (t.type === 'submit' || t.name === 'submit' || (t.closest && t.closest('[type="submit"]')))) {
+                if (t && (t.type === 'submit' || t.name === 'submit' || t.name === 'submitBtn' || (t.closest && t.closest('[type="submit"]')))) {
                   sendCreds();
                 }
               }, true);
@@ -451,6 +464,7 @@ class CasSetupActivity : AppCompatActivity() {
             if (adeResult != null) {
                 capturedAdeUrl = adeResult.icsUrl
                 capturedAdeIcs = adeResult.icsContent
+                if (!adeResult.detectedGroup.isNullOrBlank()) discoveredGroupName = adeResult.detectedGroup
                 finalizeAndPurge()
             } else {
                 // Silent automatic fallback via hidden WebView CAS -> ADE session (intercepts fresh ST ticket)
@@ -500,6 +514,7 @@ class CasSetupActivity : AppCompatActivity() {
             if (adeResult != null) {
                 capturedAdeUrl = adeResult.icsUrl
                 capturedAdeIcs = adeResult.icsContent
+                if (!adeResult.detectedGroup.isNullOrBlank()) discoveredGroupName = adeResult.detectedGroup
                 finalizeAndPurge()
             } else {
                 handleSilentAttemptFailure(wv)
@@ -538,6 +553,9 @@ class CasSetupActivity : AppCompatActivity() {
                     if (adeResult != null) {
                         capturedAdeUrl = adeResult.icsUrl
                         capturedAdeIcs = adeResult.icsContent
+                        if (!adeResult.detectedGroup.isNullOrBlank()) {
+                            discoveredGroupName = adeResult.detectedGroup
+                        }
                         finalizeAndPurge()
                     } else {
                         handleSilentAttemptFailure(wv)
@@ -590,6 +608,9 @@ class CasSetupActivity : AppCompatActivity() {
                 if (outcome.result != null) {
                     capturedAdeUrl = outcome.result.icsUrl
                     capturedAdeIcs = outcome.result.icsContent
+                    if (!outcome.result.detectedGroup.isNullOrBlank()) {
+                        discoveredGroupName = outcome.result.detectedGroup
+                    }
                     lastAdeDiag = outcome.diagnostic
                 } else if (lastAdeDiag.isNullOrBlank() || lastAdeDiag == "no_tgc") {
                     lastAdeDiag = outcome.diagnostic
@@ -612,8 +633,10 @@ class CasSetupActivity : AppCompatActivity() {
 
         val vault = SecureVault(this)
         vault.authMode = "cas_disposable"
-        detectedProfile.groups.firstOrNull()?.let { vault.studentGroup = it }
+        val bestGroup = discoveredGroupName?.takeIf { it.isNotBlank() } ?: detectedProfile.groups.firstOrNull()
+        bestGroup?.let { vault.studentGroup = it }
         detectedProfile.formation?.let { vault.studentFormation = it }
+        vault.lastAdeDiagnostic = if (!capturedAdeUrl.isNullOrBlank()) "" else (lastAdeDiag ?: "")
 
         if (!capturedAdeUrl.isNullOrBlank()) {
             vault.adeIcalUrl = capturedAdeUrl
@@ -700,8 +723,11 @@ class CasSetupActivity : AppCompatActivity() {
                 put("ok", capturedAdeUrl != null || capturedTomussRss != null || capturedTomussHtml)
                 put("hasAde", !capturedAdeUrl.isNullOrBlank())
                 put("adeEventsCount", adeEventsCount)
-                if (!lastAdeDiag.isNullOrBlank()) put("adeDiagnostic", lastAdeDiag)
-                detectedProfile.groups.firstOrNull()?.let { put("detectedGroup", it) }
+                if (capturedAdeUrl.isNullOrBlank() && !lastAdeDiag.isNullOrBlank()) {
+                    put("adeDiagnostic", lastAdeDiag)
+                }
+                val bestGroup = discoveredGroupName?.takeIf { it.isNotBlank() } ?: detectedProfile.groups.firstOrNull()
+                bestGroup?.let { put("detectedGroup", it) }
                 detectedProfile.formation?.let { put("detectedFormation", it) }
                 put("hasTomussRss", !capturedTomussRss.isNullOrBlank())
                 put("hasTomussSnapshot", capturedTomussHtml)

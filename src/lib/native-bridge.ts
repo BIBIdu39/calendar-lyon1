@@ -16,6 +16,7 @@ export interface NativeBootstrapState {
   mailUsername: string;
   studentGroup?: string;
   studentFormation?: string;
+  lastAdeDiagnostic?: string;
   adeIcs: string;
   tomussHtml: string;
   tomussRss: string;

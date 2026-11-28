@@ -53,6 +53,7 @@ class LaDouappBridge(
                 put("mailUsername", vault.mailUsername ?: "")
                 put("studentGroup", vault.studentGroup)
                 put("studentFormation", vault.studentFormation)
+                put("lastAdeDiagnostic", vault.lastAdeDiagnostic)
                 put("adeIcs", cache.readAdeIcs())
                 put("tomussHtml", cache.readTomussHtml())
                 put("tomussRss", cache.readTomussRss())
@@ -79,6 +80,7 @@ class LaDouappBridge(
                 put("mailUsername", "")
                 put("studentGroup", "")
                 put("studentFormation", "")
+                put("lastAdeDiagnostic", "")
                 put("adeIcs", "")
                 put("tomussHtml", "")
                 put("tomussRss", "")
@@ -129,6 +131,7 @@ class LaDouappBridge(
                 vault.adeExpiredError = false
                 vault.adeEtag = null
                 vault.adeLastModified = null
+                vault.lastAdeDiagnostic = ""
             }
             if (tomussUrl.isNotBlank()) {
                 vault.tomussRssUrl = tomussUrl

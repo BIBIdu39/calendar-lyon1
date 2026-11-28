@@ -259,6 +259,7 @@ export function createCalendarStore() {
   let error = $state<string | null>(null);
   let adeExpired = $state(false);
   let hasAdeSource = $state(false);
+  let lastAdeDiagnostic = $state('');
   let lastSyncMs = $state(0);
   let appVersion = $state('2.0.0');
   let searchQuery = $state('');
@@ -295,6 +296,7 @@ export function createCalendarStore() {
     appVersion = boot.appVersion || '2.0.0';
     adeExpired = Boolean(boot.adeExpired);
     hasAdeSource = Boolean(boot.hasAdeUrl || boot.adeIcs);
+    lastAdeDiagnostic = boot.lastAdeDiagnostic || '';
     lastSyncMs = Math.max(
       boot.lastSyncAdeMs || 0,
       boot.lastSyncTomussMs || 0,
@@ -570,6 +572,9 @@ export function createCalendarStore() {
     },
     get hasAdeSource() {
       return hasAdeSource;
+    },
+    get lastAdeDiagnostic() {
+      return lastAdeDiagnostic;
     },
     get lastSyncMs() {
       return lastSyncMs;

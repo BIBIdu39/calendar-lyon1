@@ -349,9 +349,9 @@ object AdeGwtExtractor {
                                 val isGroupCol = !isGradeType && (
                                     colType == "group" || colType == "groupe" ||
                                         Regex(
-                                            "^(groupe|group|groupe\\s*td|groupe\\s*tp|sous[-_\\s]?groupe|demi[-_\\s]?groupe|classe|parcours|section|gr|grp|gpe)$",
+                                            "\\b(groupe|group|sous[-_\\s]?groupe|demi[-_\\s]?groupe|classe|parcours|section|gr|grp|gpe)\\b",
                                             RegexOption.IGNORE_CASE
-                                        ).matches(colTitle) ||
+                                        ).containsMatchIn(colTitle) ||
                                         Regex("group|groupe", RegexOption.IGNORE_CASE).containsMatchIn(colId)
                                     )
                                 if (!isGroupCol || cIdx >= line.length()) continue
@@ -381,7 +381,7 @@ object AdeGwtExtractor {
                                     if (token.length !in 2..20) continue
                                     if (Regex("^\\d+(?:[.,]\\d+)?(?:\\s*/\\s*\\d+)?$").matches(token)) continue
                                     if (token.uppercase(Locale.US) in ignoredStatus) continue
-                                    val weight = if (Regex("^G\\d+S\\d+[A-Z]?$", RegexOption.IGNORE_CASE).matches(token)) 2 else 1
+                                    val weight = groupSpecificityRank(token) * 2
                                     groupCounts[token] = (groupCounts[token] ?: 0) + weight
                                 }
                             }
@@ -392,20 +392,19 @@ object AdeGwtExtractor {
                 // Fallback to regex extraction below
             }
             for (g in extractTomussGroupsFromHtml(rawJson)) {
-                val bonus = if (Regex("^G\\d+S\\d+[A-Z]?$", RegexOption.IGNORE_CASE).matches(g)) 4 else 2
+                val bonus = groupSpecificityRank(g) * 3
                 groupCounts[g] = (groupCounts[g] ?: 0) + bonus
             }
         }
 
         for (g in extractTomussGroupsFromHtml(html)) {
-            val bonus = if (Regex("^G\\d+S\\d+[A-Z]?$", RegexOption.IGNORE_CASE).matches(g)) 3 else 1
+            val bonus = groupSpecificityRank(g) * 2
             groupCounts[g] = (groupCounts[g] ?: 0) + bonus
         }
 
         val sortedGroups = groupCounts.entries
             .sortedWith(
-                compareByDescending<Map.Entry<String, Int>> { it.key.matches(Regex("^G\\d+S\\d+[A-Z]$", RegexOption.IGNORE_CASE)) }
-                    .thenByDescending { it.key.matches(Regex("^G\\d+S\\d+$", RegexOption.IGNORE_CASE)) }
+                compareByDescending<Map.Entry<String, Int>> { groupSpecificityRank(it.key) }
                     .thenByDescending { it.value }
                     .thenByDescending { it.key.length }
             )
@@ -482,18 +481,30 @@ object AdeGwtExtractor {
         )
     }
 
+    private fun groupSpecificityRank(rawToken: String): Int {
+        val t = rawToken.trim().uppercase(Locale.US)
+        return when {
+            Regex("^G\\d+S\\d+[A-Z]?$").matches(t) -> 5
+            Regex("^S[1-6][- _]?G\\d+[A-Z]?$").matches(t) -> 4
+            Regex("^(?:RA|AGED|DACS)[1-4]?[A-Z]?$").matches(t) -> 4
+            Regex("^G[1-8][A-Z]$").matches(t) -> 3
+            Regex("^(?:TP[A-Z0-9]{1,3}|TD\\s*\\d+)$").matches(t) -> 2
+            Regex("^BUT\\s*[1-3](?:\\s|$|-)").containsMatchIn(t) -> 1
+            else -> 2
+        }
+    }
+
     /**
      * Regex extractor for student group tokens in Tomuss HTML / display_update payloads.
      */
     fun extractTomussGroupsFromHtml(html: String?): List<String> {
         if (html.isNullOrBlank()) return emptyList()
-        return Regex("\\b(G\\d+S\\d+[A-Z]?|G\\d+[A-Z]|BUT\\s*[1-3][A-Z0-9-]{0,8}|TP[A-Z0-9]{1,3}|TD\\s*\\d+)\\b")
+        return Regex("\\b(G\\d+S\\d+[A-Z]?|S[1-6][- _]?G\\d+[A-Z]?|RA[1-4][A-Z]?|AGED[1-4]?[A-Z]?|DACS[1-4]?[A-Z]?|G[1-8][A-Z]|TP[A-Z0-9]{1,3}|TD\\s*\\d+|BUT\\s*[1-3][A-Z0-9-]{0,8})\\b")
             .findAll(html)
             .map { it.groupValues[1].trim() }
             .distinct()
             .sortedWith(
-                compareByDescending<String> { it.matches(Regex("^G\\d+S\\d+[A-Z]$")) }
-                    .thenByDescending { it.matches(Regex("^G\\d+S\\d+$")) }
+                compareByDescending<String> { groupSpecificityRank(it) }
                     .thenByDescending { it.length }
             )
             .take(8)
@@ -703,13 +714,14 @@ object AdeGwtExtractor {
         val cfg = fetchGwtConfig(client, jar)
         val diagnostics = LinkedHashSet<String>()
         var projectsSeenCount = 0
+        var foldersSeenCount = 0
 
         val candidatePages = listOf(EDT_DIRECT_INDEX_URL, EDT_MYPLANNING_URL)
         for ((idx, targetPage) in candidatePages.withIndex()) {
             try {
                 val overrideUrl = if (idx == 0) directTicketUrl else null
                 val prefetched = if (idx == 0) initialDirectPageRes else null
-                val (discovery, projCount) = tryDiscoverOnPage(
+                val (discovery, projCount, folderCount) = tryDiscoverOnPage(
                     client = client,
                     jar = jar,
                     cfg = cfg,
@@ -722,6 +734,7 @@ object AdeGwtExtractor {
                     diagnostics = diagnostics
                 )
                 if (projCount > projectsSeenCount) projectsSeenCount = projCount
+                if (folderCount > foldersSeenCount) foldersSeenCount = folderCount
                 if (discovery != null) {
                     return AdeDiscoveryOutcome(discovery, "ok:${discovery.source}")
                 }
@@ -794,7 +807,7 @@ object AdeGwtExtractor {
             "gwt_login_fail" in diagnostics && "cas_redirect" !in diagnostics -> "gwt_login_fail"
             "cas_redirect" in diagnostics -> "cas_redirect"
             "gwt_login_fail" in diagnostics -> "gwt_login_fail"
-            else -> "no_match(g=${profile.groups.size},p=$projectsSeenCount)"
+            else -> "no_match(g=${profile.groups.size},p=$projectsSeenCount,f=$foldersSeenCount)"
         }
         return AdeDiscoveryOutcome(null, diag)
     }
@@ -810,19 +823,19 @@ object AdeGwtExtractor {
         hasEdtSession: Boolean,
         profile: TomussStudentProfile,
         diagnostics: MutableSet<String>
-    ): Pair<AdeDiscoveryResult?, Int> {
+    ): Triple<AdeDiscoveryResult?, Int, Int> {
         var pageRes = prefetchedPageRes ?: run {
             val initialEntryUrl = when {
                 !overrideEntryUrl.isNullOrBlank() && DomainPolicy.isAllowedLyon1Url(overrideEntryUrl) -> overrideEntryUrl
                 !hasEdtSession && jar.hasCasSessionCookie() -> buildCasServiceUrl(targetPageUrl)
                 else -> targetPageUrl
             }
-            fetchWithRedirects(client, jar, initialEntryUrl) ?: return Pair(null, 0)
+            fetchWithRedirects(client, jar, initialEntryUrl) ?: return Triple(null, 0, 0)
         }
 
         if (pageRes.finalUrl.contains("cas.univ-lyon1.fr/cas/login")) {
             diagnostics.add("cas_redirect")
-            return Pair(null, 0)
+            return Triple(null, 0, 0)
         }
 
         var ticket = extractTicket(pageRes)
@@ -882,7 +895,7 @@ object AdeGwtExtractor {
 
         if (loginParsed == null) {
             diagnostics.add("gwt_login_fail")
-            return Pair(null, 0)
+            return Triple(null, 0, 0)
         }
 
         val discoveredProjects = extractProjectsFromLoginResponse(loginParsed).toMutableList()
@@ -932,6 +945,7 @@ object AdeGwtExtractor {
         }
         if (orderedProjectIds.isEmpty()) orderedProjectIds.addAll(listOf("1", "0", "2", "3"))
 
+        var totalFoldersSeen = 0
         val triedProjects = orderedProjectIds.take(8)
         for (projectId in triedProjects) {
             callLoadProject(client, jar, cfg, clientIdToken, projectId, finalUrl)
@@ -954,7 +968,7 @@ object AdeGwtExtractor {
                     val icsUrl = buildAdeIcsUrl(resSpec, projectId)
                     val icsContent = fetchIcsWithFallback(client, jar, icsUrl, requireEvents = true)
                     if (icsContent != null) {
-                        return Pair(
+                        return Triple(
                             AdeDiscoveryResult(
                                 icsUrl = icsUrl,
                                 icsContent = icsContent,
@@ -964,7 +978,8 @@ object AdeGwtExtractor {
                                 detectedGroup = profile.groups.firstOrNull(),
                                 detectedFormation = profile.formation
                             ),
-                            discoveredProjects.size
+                            discoveredProjects.size,
+                            totalFoldersSeen
                         )
                     } else {
                         diagnostics.add("no_events")
@@ -983,24 +998,10 @@ object AdeGwtExtractor {
                 profile = profile,
                 diagnostics = diagnostics
             )
-            if (savedResult != null) return Pair(savedResult, discoveredProjects.size)
+            if (savedResult != null) return Triple(savedResult, discoveredProjects.size, totalFoldersSeen)
 
-            // Strategy C: Search student's Tomuss groups & verify ICS content against student's UEs & teachers
-            if (profile.groups.isNotEmpty()) {
-                val groupResult = searchGroupScheduleInProject(
-                    client = client,
-                    jar = jar,
-                    cfg = cfg,
-                    clientIdToken = clientIdToken,
-                    projectId = projectId,
-                    referer = finalUrl,
-                    profile = profile
-                )
-                if (groupResult != null) return Pair(groupResult, discoveredProjects.size)
-            }
-
-            // Strategy D: Walk the ADE Trainees/Students folder tree via method4getChildren
-            val treeResult = walkTreeForStudentGroup(
+            // Strategy C: Search student's Tomuss groups/formation & collect matching ADE folders
+            val (searchResult, searchScore, seedFolders) = searchGroupScheduleInProject(
                 client = client,
                 jar = jar,
                 cfg = cfg,
@@ -1009,10 +1010,28 @@ object AdeGwtExtractor {
                 referer = finalUrl,
                 profile = profile
             )
-            if (treeResult != null) return Pair(treeResult, discoveredProjects.size)
+            totalFoldersSeen += seedFolders.size
+            if (searchResult != null && searchScore >= 70) {
+                return Triple(searchResult, discoveredProjects.size, totalFoldersSeen)
+            }
+
+            // Strategy D: Walk the ADE Trainees/Students folder tree seeded by search folders
+            val (treeResult, treeFoldersCount) = walkTreeForStudentGroup(
+                client = client,
+                jar = jar,
+                cfg = cfg,
+                clientIdToken = clientIdToken,
+                projectId = projectId,
+                referer = finalUrl,
+                profile = profile,
+                seedFolders = seedFolders
+            )
+            totalFoldersSeen += treeFoldersCount
+            if (treeResult != null) return Triple(treeResult, discoveredProjects.size, totalFoldersSeen)
+            if (searchResult != null) return Triple(searchResult, discoveredProjects.size, totalFoldersSeen)
         }
 
-        return Pair(null, discoveredProjects.size)
+        return Triple(null, discoveredProjects.size, totalFoldersSeen)
     }
 
     private fun getLastProjectId(
@@ -1194,9 +1213,9 @@ object AdeGwtExtractor {
         return bestResult
     }
 
-    private fun buildExpandedGroupQueries(groups: List<String>): List<String> {
+    private fun buildExpandedGroupQueries(profile: TomussStudentProfile): List<String> {
         val queries = LinkedHashSet<String>()
-        for (raw in groups.take(5)) {
+        for (raw in profile.groups.take(5)) {
             val g = raw.trim()
             if (g.isEmpty()) continue
             queries.add(g)
@@ -1206,8 +1225,111 @@ object AdeGwtExtractor {
                 queries.add(m.groupValues[1])
                 queries.add("${m.groupValues[1].replace("S", " S")} ${m.groupValues[2]}")
             }
+            val rev = Regex("^S([1-6])[- _]?G(\\d+)([A-Z]?)$", RegexOption.IGNORE_CASE).find(g)
+            if (rev != null) {
+                queries.add("G${rev.groupValues[2]}S${rev.groupValues[1]}${rev.groupValues[3]}")
+            }
         }
-        return queries.take(8)
+
+        val hasOnlyGenericGroup = profile.groups.isEmpty() ||
+            profile.groups.all { Regex("^BUT\\s*[1-3](?:\\s|$|-)", RegexOption.IGNORE_CASE).containsMatchIn(it.trim()) }
+        if (hasOnlyGenericGroup) {
+            val sem = profile.semesterHint?.uppercase(Locale.US)
+            val butDigit = when (sem) {
+                "S1", "S2" -> "1"
+                "S3", "S4" -> "2"
+                "S5", "S6" -> "3"
+                else -> Regex("BUT\\s*([1-3])", RegexOption.IGNORE_CASE)
+                    .find(profile.groups.joinToString(" "))
+                    ?.groupValues?.get(1)
+            }
+            if (butDigit != null) {
+                queries.add("BUT $butDigit")
+                queries.add("BUT$butDigit")
+            }
+            if (profile.departmentKeywords.any { it.equals("INFO", ignoreCase = true) }) {
+                queries.add("Informatique")
+            }
+            if (sem != null) {
+                queries.add("G1$sem")
+                queries.add("G2$sem")
+                queries.add(sem)
+                if ((sem == "S3" || sem == "S4") &&
+                    profile.departmentKeywords.any { it.equals("INFO", ignoreCase = true) }
+                ) {
+                    queries.add("RA1")
+                    queries.add("AGED")
+                    queries.add("DACS")
+                }
+            }
+        }
+        return queries.take(10)
+    }
+
+    private fun extractTraineeFoldersFromSearch(
+        parsed: GwtParsed,
+        query: String,
+        profile: TomussStudentProfile
+    ): List<AdeTreeNode> {
+        val folderScores = LinkedHashMap<Int, Pair<AdeTreeNode, Int>>()
+        val qNorm = normalizeAsciiUpper(query)
+        val normKeywords = profile.departmentKeywords.map { normalizeAsciiUpper(it) }
+        val normSem = profile.semesterHint?.let { normalizeAsciiUpper(it) }
+
+        fun walkFolders(node: AdeFolder, rootBucket: Int, ancestors: List<String>) {
+            val bucket = when (node.id) {
+                -1, -2, -3 -> node.id
+                else -> rootBucket
+            }
+            if (bucket == -2 || bucket == -3) return
+
+            val nextAncestors = if (node.name.isNotBlank()) ancestors + node.name else ancestors
+            val nodeId = node.id
+            if (nodeId != null && nodeId > 100) {
+                val fullNorm = normalizeAsciiUpper("${nextAncestors.joinToString(" ")} ${node.category}")
+                if (!Regex("INSTRUCTOR|CLASSROOM|ENSEIGNANT|SALLE").containsMatchIn(fullNorm)) {
+                    var score = if (bucket == -1) 90 else 40
+                    if (qNorm.length >= 2 && fullNorm.contains(qNorm)) score += 60
+                    for (kw in normKeywords) {
+                        if (kw.length >= 2 && fullNorm.contains(kw)) score += 45
+                    }
+                    if (!normSem.isNullOrBlank() && fullNorm.contains(normSem)) score += 35
+                    if (Regex("\\b(DOUA|VILLEURBANNE|IUT|INFO|INFORMATIQUE|BUT2|BUT 2|2EME|TRONC)\\b").containsMatchIn(fullNorm)) {
+                        score += 25
+                    }
+                    val prev = folderScores[nodeId]
+                    if (prev == null || score > prev.second) {
+                        folderScores[nodeId] = Pair(
+                            AdeTreeNode(
+                                id = nodeId,
+                                isFolder = true,
+                                j = -1,
+                                f = -1,
+                                r = -1,
+                                g = -1,
+                                p = 0,
+                                o = false,
+                                category = node.category,
+                                name = node.name
+                            ),
+                            score
+                        )
+                    }
+                }
+            }
+            for (sub in node.subfolders) {
+                walkFolders(sub, bucket, nextAncestors)
+            }
+        }
+
+        for (raw in parsed.stringTable) {
+            if (!raw.startsWith("{")) continue
+            val folder = parseAdeSearchResultFolder(raw)
+            if (folder != null) {
+                walkFolders(folder, 0, emptyList())
+            }
+        }
+        return folderScores.values.sortedByDescending { it.second }.map { it.first }
     }
 
     private fun searchGroupScheduleInProject(
@@ -1218,10 +1340,11 @@ object AdeGwtExtractor {
         projectId: String,
         referer: String,
         profile: TomussStudentProfile
-    ): AdeDiscoveryResult? {
-        val searchQueries = buildExpandedGroupQueries(profile.groups)
+    ): Triple<AdeDiscoveryResult?, Int, List<AdeTreeNode>> {
+        val searchQueries = buildExpandedGroupQueries(profile)
         var bestResult: AdeDiscoveryResult? = null
         var bestMatchScore = Int.MIN_VALUE
+        val seedFolderMap = LinkedHashMap<Int, AdeTreeNode>()
 
         for (groupQuery in searchQueries) {
             val searchStr = buildAdeSearchString(groupQuery)
@@ -1241,8 +1364,12 @@ object AdeGwtExtractor {
 
             val raw = callGwtRpc(client, jar, cfg, "DirectPlanningServiceProxy", payload, referer) ?: continue
             val parsed = parseGwtResponse(raw) ?: continue
-            val candidates = extractTraineeCandidatesFromSearch(parsed, groupQuery, profile)
+            for (fNode in extractTraineeFoldersFromSearch(parsed, groupQuery, profile)) {
+                val fid = fNode.id ?: continue
+                if (!seedFolderMap.containsKey(fid)) seedFolderMap[fid] = fNode
+            }
 
+            val candidates = extractTraineeCandidatesFromSearch(parsed, groupQuery, profile)
             for (cand in candidates.take(20)) {
                 val icsUrl = buildAdeIcsUrl(cand.id, projectId)
                 val ics = fetchIcsWithFallback(client, jar, icsUrl, requireEvents = true) ?: continue
@@ -1255,15 +1382,17 @@ object AdeGwtExtractor {
                         projectId = projectId,
                         resourceId = cand.id,
                         source = "group_search",
-                        detectedGroup = profile.groups.firstOrNull() ?: groupQuery,
+                        detectedGroup = cand.name.takeIf { it.isNotBlank() } ?: profile.groups.firstOrNull() ?: groupQuery,
                         detectedFormation = profile.formation
                     )
                 }
                 // Strong match (UE codes / teachers / group confirmed in ICS)
-                if (matchScore >= 70) return bestResult
+                if (matchScore >= 70) {
+                    return Triple(bestResult, bestMatchScore, seedFolderMap.values.toList())
+                }
             }
         }
-        return bestResult
+        return Triple(bestResult, bestMatchScore, seedFolderMap.values.toList())
     }
 
     private fun scoreIcsMatch(
@@ -1515,8 +1644,16 @@ object AdeGwtExtractor {
         clientIdToken: String,
         projectId: String,
         referer: String,
-        profile: TomussStudentProfile
-    ): AdeDiscoveryResult? {
+        profile: TomussStudentProfile,
+        seedFolders: List<AdeTreeNode> = emptyList()
+    ): Pair<AdeDiscoveryResult?, Int> {
+        data class QueueEntry(val node: AdeTreeNode, val depth: Int, val prio: Int, val parentBonus: Int = 0)
+
+        val queue = ArrayList<QueueEntry>()
+        for ((idx, seed) in seedFolders.take(8).withIndex()) {
+            queue.add(QueueEntry(seed, 1, 180 - idx * 5, 80))
+        }
+
         val rootRes = callGetTreeChildren(
             client = client,
             jar = jar,
@@ -1524,36 +1661,36 @@ object AdeGwtExtractor {
             clientIdToken = clientIdToken,
             node = AdeTreeNode(id = -100, isFolder = true, j = -1),
             referer = referer
-        ) ?: return null
-        if (rootRes.children.isEmpty()) return null
-
-        val traineeRoots = rootRes.children.filter { c ->
-            val cat = normalizeAsciiUpper(c.category)
-            val nm = normalizeAsciiUpper(c.name)
-            c.id == -1 ||
-                cat.contains("TRAINEE") || cat.contains("ETUDIANT") ||
-                Regex("TRAINEE|ETUDIANT|GROUPE|PROMOTION|FORMATION").containsMatchIn(nm)
-        }.ifEmpty {
-            rootRes.children.filter { c ->
+        )
+        if (rootRes != null && rootRes.children.isNotEmpty()) {
+            val traineeRoots = rootRes.children.filter { c ->
                 val cat = normalizeAsciiUpper(c.category)
-                c.isFolder && !cat.contains("INSTRUCTOR") && !cat.contains("CLASSROOM") && c.id != -2 && c.id != -3
+                val nm = normalizeAsciiUpper(c.name)
+                c.id == -1 ||
+                    cat.contains("TRAINEE") || cat.contains("ETUDIANT") ||
+                    Regex("TRAINEE|ETUDIANT|GROUPE|PROMOTION|FORMATION").containsMatchIn(nm)
+            }.ifEmpty {
+                rootRes.children.filter { c ->
+                    val cat = normalizeAsciiUpper(c.category)
+                    c.isFolder && !cat.contains("INSTRUCTOR") && !cat.contains("CLASSROOM") && c.id != -2 && c.id != -3
+                }
+            }
+            for (rootNode in traineeRoots) {
+                queue.add(QueueEntry(rootNode, 0, if (rootNode.id == -1) 140 else 90, 0))
             }
         }
-        if (traineeRoots.isEmpty()) return null
+        if (queue.isEmpty()) return Pair(null, 0)
 
-        data class QueueEntry(val node: AdeTreeNode, val depth: Int, val prio: Int)
-
-        val queue = ArrayList<QueueEntry>()
-        for (rootNode in traineeRoots) {
-            queue.add(QueueEntry(rootNode, 0, if (rootNode.id == -1) 120 else 80))
-        }
         val visited = HashSet<Int>()
         val candidates = ArrayList<ResourceCandidate>()
         var requests = 0
-        val maxRequests = 15
-        val deadline = System.currentTimeMillis() + 4500L
+        var openedFolders = 0
+        val maxRequests = 35
+        val deadline = System.currentTimeMillis() + 10_000L
 
         val normGroups = profile.groups.map { normalizeAsciiUpper(it) }
+        val hasOnlyGenericGroup = normGroups.isEmpty() ||
+            normGroups.all { Regex("^BUT\\s*[1-3](?:\\s|$|-)").containsMatchIn(it.trim()) }
         val normKeywords = profile.departmentKeywords.map { normalizeAsciiUpper(it) }
         val normSem = profile.semesterHint?.let { normalizeAsciiUpper(it) }
 
@@ -1565,12 +1702,13 @@ object AdeGwtExtractor {
             requests++
 
             val childrenRes = callGetTreeChildren(client, jar, cfg, clientIdToken, current.node, referer) ?: continue
+            openedFolders++
             for (child in childrenRes.children) {
                 val cid = child.id ?: continue
                 val childNorm = normalizeAsciiUpper("${child.name} ${child.category}")
                 if (!child.isFolder) {
                     if (cid <= 100) continue
-                    var leafScore = 50
+                    var leafScore = 50 + (current.parentBonus / 2)
                     for ((idx, gNorm) in normGroups.withIndex()) {
                         if (gNorm.isBlank()) continue
                         if (childNorm == gNorm) leafScore += 180 - idx * 10
@@ -1581,20 +1719,25 @@ object AdeGwtExtractor {
                         if (kw.length >= 2 && childNorm.contains(kw)) leafScore += 25
                     }
                     if (!normSem.isNullOrBlank() && childNorm.contains(normSem)) leafScore += 25
-                    if (normGroups.isEmpty() || leafScore > 50) {
+                    if (hasOnlyGenericGroup || leafScore > 55) {
                         candidates.add(ResourceCandidate(cid.toString(), child.name, leafScore))
                     }
-                } else if (current.depth < 3) {
-                    var folderPrio = 10 - current.depth * 3
+                } else if (current.depth < 6) {
+                    if (Regex("INSTRUCTOR|CLASSROOM|ENSEIGNANT|SALLE").containsMatchIn(childNorm) || cid == -2 || cid == -3) {
+                        continue
+                    }
+                    var folderPrio = 10 - current.depth * 2
                     for (kw in normKeywords) {
                         if (kw.length >= 2 && childNorm.contains(kw)) folderPrio += 45
                     }
-                    if (!normSem.isNullOrBlank() && childNorm.contains(normSem)) folderPrio += 35
+                    if (!normSem.isNullOrBlank() && childNorm.contains(normSem)) folderPrio += 40
                     for (gNorm in normGroups) {
-                        if (gNorm.length >= 2 && childNorm.contains(gNorm)) folderPrio += 60
+                        if (gNorm.length >= 2 && childNorm.contains(gNorm)) folderPrio += 55
                     }
-                    if (Regex("\\b(IUT|INFO|LICENCE|BUT)\\b").containsMatchIn(childNorm)) folderPrio += 20
-                    queue.add(QueueEntry(child, current.depth + 1, folderPrio))
+                    if (Regex("\\b(DOUA|VILLEURBANNE|IUT|INFO|INFORMATIQUE|LICENCE|BUT|BUT1|BUT 1|BUT2|BUT 2|BUT3|BUT 3|RA|AGED|DACS|2EME|TRONC)\\b").containsMatchIn(childNorm)) {
+                        folderPrio += 30
+                    }
+                    queue.add(QueueEntry(child, current.depth + 1, folderPrio, maxOf(current.parentBonus, folderPrio)))
                 }
             }
             if (candidates.any { it.score >= 220 }) break
@@ -1603,7 +1746,7 @@ object AdeGwtExtractor {
         val sortedCands = candidates.distinctBy { it.id }.sortedByDescending { it.score }
         var bestResult: AdeDiscoveryResult? = null
         var bestScore = Int.MIN_VALUE
-        for (cand in sortedCands.take(10)) {
+        for (cand in sortedCands.take(16)) {
             val icsUrl = buildAdeIcsUrl(cand.id, projectId)
             val ics = fetchIcsWithFallback(client, jar, icsUrl, requireEvents = true) ?: continue
             val score = scoreIcsMatch(ics, cand, profile, profile.groups.firstOrNull() ?: "")
@@ -1615,13 +1758,13 @@ object AdeGwtExtractor {
                     projectId = projectId,
                     resourceId = cand.id,
                     source = "tree",
-                    detectedGroup = profile.groups.firstOrNull(),
+                    detectedGroup = cand.name.takeIf { it.isNotBlank() } ?: profile.groups.firstOrNull(),
                     detectedFormation = profile.formation
                 )
             }
-            if (score >= 70) return bestResult
+            if (score >= 70) return Pair(bestResult, openedFolders)
         }
-        return bestResult
+        return Pair(bestResult, openedFolders)
     }
 
     private fun readSearchLeaf(cur: AdeCursor): AdeLeaf {

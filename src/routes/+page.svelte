@@ -672,6 +672,11 @@
               <p class="text-xs text-text-muted leading-relaxed">
                 Connecte ton compte CAS Lyon 1 ou colle ton lien iCal ADE pour afficher tes cours.
               </p>
+              {#if !calendarStore.hasAdeSource && calendarStore.lastAdeDiagnostic}
+                <p class="text-[10px] font-mono text-amber-500">
+                  Diagnostic ADE : {calendarStore.lastAdeDiagnostic}
+                </p>
+              {/if}
               <button
                 type="button"
                 onclick={() => (showLoginModal = true)}
@@ -899,6 +904,11 @@
               <p class="text-xs text-text-muted leading-relaxed">
                 Configure ton agenda via CAS ou en collant ton lien iCal ADE.
               </p>
+              {#if !calendarStore.hasAdeSource && calendarStore.lastAdeDiagnostic}
+                <p class="text-[10px] font-mono text-amber-500">
+                  Diagnostic ADE : {calendarStore.lastAdeDiagnostic}
+                </p>
+              {/if}
               <button
                 type="button"
                 onclick={() => (showLoginModal = true)}
@@ -995,6 +1005,12 @@
                 {calendarStore.hasAdeSource ? `Actif · ${calendarStore.events.length} cours` : 'Non configuré'}
               </span>
             </div>
+            {#if !calendarStore.hasAdeSource && calendarStore.lastAdeDiagnostic}
+              <div class="flex items-center justify-between gap-2 text-[10px]">
+                <span class="text-text-muted">Diagnostic ADE</span>
+                <span class="font-mono text-amber-500">{calendarStore.lastAdeDiagnostic}</span>
+              </div>
+            {/if}
             <div class="flex items-center justify-between">
               <span class="text-text-muted">Notes Tomuss</span>
               <span class="font-bold {notesStore.hasTomussSource ? 'text-emerald-500' : 'text-text-faint'}">
