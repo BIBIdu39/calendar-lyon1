@@ -148,14 +148,17 @@ object AdeGwtExtractor {
                 } else {
                     path
                 }
-                val cookie = Cookie.Builder()
-                    .domain(domain)
-                    .path(resolvedPath)
-                    .name(name)
-                    .value(value)
-                    .secure()
-                    .build()
-                setCookie(cookie)
+                try {
+                    val cookie = Cookie.Builder()
+                        .hostOnlyDomain(domain)
+                        .path(resolvedPath)
+                        .name(name)
+                        .value(value)
+                        .secure()
+                        .build()
+                    setCookie(cookie)
+                } catch (_: Exception) {
+                }
             }
         }
 
@@ -511,6 +514,24 @@ object AdeGwtExtractor {
             .toList()
     }
 
+    private fun buildAdeHttpClient(jar: EphemeralCookieJar, userAgent: String?): OkHttpClient {
+        val effectiveUa = userAgent?.takeIf { it.isNotBlank() } ?: DomainPolicy.USER_AGENT
+        return OkHttpClient.Builder()
+            .cookieJar(jar)
+            .addInterceptor { chain ->
+                val req = chain.request().newBuilder()
+                    .header("User-Agent", effectiveUa)
+                    .header("Accept-Language", "fr-FR,fr;q=0.9,en;q=0.8")
+                    .build()
+                chain.proceed(req)
+            }
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(20, TimeUnit.SECONDS)
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .build()
+    }
+
     fun discoverStudentCalendar(
         edtDirectCookieHeader: String?,
         edtRootCookieHeader: String?,
@@ -539,7 +560,8 @@ object AdeGwtExtractor {
         currentPageHtml: String?,
         hintGroups: List<String> = emptyList(),
         studentProfile: TomussStudentProfile? = null,
-        directTicketUrl: String? = null
+        directTicketUrl: String? = null,
+        userAgent: String? = null
     ): AdeDiscoveryOutcome {
         val profile = studentProfile ?: TomussStudentProfile(groups = hintGroups)
         val jar = EphemeralCookieJar().apply {
@@ -553,13 +575,7 @@ object AdeGwtExtractor {
             !edtRootCookieHeader.isNullOrBlank() ||
             !directTicketUrl.isNullOrBlank()
 
-        val client = OkHttpClient.Builder()
-            .cookieJar(jar)
-            .connectTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(20, TimeUnit.SECONDS)
-            .followRedirects(false)
-            .followSslRedirects(false)
-            .build()
+        val client = buildAdeHttpClient(jar, userAgent)
 
         return runDiscoveryPipeline(
             client = client,
@@ -582,7 +598,8 @@ object AdeGwtExtractor {
     fun discoverWithDirectCasLogin(
         username: String,
         password: String,
-        studentProfile: TomussStudentProfile? = null
+        studentProfile: TomussStudentProfile? = null,
+        userAgent: String? = null
     ): AdeDiscoveryOutcome {
         val cleanUser = username.trim()
         if (cleanUser.isEmpty() || password.isEmpty()) {
@@ -591,13 +608,7 @@ object AdeGwtExtractor {
 
         val profile = studentProfile ?: TomussStudentProfile()
         val jar = EphemeralCookieJar()
-        val client = OkHttpClient.Builder()
-            .cookieJar(jar)
-            .connectTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(20, TimeUnit.SECONDS)
-            .followRedirects(false)
-            .followSslRedirects(false)
-            .build()
+        val client = buildAdeHttpClient(jar, userAgent)
 
         val loginServiceUrl = buildCasServiceUrl(EDT_DIRECT_INDEX_URL)
         val initPage = fetchWithRedirects(client, jar, loginServiceUrl)
@@ -802,11 +813,12 @@ object AdeGwtExtractor {
         }
 
         val diag = when {
+            "gwt_login_ok" in diagnostics ->
+                if ("no_events" in diagnostics) "no_events" else "no_match(g=${profile.groups.size},p=$projectsSeenCount,f=$foldersSeenCount)"
             !hasAnySessionCookie -> "no_tgc"
-            "no_events" in diagnostics -> "no_events"
-            "gwt_login_fail" in diagnostics && "cas_redirect" !in diagnostics -> "gwt_login_fail"
-            "cas_redirect" in diagnostics -> "cas_redirect"
             "gwt_login_fail" in diagnostics -> "gwt_login_fail"
+            "cas_redirect" in diagnostics -> "cas_redirect"
+            "no_events" in diagnostics -> "no_events"
             else -> "no_match(g=${profile.groups.size},p=$projectsSeenCount,f=$foldersSeenCount)"
         }
         return AdeDiscoveryOutcome(null, diag)
@@ -897,6 +909,7 @@ object AdeGwtExtractor {
             diagnostics.add("gwt_login_fail")
             return Triple(null, 0, 0)
         }
+        diagnostics.add("gwt_login_ok")
 
         val discoveredProjects = extractProjectsFromLoginResponse(loginParsed).toMutableList()
         val projListPayload = listOf(
@@ -2145,7 +2158,6 @@ object AdeGwtExtractor {
         return try {
             val req = Request.Builder()
                 .url(EDT_GWT_BASE + proxyName)
-                .header("User-Agent", DomainPolicy.USER_AGENT)
                 .header("Content-Type", "text/x-gwt-rpc; charset=UTF-8")
                 .header("X-GWT-Permutation", cfg.permutation)
                 .header("X-GWT-Module-Base", EDT_GWT_BASE)
@@ -2187,7 +2199,6 @@ object AdeGwtExtractor {
 
             val reqBuilder = Request.Builder()
                 .url(currentUrl)
-                .header("User-Agent", DomainPolicy.USER_AGENT)
                 .header("Accept", acceptHeader)
 
             for ((hk, hv) in currentHeaders) {

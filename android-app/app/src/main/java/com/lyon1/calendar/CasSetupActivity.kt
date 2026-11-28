@@ -81,10 +81,13 @@ class CasSetupActivity : AppCompatActivity() {
     private var capturedAdeUrl: String? = null
     private var capturedAdeIcs: String? = null
     private var discoveredGroupName: String? = null
+    private var webViewUserAgent: String? = null
     private var lastAdeDiag: String? = null
+    private val adeDiagSteps = mutableListOf<String>()
     private var silentFallbackStarted = false
     private var triedMyPlanningFallback = false
     private var ticketIntercepted = false
+    private var directCasFallbackStarted = false
     private var isFinishingSetup = false
     private var silentTimeoutRunnable: Runnable? = null
 
@@ -208,6 +211,7 @@ class CasSetupActivity : AppCompatActivity() {
             @Suppress("DEPRECATION")
             savePassword = false
         }
+        webViewUserAgent = wv.settings.userAgentString
 
         if (enableMailSetup) {
             wv.addJavascriptInterface(CasMailConsentBridge(), "LaDouappCasMail")
@@ -275,11 +279,21 @@ class CasSetupActivity : AppCompatActivity() {
     private fun handlePageFinished(wv: WebView, url: String) {
         val host = android.net.Uri.parse(url).host?.lowercase() ?: return
         if (host.contains("cas.univ-lyon1.fr")) {
-            if (stage == Stage.TOMUSS) {
-                statusLabel.text = "Connecte-toi sur le portail CAS Lyon 1…"
-                if (enableMailSetup) {
-                    attachMailConsentSubmitHook(wv)
+            when (stage) {
+                Stage.TOMUSS -> {
+                    statusLabel.text = "Connecte-toi sur le portail CAS Lyon 1…"
+                    if (enableMailSetup) {
+                        attachMailConsentSubmitHook(wv)
+                    }
                 }
+                Stage.ADE_SILENT_WEBVIEW -> {
+                    if (!silentFallbackStarted) {
+                        silentFallbackStarted = true
+                        recordAdeDiag("B", "wv_cas")
+                        tryDirectCasFallbackAndFinish()
+                    }
+                }
+                else -> Unit
             }
             return
         }
@@ -437,6 +451,14 @@ class CasSetupActivity : AppCompatActivity() {
         }
     }
 
+    private fun recordAdeDiag(step: String, code: String) {
+        val entry = "$step:$code"
+        if (adeDiagSteps.lastOrNull() != entry) {
+            adeDiagSteps.add(entry)
+        }
+        lastAdeDiag = adeDiagSteps.joinToString("|")
+    }
+
     private fun runNativeAdeDiscovery(wv: WebView) {
         val cm = CookieManager.getInstance()
         cm.flush()
@@ -453,20 +475,22 @@ class CasSetupActivity : AppCompatActivity() {
                     currentPageUrl = null,
                     currentPageHtml = null,
                     hintGroups = detectedProfile.groups,
-                    studentProfile = detectedProfile
+                    studentProfile = detectedProfile,
+                    userAgent = webViewUserAgent
                 )
             }
 
             if (isFinishingSetup) return@launch
 
-            lastAdeDiag = outcome.diagnostic
             val adeResult = outcome.result
             if (adeResult != null) {
                 capturedAdeUrl = adeResult.icsUrl
                 capturedAdeIcs = adeResult.icsContent
                 if (!adeResult.detectedGroup.isNullOrBlank()) discoveredGroupName = adeResult.detectedGroup
+                lastAdeDiag = outcome.diagnostic
                 finalizeAndPurge()
             } else {
+                recordAdeDiag("A", outcome.diagnostic)
                 // Silent automatic fallback via hidden WebView CAS -> ADE session (intercepts fresh ST ticket)
                 stage = Stage.ADE_SILENT_WEBVIEW
                 silentFallbackStarted = false
@@ -476,6 +500,7 @@ class CasSetupActivity : AppCompatActivity() {
 
                 val timeoutTask = Runnable {
                     if (!isFinishingSetup && stage == Stage.ADE_SILENT_WEBVIEW) {
+                        recordAdeDiag("B", "timeout")
                         tryDirectCasFallbackAndFinish()
                     }
                 }
@@ -504,19 +529,21 @@ class CasSetupActivity : AppCompatActivity() {
                     currentPageHtml = null,
                     hintGroups = detectedProfile.groups,
                     studentProfile = detectedProfile,
-                    directTicketUrl = interceptedUrl
+                    directTicketUrl = interceptedUrl,
+                    userAgent = webViewUserAgent
                 )
             }
 
             if (isFinishingSetup) return@launch
-            lastAdeDiag = outcome.diagnostic
             val adeResult = outcome.result
             if (adeResult != null) {
                 capturedAdeUrl = adeResult.icsUrl
                 capturedAdeIcs = adeResult.icsContent
                 if (!adeResult.detectedGroup.isNullOrBlank()) discoveredGroupName = adeResult.detectedGroup
+                lastAdeDiag = outcome.diagnostic
                 finalizeAndPurge()
             } else {
+                recordAdeDiag("Bt", outcome.diagnostic)
                 handleSilentAttemptFailure(wv)
             }
         }
@@ -543,12 +570,12 @@ class CasSetupActivity : AppCompatActivity() {
                         currentPageUrl = currentUrl,
                         currentPageHtml = html,
                         hintGroups = detectedProfile.groups,
-                        studentProfile = detectedProfile
+                        studentProfile = detectedProfile,
+                        userAgent = webViewUserAgent
                     )
                 }
 
                 if (!isFinishingSetup) {
-                    lastAdeDiag = outcome.diagnostic
                     val adeResult = outcome.result
                     if (adeResult != null) {
                         capturedAdeUrl = adeResult.icsUrl
@@ -556,8 +583,10 @@ class CasSetupActivity : AppCompatActivity() {
                         if (!adeResult.detectedGroup.isNullOrBlank()) {
                             discoveredGroupName = adeResult.detectedGroup
                         }
+                        lastAdeDiag = outcome.diagnostic
                         finalizeAndPurge()
                     } else {
+                        recordAdeDiag("Bw", outcome.diagnostic)
                         handleSilentAttemptFailure(wv)
                     }
                 }
@@ -574,6 +603,7 @@ class CasSetupActivity : AppCompatActivity() {
             loadingDetail.text = "Recherche de ton planning sur l’espace étudiant ADE…"
             val timeoutTask = Runnable {
                 if (!isFinishingSetup && stage == Stage.ADE_SILENT_WEBVIEW) {
+                    recordAdeDiag("C", "timeout")
                     tryDirectCasFallbackAndFinish()
                 }
             }
@@ -586,22 +616,25 @@ class CasSetupActivity : AppCompatActivity() {
     }
 
     private fun tryDirectCasFallbackAndFinish() {
-        if (isFinishingSetup) return
+        if (isFinishingSetup || directCasFallbackStarted) return
+        directCasFallbackStarted = true
+        cancelSilentTimeout()
         val user = pendingMailUser
         val pass = pendingMailPass
         if (user.isNullOrBlank() || pass.isNullOrBlank()) {
+            recordAdeDiag("D", "no_creds")
             finalizeAndPurge()
             return
         }
 
-        cancelSilentTimeout()
         loadingDetail.text = "Connexion directe sécurisée à l’espace ADE Lyon 1…"
         scope.launch {
             val outcome = withContext(Dispatchers.IO) {
                 AdeGwtExtractor.discoverWithDirectCasLogin(
                     username = user,
                     password = pass,
-                    studentProfile = detectedProfile
+                    studentProfile = detectedProfile,
+                    userAgent = webViewUserAgent
                 )
             }
             if (!isFinishingSetup) {
@@ -612,8 +645,8 @@ class CasSetupActivity : AppCompatActivity() {
                         discoveredGroupName = outcome.result.detectedGroup
                     }
                     lastAdeDiag = outcome.diagnostic
-                } else if (lastAdeDiag.isNullOrBlank() || lastAdeDiag == "no_tgc") {
-                    lastAdeDiag = outcome.diagnostic
+                } else {
+                    recordAdeDiag("D", outcome.diagnostic)
                 }
                 finalizeAndPurge()
             }
