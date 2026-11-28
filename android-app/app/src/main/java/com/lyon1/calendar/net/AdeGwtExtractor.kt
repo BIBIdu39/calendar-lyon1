@@ -969,6 +969,7 @@ object AdeGwtExtractor {
         }
         if (tomussHtml == null) {
             val retryTomuss = fetchWithRedirects(client, jar, TOMUSS_UNSAFE_URL)
+                ?: fetchWithRedirects(client, jar, "https://tomuss.univ-lyon1.fr/")
             if (retryTomuss != null &&
                 !retryTomuss.finalUrl.contains("cas.univ-lyon1.fr", ignoreCase = true) &&
                 retryTomuss.body.contains("display_update", ignoreCase = true)
@@ -1072,6 +1073,30 @@ object AdeGwtExtractor {
         return list
     }
 
+    private fun isProfileExplicitlyOtherGroupOrPromo(profile: TomussStudentProfile): Boolean {
+        val sem = profile.semesterHint?.uppercase(Locale.US)
+        if (sem != null && sem != "S1") return true
+        val formationNorm = normalizeAsciiUpper(profile.formation ?: "")
+        if (formationNorm.isNotBlank() &&
+            !formationNorm.contains("INFO") &&
+            !formationNorm.contains("IUT LYON 1 (S1)")
+        ) {
+            return true
+        }
+        val specificGroups = profile.structuredGroups
+            .map { normalizeAsciiUpper(it.trim()) }
+            .filter { it.isNotEmpty() && !Regex("^BUT\\s*1(?:\\s|$|-)").containsMatchIn(it) }
+        if (specificGroups.isNotEmpty()) {
+            val hasG1S1B = specificGroups.any { it == "G1S1B" || it == "1B" || it == "G1B" }
+            if (hasG1S1B) return false
+            // Explicitly detected another specific group (e.g. G2S1A, G3S1B, RA1...)
+            if (specificGroups.any { isSpecificGroupToken(it) && it !in KNOWN_VERIFIED_GROUPS }) {
+                return true
+            }
+        }
+        return false
+    }
+
     private fun tryKnownVerifiedOrDefaultGroup(
         client: OkHttpClient,
         jar: EphemeralCookieJar,
@@ -1099,9 +1124,12 @@ object AdeGwtExtractor {
             )
         }
 
-        if (!allowDefaultFallback) return null
+        // Exact behavior of the previous working Calendar app (d8897af: WORKING_LYON1_URL = 47168,12102):
+        // Unless Tomuss explicitly proves a DIFFERENT group/semester/department, load 47168,12102 directly
+        // instead of running ADE heuristic search (which can match unrelated resources like L1 33528!).
+        val useLegacyWorkingUrl = allowDefaultFallback || !isProfileExplicitlyOtherGroupOrPromo(profile)
+        if (!useLegacyWorkingUrl) return null
 
-        // Exact fallback from previous working Calendar app (d8897af: WORKING_LYON1_URL)
         val defaultUrl = buildAdeIcsUrl(DEFAULT_WORKING_RESOURCES, DEFAULT_WORKING_PROJECT_ID)
         val defaultIcs = fetchIcsWithFallback(client, jar, defaultUrl, requireEvents = true) ?: return null
         val metrics = analyzeIcsMetrics(defaultIcs)

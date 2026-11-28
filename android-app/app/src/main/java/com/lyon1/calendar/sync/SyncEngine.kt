@@ -109,7 +109,22 @@ object SyncEngine {
         cache: LocalCacheStore,
         isManual: Boolean
     ): Pair<Boolean, String?> {
-        val url = vault.adeIcalUrl
+        var url = vault.adeIcalUrl
+        if (!url.isNullOrBlank() &&
+            vault.authMode != "manual" &&
+            Regex("""[?&]resources=33528(?:&|$)""").containsMatchIn(url)
+        ) {
+            val healedUrl = com.lyon1.calendar.net.AdeGwtExtractor.buildAdeIcsUrl(
+                com.lyon1.calendar.net.AdeGwtExtractor.DEFAULT_WORKING_RESOURCES,
+                "1"
+            )
+            vault.adeIcalUrl = healedUrl
+            vault.adeSelectedResourceId = com.lyon1.calendar.net.AdeGwtExtractor.DEFAULT_WORKING_RESOURCES
+            vault.studentGroup = "G1S1B"
+            vault.adeEtag = null
+            vault.adeLastModified = null
+            url = healedUrl
+        }
         if (url.isNullOrBlank()) {
             val msg = if (isManual) {
                 "Aucun flux ADE configuré. Appuie sur Reconfigurer (CAS ou lien iCal)."
