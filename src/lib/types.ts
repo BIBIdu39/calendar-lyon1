@@ -32,6 +32,15 @@ export interface CustomEventRecord {
   color?: string;
 }
 
+export interface AdeCandidate {
+  resourceId: string;
+  projectId: string;
+  name: string;
+  eventsCount: number;
+  activeWeeks: number;
+  isAlternance?: boolean;
+}
+
 export interface Lyon1Profile {
   connected: boolean;
   authMode: 'cas_disposable' | 'manual' | 'none';

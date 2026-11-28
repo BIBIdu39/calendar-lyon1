@@ -17,6 +17,8 @@ export interface NativeBootstrapState {
   studentGroup?: string;
   studentFormation?: string;
   lastAdeDiagnostic?: string;
+  adeCandidatesJson?: string;
+  adeSelectedResourceId?: string;
   adeIcs: string;
   tomussHtml: string;
   tomussRss: string;
@@ -62,6 +64,7 @@ interface LaDouappAndroidInterface {
   saveManualConfig(reqId: string, adeUrl: string, tomussRssUrl: string): void;
   syncAll(reqId: string, force: boolean): void;
   syncService(reqId: string, service: string): void;
+  selectAdeCandidate(reqId: string, resourceId: string, projectId: string, groupName: string): void;
   configureMail(reqId: string, host: string, port: number, username: string, password: string): void;
   disconnectMail(reqId: string): void;
   logoutAll(reqId: string): void;
@@ -177,6 +180,8 @@ export const nativeBridge = {
       mailUsername: '',
       studentGroup: '',
       studentFormation: '',
+      adeCandidatesJson: '[]',
+      adeSelectedResourceId: '',
       adeIcs: ls?.getItem(DEV_KEYS.ADE_ICS) || '',
       tomussHtml: '',
       tomussRss: '',
@@ -227,6 +232,19 @@ export const nativeBridge = {
   async syncService(service: 'ade' | 'tomuss' | 'mail'): Promise<NativeActionResult> {
     if (getNative()) {
       return callNativeAsync<NativeActionResult>((n, id) => n.syncService(id, service));
+    }
+    return { ok: true, bootstrap: this.getBootstrapState() };
+  },
+
+  async selectAdeCandidate(
+    resourceId: string,
+    projectId: string,
+    groupName: string
+  ): Promise<NativeActionResult> {
+    if (getNative()) {
+      return callNativeAsync<NativeActionResult>((n, id) =>
+        n.selectAdeCandidate(id, resourceId, projectId, groupName)
+      );
     }
     return { ok: true, bootstrap: this.getBootstrapState() };
   },

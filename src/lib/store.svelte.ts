@@ -4,6 +4,7 @@ import type {
   CourseType,
   CustomEventRecord,
   Lyon1Profile,
+  AdeCandidate,
   TeacherScheduleResult,
   TeacherGradientId
 } from './types';
@@ -260,6 +261,8 @@ export function createCalendarStore() {
   let adeExpired = $state(false);
   let hasAdeSource = $state(false);
   let lastAdeDiagnostic = $state('');
+  let adeCandidates = $state<AdeCandidate[]>([]);
+  let adeSelectedResourceId = $state('');
   let lastSyncMs = $state(0);
   let appVersion = $state('2.0.0');
   let searchQuery = $state('');
@@ -297,6 +300,13 @@ export function createCalendarStore() {
     adeExpired = Boolean(boot.adeExpired);
     hasAdeSource = Boolean(boot.hasAdeUrl || boot.adeIcs);
     lastAdeDiagnostic = boot.lastAdeDiagnostic || '';
+    adeSelectedResourceId = boot.adeSelectedResourceId || '';
+    try {
+      const parsedCands = boot.adeCandidatesJson ? JSON.parse(boot.adeCandidatesJson) : [];
+      adeCandidates = Array.isArray(parsedCands) ? (parsedCands as AdeCandidate[]) : [];
+    } catch {
+      adeCandidates = [];
+    }
     lastSyncMs = Math.max(
       boot.lastSyncAdeMs || 0,
       boot.lastSyncTomussMs || 0,
@@ -336,7 +346,7 @@ export function createCalendarStore() {
       connected: boot.setupComplete,
       authMode: boot.authMode || (boot.setupComplete ? 'manual' : 'none'),
       formation: boot.studentFormation || merged.lyon1.formation,
-      group: merged.lyon1.group || boot.studentGroup || undefined,
+      group: boot.studentGroup || merged.lyon1.group || undefined,
       detectedGroups: boot.studentGroup
         ? [...new Set([boot.studentGroup, ...(merged.lyon1.detectedGroups || [])])]
         : merged.lyon1.detectedGroups
@@ -442,6 +452,8 @@ export function createCalendarStore() {
     icsEvents = [];
     adeExpired = false;
     hasAdeSource = false;
+    adeCandidates = [];
+    adeSelectedResourceId = '';
     lastSyncMs = 0;
     error = null;
     preferences = {
@@ -456,6 +468,28 @@ export function createCalendarStore() {
   async function setStudentGroup(group: string) {
     preferences.lyon1 = { ...preferences.lyon1, group };
     await savePreferences();
+  }
+
+  async function selectAdeCandidate(cand: AdeCandidate): Promise<boolean> {
+    loading = true;
+    error = null;
+    try {
+      const res = await nativeBridge.selectAdeCandidate(cand.resourceId, cand.projectId, cand.name);
+      if (res.bootstrap) {
+        applyBootstrap(res.bootstrap);
+        await savePreferences();
+      }
+      if (!res.ok) {
+        error = res.error || 'Impossible de charger ce groupe ADE.';
+        return false;
+      }
+      return true;
+    } catch (e: any) {
+      error = e?.message || 'Impossible de changer de groupe ADE.';
+      return false;
+    } finally {
+      loading = false;
+    }
   }
 
   async function getTeacherSchedule(teacherName: string): Promise<TeacherScheduleResult> {
@@ -576,6 +610,12 @@ export function createCalendarStore() {
     get lastAdeDiagnostic() {
       return lastAdeDiagnostic;
     },
+    get adeCandidates() {
+      return adeCandidates;
+    },
+    get adeSelectedResourceId() {
+      return adeSelectedResourceId;
+    },
     get lastSyncMs() {
       return lastSyncMs;
     },
@@ -601,6 +641,7 @@ export function createCalendarStore() {
     setupManualLinks,
     logoutAll,
     setStudentGroup,
+    selectAdeCandidate,
     getTeacherSchedule,
     importICSContent,
     addCustomEvent,

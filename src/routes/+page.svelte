@@ -138,11 +138,14 @@
     }
   }
 
-  const SEMESTER_START_MONDAY = new Date('2026-09-07T00:00:00');
   function getAcademicWeek(date: Date): number {
     const monday = startOfWeek(date, { weekStartsOn: 1 });
+    const acadYear = date.getMonth() >= 8 ? date.getFullYear() : date.getFullYear() - 1;
+    const sept1 = new Date(acadYear, 8, 1);
+    const diffToMonday = (8 - sept1.getDay()) % 7;
+    const semesterStartMonday = startOfWeek(addDays(sept1, diffToMonday), { weekStartsOn: 1 });
     const diffWeeks = Math.floor(
-      (monday.getTime() - SEMESTER_START_MONDAY.getTime()) / (7 * 24 * 3600 * 1000)
+      (monday.getTime() - semesterStartMonday.getTime()) / (7 * 24 * 3600 * 1000)
     );
     return Math.max(1, diffWeeks + 1);
   }
@@ -1043,7 +1046,32 @@
             </button>
           </div>
 
-          {#if profile?.detectedGroups && profile.detectedGroups.length > 0}
+          {#if calendarStore.adeCandidates.length > 0}
+            <div class="space-y-1.5">
+              <div class="text-[11px] font-semibold text-text-muted">Groupe ADE détecté</div>
+              <div class="flex flex-wrap gap-1.5">
+                {#each calendarStore.adeCandidates as cand}
+                  {@const isSelected = cand.resourceId === calendarStore.adeSelectedResourceId}
+                  <button
+                    type="button"
+                    disabled={calendarStore.loading}
+                    onclick={() => calendarStore.selectAdeCandidate(cand)}
+                    class="px-3 py-1 rounded-full text-xs font-bold inline-flex items-center gap-1.5 transition-all active:scale-95 disabled:opacity-60 {isSelected
+                      ? 'bg-primary text-primary-fg'
+                      : 'bg-surface-elevated text-text-muted border border-border'}"
+                  >
+                    <span>{cand.name}</span>
+                    <span class="opacity-75 font-normal">· {cand.eventsCount} cours</span>
+                    {#if cand.isAlternance}
+                      <span class="px-1.5 py-0.2 rounded-full text-[9px] bg-amber-500/20 text-amber-500">
+                        Alt.
+                      </span>
+                    {/if}
+                  </button>
+                {/each}
+              </div>
+            </div>
+          {:else if profile?.detectedGroups && profile.detectedGroups.length > 0}
             <div class="space-y-1.5">
               <div class="text-[11px] font-semibold text-text-muted">Groupe détecté</div>
               <div class="flex flex-wrap gap-1.5">

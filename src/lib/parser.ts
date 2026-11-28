@@ -94,6 +94,8 @@ export function parseICS(icsData: string): CourseEvent[] {
     const vevents = comp.getAllSubcomponents('vevent');
 
     const result: CourseEvent[] = [];
+    const usedIds = new Set<string>();
+    const seenSignatures = new Set<string>();
 
     for (const vevent of vevents) {
       try {
@@ -122,23 +124,62 @@ export function parseICS(icsData: string): CourseEvent[] {
         const group = extractGroup(rawTitle, description);
         const type = detectCourseType(rawTitle, description);
         const locInfo = extractLocation(event.location, description);
+        const teacher = extractTeacher(description);
 
-        result.push({
-          id: event.uid || `${rawTitle}-${start.getTime()}-${result.length}`,
-          rawTitle,
-          title,
-          code,
-          group,
-          type,
-          start,
-          end,
-          location: locInfo.location,
-          room: locInfo.room,
-          building: locInfo.building,
-          teacher: extractTeacher(description),
-          description,
-          notes: ''
-        });
+        const durationMs = end.getTime() - start.getTime();
+        const occurrences: Array<{ start: Date; end: Date }> = [];
+
+        if (typeof event.isRecurring === 'function' && event.isRecurring()) {
+          try {
+            const it = event.iterator();
+            const maxHorizonMs = start.getTime() + 400 * 86_400_000;
+            let nextOcc: any;
+            while ((nextOcc = it.next()) && occurrences.length < 80) {
+              const occStart = nextOcc.toJSDate();
+              if (!(occStart instanceof Date) || isNaN(occStart.getTime())) continue;
+              if (occStart.getTime() > maxHorizonMs) break;
+              occurrences.push({
+                start: occStart,
+                end: new Date(occStart.getTime() + durationMs)
+              });
+            }
+          } catch {
+            // Fall back to base occurrence if iterator fails
+          }
+        }
+
+        if (occurrences.length === 0) {
+          occurrences.push({ start, end });
+        }
+
+        for (const occ of occurrences) {
+          const sig = `${occ.start.getTime()}|${occ.end.getTime()}|${rawTitle}|${locInfo.location}`;
+          if (seenSignatures.has(sig)) continue;
+          seenSignatures.add(sig);
+
+          const baseId = event.uid || `${rawTitle}-${occ.start.getTime()}-${result.length}`;
+          const id = usedIds.has(baseId)
+            ? `${baseId}__${occ.start.getTime()}__${result.length}`
+            : baseId;
+          usedIds.add(id);
+
+          result.push({
+            id,
+            rawTitle,
+            title,
+            code,
+            group,
+            type,
+            start: occ.start,
+            end: occ.end,
+            location: locInfo.location,
+            room: locInfo.room,
+            building: locInfo.building,
+            teacher,
+            description,
+            notes: ''
+          });
+        }
       } catch {
         // Defensive: skip malformed VEVENT without failing the calendar
       }

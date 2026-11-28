@@ -5,6 +5,7 @@ import android.net.Uri
 import android.webkit.JavascriptInterface
 import android.webkit.WebView
 import com.lyon1.calendar.mail.ImapMailClient
+import com.lyon1.calendar.net.AdeGwtExtractor
 import com.lyon1.calendar.net.FetchResult
 import com.lyon1.calendar.net.Lyon1HttpClient
 import com.lyon1.calendar.security.DomainPolicy
@@ -54,6 +55,8 @@ class LaDouappBridge(
                 put("studentGroup", vault.studentGroup)
                 put("studentFormation", vault.studentFormation)
                 put("lastAdeDiagnostic", vault.lastAdeDiagnostic)
+                put("adeCandidatesJson", vault.adeCandidatesJson)
+                put("adeSelectedResourceId", vault.adeSelectedResourceId)
                 put("adeIcs", cache.readAdeIcs())
                 put("tomussHtml", cache.readTomussHtml())
                 put("tomussRss", cache.readTomussRss())
@@ -81,6 +84,8 @@ class LaDouappBridge(
                 put("studentGroup", "")
                 put("studentFormation", "")
                 put("lastAdeDiagnostic", "")
+                put("adeCandidatesJson", "[]")
+                put("adeSelectedResourceId", "")
                 put("adeIcs", "")
                 put("tomussHtml", "")
                 put("tomussRss", "")
@@ -174,6 +179,51 @@ class LaDouappBridge(
                 put("bootstrap", JSONObject(getBootstrapState()))
             }
             resolveCallback(reqId, payload.toString())
+        }
+    }
+
+    @JavascriptInterface
+    fun selectAdeCandidate(reqId: String, resourceId: String, projectId: String, groupName: String) {
+        scope.launch {
+            val cleanRes = resourceId.trim()
+            val cleanProj = projectId.trim().ifEmpty { "1" }
+            val cleanName = groupName.trim()
+            if (!Regex("^\\d{2,7}(?:,\\d{2,7})*$").matches(cleanRes) ||
+                !Regex("^\\d{1,6}$").matches(cleanProj)
+            ) {
+                resolveCallback(reqId, errorJson("Identifiant de groupe ADE invalide."))
+                return@launch
+            }
+
+            val url = AdeGwtExtractor.buildAdeIcsUrl(cleanRes, cleanProj)
+            when (val res = Lyon1HttpClient.fetchLyon1Feed(url)) {
+                is FetchResult.Success -> {
+                    if (!res.body.contains("BEGIN:VCALENDAR", ignoreCase = true)) {
+                        resolveCallback(reqId, errorJson("Ce groupe ADE n'a pas renvoyé un calendrier valide."))
+                        return@launch
+                    }
+                    cache.writeAdeIcs(res.body)
+                    vault.adeIcalUrl = url
+                    vault.adeSelectedResourceId = cleanRes
+                    if (cleanName.isNotEmpty()) {
+                        vault.studentGroup = cleanName
+                    }
+                    vault.adeEtag = res.etag
+                    vault.adeLastModified = res.lastModified
+                    vault.adeExpiredError = false
+                    vault.lastSyncAdeMs = System.currentTimeMillis()
+                    vault.lastAdeDiagnostic = ""
+                    SyncEngine.refreshWidgetFromIcs(activity, res.body)
+
+                    val payload = JSONObject().apply {
+                        put("ok", true)
+                        put("bootstrap", JSONObject(getBootstrapState()))
+                    }
+                    resolveCallback(reqId, payload.toString())
+                }
+                is FetchResult.NetworkError -> resolveCallback(reqId, errorJson(res.message))
+                else -> resolveCallback(reqId, errorJson("Impossible de charger l'emploi du temps de ce groupe."))
+            }
         }
     }
 

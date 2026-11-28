@@ -73,6 +73,14 @@ class SecureVault(private val context: Context) {
         get() = prefs.getString(KEY_LAST_ADE_DIAG, "") ?: ""
         set(value) = edit { putStringOrRemove(KEY_LAST_ADE_DIAG, value) }
 
+    var adeCandidatesJson: String
+        get() = prefs.getString(KEY_ADE_CANDIDATES, "[]") ?: "[]"
+        set(value) = edit { putString(KEY_ADE_CANDIDATES, value.ifBlank { "[]" }) }
+
+    var adeSelectedResourceId: String
+        get() = prefs.getString(KEY_ADE_SELECTED_RES, "") ?: ""
+        set(value) = edit { putStringOrRemove(KEY_ADE_SELECTED_RES, value) }
+
     var adeEtag: String?
         get() = prefs.getString(KEY_ADE_ETAG, null)
         set(value) = edit { putStringOrRemove(KEY_ADE_ETAG, value) }
@@ -209,6 +217,8 @@ class SecureVault(private val context: Context) {
         private const val KEY_STUDENT_GROUP = "student_group"
         private const val KEY_STUDENT_FORMATION = "student_formation"
         private const val KEY_LAST_ADE_DIAG = "last_ade_diagnostic"
+        private const val KEY_ADE_CANDIDATES = "ade_candidates_json"
+        private const val KEY_ADE_SELECTED_RES = "ade_selected_resource_id"
         private const val KEY_ADE_ETAG = "ade_etag"
         private const val KEY_ADE_LAST_MODIFIED = "ade_last_modified"
         private const val KEY_TOMUSS_ETAG = "tomuss_etag"

@@ -332,3 +332,51 @@ test('qrShareService round-trips coefficient profile and rejects invalid payload
 
   assert.equal(decodeQRToProfile('not-valid-base64!!!'), null);
 });
+
+test('parseICS deduplicates identical VEVENTs, assigns unique IDs on colliding UIDs, and expands RRULEs', () => {
+  const ics = [
+    'BEGIN:VCALENDAR',
+    'VERSION:2.0',
+    'BEGIN:VEVENT',
+    'UID:dup-uid',
+    'SUMMARY:R3.01 Dev Web - TD',
+    'DTSTART:20260914T080000Z',
+    'DTEND:20260914T100000Z',
+    'LOCATION:S01',
+    'END:VEVENT',
+    'BEGIN:VEVENT',
+    'UID:dup-uid',
+    'SUMMARY:R3.01 Dev Web - TD',
+    'DTSTART:20260914T080000Z',
+    'DTEND:20260914T100000Z',
+    'LOCATION:S01',
+    'END:VEVENT',
+    'BEGIN:VEVENT',
+    'UID:dup-uid',
+    'SUMMARY:R3.02 Reseaux - TP',
+    'DTSTART:20260915T100000Z',
+    'DTEND:20260915T120000Z',
+    'LOCATION:S02',
+    'END:VEVENT',
+    'BEGIN:VEVENT',
+    'UID:recur-weekly',
+    'SUMMARY:R3.03 Maths - CM',
+    'DTSTART:20260921T090000Z',
+    'DTEND:20260921T110000Z',
+    'RRULE:FREQ=WEEKLY;COUNT=3',
+    'LOCATION:Amphi1',
+    'END:VEVENT',
+    'END:VCALENDAR'
+  ].join('\r\n');
+
+  const events = parseICS(ics);
+  // 1st dup kept, 2nd exact dup dropped, colliding UID gets unique id, 3 weekly occurrences expanded = 5 events
+  assert.equal(events.length, 5);
+  const uniqueIds = new Set(events.map((e) => e.id));
+  assert.equal(uniqueIds.size, 5);
+  assert.equal(events[0].id, 'dup-uid');
+  assert.ok(events.some((e) => e.id.startsWith('dup-uid__')));
+  const mathEvents = events.filter((e) => e.rawTitle.includes('R3.03'));
+  assert.equal(mathEvents.length, 3);
+  assert.equal(mathEvents[1].start.getTime() - mathEvents[0].start.getTime(), 7 * 86_400_000);
+});

@@ -26,6 +26,8 @@ import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.WindowCompat
 import com.lyon1.calendar.mail.ImapMailClient
+import com.lyon1.calendar.net.AdeCandidateInfo
+import com.lyon1.calendar.net.AdeDiscoveryResult
 import com.lyon1.calendar.net.AdeGwtExtractor
 import com.lyon1.calendar.net.FetchResult
 import com.lyon1.calendar.net.Lyon1HttpClient
@@ -40,6 +42,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import org.json.JSONObject
 
 /**
@@ -81,6 +84,8 @@ class CasSetupActivity : AppCompatActivity() {
     private var capturedAdeUrl: String? = null
     private var capturedAdeIcs: String? = null
     private var discoveredGroupName: String? = null
+    private var discoveredCandidatesJson: String = "[]"
+    private var discoveredResourceId: String = ""
     private var webViewUserAgent: String? = null
     private var lastAdeDiag: String? = null
     private val adeDiagSteps = mutableListOf<String>()
@@ -459,6 +464,32 @@ class CasSetupActivity : AppCompatActivity() {
         lastAdeDiag = adeDiagSteps.joinToString("|")
     }
 
+    private fun serializeAdeCandidates(candidates: List<AdeCandidateInfo>): String {
+        val arr = JSONArray()
+        for (c in candidates) {
+            arr.put(JSONObject().apply {
+                put("resourceId", c.resourceId)
+                put("projectId", c.projectId)
+                put("name", c.name)
+                put("eventsCount", c.eventsCount)
+                put("activeWeeks", c.activeWeeks)
+                put("isAlternance", c.isAlternance)
+            })
+        }
+        return arr.toString()
+    }
+
+    private fun applyAdeDiscoveryResult(adeResult: AdeDiscoveryResult, diag: String) {
+        capturedAdeUrl = adeResult.icsUrl
+        capturedAdeIcs = adeResult.icsContent
+        discoveredResourceId = adeResult.resourceId
+        if (!adeResult.detectedGroup.isNullOrBlank()) discoveredGroupName = adeResult.detectedGroup
+        if (adeResult.candidates.isNotEmpty()) {
+            discoveredCandidatesJson = serializeAdeCandidates(adeResult.candidates)
+        }
+        lastAdeDiag = diag
+    }
+
     private fun runNativeAdeDiscovery(wv: WebView) {
         val cm = CookieManager.getInstance()
         cm.flush()
@@ -484,10 +515,7 @@ class CasSetupActivity : AppCompatActivity() {
 
             val adeResult = outcome.result
             if (adeResult != null) {
-                capturedAdeUrl = adeResult.icsUrl
-                capturedAdeIcs = adeResult.icsContent
-                if (!adeResult.detectedGroup.isNullOrBlank()) discoveredGroupName = adeResult.detectedGroup
-                lastAdeDiag = outcome.diagnostic
+                applyAdeDiscoveryResult(adeResult, outcome.diagnostic)
                 finalizeAndPurge()
             } else {
                 recordAdeDiag("A", outcome.diagnostic)
@@ -537,10 +565,7 @@ class CasSetupActivity : AppCompatActivity() {
             if (isFinishingSetup) return@launch
             val adeResult = outcome.result
             if (adeResult != null) {
-                capturedAdeUrl = adeResult.icsUrl
-                capturedAdeIcs = adeResult.icsContent
-                if (!adeResult.detectedGroup.isNullOrBlank()) discoveredGroupName = adeResult.detectedGroup
-                lastAdeDiag = outcome.diagnostic
+                applyAdeDiscoveryResult(adeResult, outcome.diagnostic)
                 finalizeAndPurge()
             } else {
                 recordAdeDiag("Bt", outcome.diagnostic)
@@ -578,12 +603,7 @@ class CasSetupActivity : AppCompatActivity() {
                 if (!isFinishingSetup) {
                     val adeResult = outcome.result
                     if (adeResult != null) {
-                        capturedAdeUrl = adeResult.icsUrl
-                        capturedAdeIcs = adeResult.icsContent
-                        if (!adeResult.detectedGroup.isNullOrBlank()) {
-                            discoveredGroupName = adeResult.detectedGroup
-                        }
-                        lastAdeDiag = outcome.diagnostic
+                        applyAdeDiscoveryResult(adeResult, outcome.diagnostic)
                         finalizeAndPurge()
                     } else {
                         recordAdeDiag("Bw", outcome.diagnostic)
@@ -639,12 +659,7 @@ class CasSetupActivity : AppCompatActivity() {
             }
             if (!isFinishingSetup) {
                 if (outcome.result != null) {
-                    capturedAdeUrl = outcome.result.icsUrl
-                    capturedAdeIcs = outcome.result.icsContent
-                    if (!outcome.result.detectedGroup.isNullOrBlank()) {
-                        discoveredGroupName = outcome.result.detectedGroup
-                    }
-                    lastAdeDiag = outcome.diagnostic
+                    applyAdeDiscoveryResult(outcome.result, outcome.diagnostic)
                 } else {
                     recordAdeDiag("D", outcome.diagnostic)
                 }
@@ -676,6 +691,8 @@ class CasSetupActivity : AppCompatActivity() {
             vault.adeExpiredError = false
             vault.adeEtag = null
             vault.adeLastModified = null
+            vault.adeSelectedResourceId = discoveredResourceId
+            vault.adeCandidatesJson = discoveredCandidatesJson
         }
         if (!capturedTomussRss.isNullOrBlank()) {
             vault.tomussRssUrl = capturedTomussRss
