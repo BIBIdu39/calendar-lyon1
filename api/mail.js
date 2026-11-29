@@ -7,9 +7,9 @@ import { isLyon1Host } from './lyon1-core.js';
 const DEFAULT_IMAP_HOST = 'accesbv.univ-lyon1.fr';
 const DEFAULT_IMAP_PORT = 993;
 const DEFAULT_SMTP_HOST = 'smtpbv.univ-lyon1.fr';
-const MAX_INITIAL_FETCH = 80;
-const OLDER_BATCH_SIZE = 80;
-const MAX_BODY_CHARS = 12000;
+const MAX_INITIAL_FETCH = 25;
+const OLDER_BATCH_SIZE = 35;
+const MAX_BODY_CHARS = 8000;
 
 function stripHtml(html) {
   return String(html || '')
@@ -135,7 +135,7 @@ async function fetchRangeMessages(client, startSeq, endSeq, includeTo = false) {
     uid: true,
     envelope: true,
     flags: true,
-    source: { start: 0, maxLength: 65536 }
+    source: { start: 0, maxLength: 24576 }
   })) {
     const env = msg.envelope || {};
     const fromFirst = Array.isArray(env.from) ? env.from[0] : null;
@@ -267,7 +267,7 @@ export default async function handler(req, res) {
       const lock = await client.getMailboxLock(sentPath);
       try {
         const total = client.mailbox?.exists || 0;
-        const start = Math.max(1, total - 60 + 1);
+        const start = Math.max(1, total - 25 + 1);
         const messages = await fetchRangeMessages(client, start, total, true);
         return res.status(200).json({ ok: true, messages });
       } finally {

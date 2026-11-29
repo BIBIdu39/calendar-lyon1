@@ -255,21 +255,31 @@ let gwtConfigCache = {
   webClientStrong: '5EB99F51B592E97DD3B5315B286394D6'
 };
 
-async function getGwtConfig() {
+async function getGwtConfig(forceRefresh = false) {
+  // Use verified Lyon 1 ADE GWT constants instantly (0ms) to avoid downloading multi-MB .cache.html on Vercel cold starts
+  if (!forceRefresh) {
+    return gwtConfigCache;
+  }
   if (Date.now() - gwtConfigCache.fetchedAt < 30 * 60 * 1000) {
     return gwtConfigCache;
   }
   try {
+    const ctrl = new AbortController();
+    const t = setTimeout(() => ctrl.abort(), 2500);
     const r = await fetch(EDT_GWT_BASE + 'gwtdirectplanning.nocache.js', {
-      headers: { 'User-Agent': USER_AGENT }
-    });
+      headers: { 'User-Agent': USER_AGENT },
+      signal: ctrl.signal
+    }).finally(() => clearTimeout(t));
     if (r.ok) {
       const txt = await r.text();
       const perm = txt.match(/['"]([A-F0-9]{32})['"]/)?.[1];
-      if (perm) {
+      if (perm && perm !== gwtConfigCache.permutation) {
+        const ctrl2 = new AbortController();
+        const t2 = setTimeout(() => ctrl2.abort(), 3000);
         const r2 = await fetch(EDT_GWT_BASE + perm + '.cache.html', {
-          headers: { 'User-Agent': USER_AGENT }
-        });
+          headers: { 'User-Agent': USER_AGENT },
+          signal: ctrl2.signal
+        }).finally(() => clearTimeout(t2));
         if (r2.ok) {
           const js = await r2.text();
           const mp = js.match(/'MyPlanningClientServiceProxy','([A-F0-9]{32})'/)?.[1];
@@ -283,6 +293,8 @@ async function getGwtConfig() {
             webClientStrong: wc || gwtConfigCache.webClientStrong
           };
         }
+      } else {
+        gwtConfigCache.fetchedAt = Date.now();
       }
     }
   } catch {
@@ -1746,24 +1758,26 @@ export async function authenticateLyon1(username, password) {
       }
     }
 
-    // Fast Path 2: Single GWT session on ADE Direct (only if Fast Path 1 didn't match)
+    // Fast Path 2: Single GWT session on ADE Direct with strict 4.5s budget so Vercel never hits 504!
     if (!icsContent) {
       try {
-        const gwtSess = await gwtEstablishSession(jar, '1', EDT_DIRECT_INDEX_URL);
-        if (gwtSess?.ok) {
+        const gwtWork = (async () => {
+          const gwtSess = await gwtEstablishSession(jar, '1', EDT_DIRECT_INDEX_URL);
+          if (!gwtSess?.ok) {
+            adeDiag.push(`gwt_${gwtSess?.stage || 'fail'}`);
+            return null;
+          }
           if (gwtSess.linkedResourceId && gwtSess.linkedResourceId !== '33528') {
             const hit = await tryFetchValidIcs(buildAdeIcsUrl(gwtSess.linkedResourceId, gwtSess.projectId || '1'));
             if (hit) {
-              calendarUrl = hit.url;
-              icsContent = hit.content;
               adeDiag.push(`linked_${gwtSess.linkedResourceId}`);
+              return hit;
             }
           }
-          if (!icsContent && detectedGroups.length > 0) {
+          if (detectedGroups.length > 0) {
             const cfg = await getGwtConfig();
             const projId = gwtSess.projectId || '1';
             for (const grp of detectedGroups.slice(0, 2)) {
-              if (icsContent) break;
               const searchStr = buildAdeSearchString(grp);
               const payload = [
                 '7', '0', '7',
@@ -1784,19 +1798,25 @@ export async function authenticateLyon1(username, password) {
               for (const c of cands.slice(0, 3)) {
                 const hit = await tryFetchValidIcs(buildAdeIcsUrl(c.id, projId));
                 if (hit) {
-                  calendarUrl = hit.url;
-                  icsContent = hit.content;
                   adeDiag.push(`gwt_${c.id}`);
-                  break;
+                  return hit;
                 }
               }
             }
           }
-        } else {
-          adeDiag.push(`gwt_${gwtSess?.stage || 'fail'}`);
+          return null;
+        })();
+
+        const gwtBudget = new Promise((resolve) => setTimeout(() => resolve('__timeout__'), 4500));
+        const gwtOutcome = await Promise.race([gwtWork, gwtBudget]);
+        if (gwtOutcome === '__timeout__') {
+          adeDiag.push('gwt_budget_4500ms');
+        } else if (gwtOutcome && gwtOutcome.content) {
+          calendarUrl = gwtOutcome.url;
+          icsContent = gwtOutcome.content;
         }
       } catch {
-        adeDiag.push('gwt_timeout');
+        adeDiag.push('gwt_ex');
       }
     }
 
