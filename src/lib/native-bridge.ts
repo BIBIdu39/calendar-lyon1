@@ -211,10 +211,28 @@ function readWebSetup(): WebSetupRecord {
   }
 }
 
+function safeLsSet(key: string, value: string): boolean {
+  if (typeof localStorage === 'undefined') return false;
+  try {
+    localStorage.setItem(key, value);
+    return true;
+  } catch {
+    // QuotaExceededError (Safari 5MB cap): trim heavy caches and retry once
+    try {
+      localStorage.removeItem(DEV_KEYS.SENT_MAILS_JSON);
+      if (key !== DEV_KEYS.TOMUSS_HTML) localStorage.removeItem(DEV_KEYS.TOMUSS_HTML);
+      localStorage.setItem(key, value);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+}
+
 function writeWebSetup(patch: Partial<WebSetupRecord>) {
   if (typeof localStorage === 'undefined') return;
   const merged = { ...readWebSetup(), ...patch };
-  localStorage.setItem(DEV_KEYS.SETUP, JSON.stringify(merged));
+  safeLsSet(DEV_KEYS.SETUP, JSON.stringify(merged));
 }
 
 function readWebMailCfg(): WebMailConfig | null {
@@ -377,15 +395,12 @@ export const nativeBridge = {
         };
       }
 
-      const ls = typeof localStorage !== 'undefined' ? localStorage : null;
       const now = Date.now();
-      if (ls) {
-        if (loginRes.icsContent) ls.setItem(DEV_KEYS.ADE_ICS, loginRes.icsContent);
-        if (loginRes.tomussHtml) ls.setItem(DEV_KEYS.TOMUSS_HTML, loginRes.tomussHtml);
-        if (loginRes.tomussRss) ls.setItem(DEV_KEYS.TOMUSS_RSS, loginRes.tomussRss);
-        if (Array.isArray(loginRes.session)) {
-          ls.setItem(DEV_KEYS.CAS_SESSION, JSON.stringify(loginRes.session));
-        }
+      if (loginRes.icsContent) safeLsSet(DEV_KEYS.ADE_ICS, loginRes.icsContent);
+      if (loginRes.tomussHtml) safeLsSet(DEV_KEYS.TOMUSS_HTML, loginRes.tomussHtml);
+      if (loginRes.tomussRss) safeLsSet(DEV_KEYS.TOMUSS_RSS, loginRes.tomussRss);
+      if (Array.isArray(loginRes.session)) {
+        safeLsSet(DEV_KEYS.CAS_SESSION, JSON.stringify(loginRes.session));
       }
 
       writeWebSetup({
@@ -423,6 +438,7 @@ export const nativeBridge = {
         ok: true,
         hasAde: Boolean(loginRes.icsContent),
         adeEventsCount: adeCount,
+        adeDiagnostic: loginRes.adeDiagnostic || undefined,
         detectedGroup: loginRes.user?.group || '',
         detectedFormation: loginRes.user?.formation || '',
         hasTomussRss: Boolean(loginRes.tomussRss),
@@ -459,7 +475,7 @@ export const nativeBridge = {
           session: readWebCasSession()
         });
         if (res?.ok && res.content && res.content.toUpperCase().includes('BEGIN:VCALENDAR')) {
-          ls?.setItem(DEV_KEYS.ADE_ICS, res.content);
+          safeLsSet(DEV_KEYS.ADE_ICS, res.content);
           adeOk = true;
         } else {
           lastErr = res?.error || 'Lien ADE invalide.';
@@ -477,7 +493,7 @@ export const nativeBridge = {
           session: readWebCasSession()
         });
         if (res?.ok && res.content) {
-          ls?.setItem(DEV_KEYS.TOMUSS_RSS, res.content);
+          safeLsSet(DEV_KEYS.TOMUSS_RSS, res.content);
           tomussOk = true;
         } else if (!lastErr) {
           lastErr = res?.error || 'Lien RSS Tomuss invalide.';
@@ -532,7 +548,7 @@ export const nativeBridge = {
           session: readWebCasSession()
         });
         if (res?.ok && res.content && res.content.toUpperCase().includes('BEGIN:VCALENDAR')) {
-          ls?.setItem(DEV_KEYS.ADE_ICS, res.content);
+          safeLsSet(DEV_KEYS.ADE_ICS, res.content);
           writeWebSetup({ lastSyncAdeMs: Date.now() });
           return { ok: true, adeUpdated: true, bootstrap: this.getBootstrapState() };
         }
@@ -556,7 +572,7 @@ export const nativeBridge = {
           session: readWebCasSession()
         });
         if (res?.ok && res.content) {
-          ls?.setItem(DEV_KEYS.TOMUSS_RSS, res.content);
+          safeLsSet(DEV_KEYS.TOMUSS_RSS, res.content);
           writeWebSetup({ lastSyncTomussMs: Date.now() });
           return { ok: true, tomussUpdated: true, bootstrap: this.getBootstrapState() };
         }
@@ -602,7 +618,7 @@ export const nativeBridge = {
         byUid.set(Number(m.uid), { ...m, seen: Boolean(m.seen || prev?.seen) });
       }
       const merged = [...byUid.values()].sort((a, b) => Number(b.uid) - Number(a.uid));
-      ls?.setItem(DEV_KEYS.MAILS_JSON, JSON.stringify(merged));
+      safeLsSet(DEV_KEYS.MAILS_JSON, JSON.stringify(merged));
       writeWebSetup({ lastSyncMailMs: Date.now() });
       return { ok: true, mailUpdated: true, bootstrap: this.getBootstrapState() };
     } catch (e: any) {
@@ -645,13 +661,12 @@ export const nativeBridge = {
       if (!res?.ok) {
         return { ok: false, error: res?.error || 'Connexion IMAP refusée.' };
       }
-      const ls = typeof localStorage !== 'undefined' ? localStorage : null;
       const fromAddress = username.includes('@') ? username : `${username}@etu.univ-lyon1.fr`;
-      ls?.setItem(
+      safeLsSet(
         DEV_KEYS.MAIL_CFG,
         JSON.stringify({ enabled: true, host, port, username, password, fromAddress })
       );
-      ls?.setItem(DEV_KEYS.MAILS_JSON, JSON.stringify(Array.isArray(res.messages) ? res.messages : []));
+      safeLsSet(DEV_KEYS.MAILS_JSON, JSON.stringify(Array.isArray(res.messages) ? res.messages : []));
       writeWebSetup({ lastSyncMailMs: Date.now() });
       return { ok: true, bootstrap: this.getBootstrapState() };
     } catch (e: any) {
@@ -720,7 +735,7 @@ export const nativeBridge = {
       };
       const mergedSent = [sentItem, ...existingSent].slice(0, 100);
       const sentMailsJson = JSON.stringify(mergedSent);
-      ls?.setItem(DEV_KEYS.SENT_MAILS_JSON, sentMailsJson);
+      safeLsSet(DEV_KEYS.SENT_MAILS_JSON, sentMailsJson);
       return { ok: true, fromAddress: res.fromAddress, sentMailsJson };
     } catch (e: any) {
       return { ok: false, error: e?.message || "Erreur lors de l'envoi du message." };
@@ -791,7 +806,7 @@ export const nativeBridge = {
       }
       const merged = [...byUid.values()].sort((a, b) => Number(b.uid) - Number(a.uid));
       const mailsJson = JSON.stringify(merged);
-      ls?.setItem(DEV_KEYS.MAILS_JSON, mailsJson);
+      safeLsSet(DEV_KEYS.MAILS_JSON, mailsJson);
       return { ok: true, mailsJson, hasMore: Boolean(res.hasMore) };
     } catch (e: any) {
       return { ok: false, hasMore: true, error: e?.message };
@@ -817,7 +832,7 @@ export const nativeBridge = {
         const updated = existing.map((m: any) =>
           uidSet.has(Number(m.uid)) ? { ...m, seen: true } : m
         );
-        ls?.setItem(DEV_KEYS.MAILS_JSON, JSON.stringify(updated));
+        safeLsSet(DEV_KEYS.MAILS_JSON, JSON.stringify(updated));
       }
     } catch {
       // ignore

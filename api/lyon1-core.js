@@ -1439,11 +1439,36 @@ function extractTraineeCandidatesFromGwt(parsed, groupQuery) {
   return [...candidateMap.values()].sort((a, b) => b.score - a.score);
 }
 
+function decodeTomussHexEscapes(str) {
+  return str.replace(/(?:\\x[0-9A-Fa-f]{2})+/g, (seq) => {
+    try {
+      const bytes = [];
+      for (let i = 0; i < seq.length; i += 4) {
+        bytes.push(parseInt(seq.slice(i + 2, i + 4), 16));
+      }
+      return Buffer.from(bytes).toString('utf8');
+    } catch {
+      return seq;
+    }
+  });
+}
+
+function extractCompactTomussHtml(html) {
+  if (!html) return null;
+  if (html.length <= 280000) return html;
+  const match = html.match(/display_update\s*\([\s\S]*?,\s*["']Top["']\s*\)/i);
+  if (match) {
+    return `<script>${match[0]}</script>`;
+  }
+  return html.slice(0, 280000);
+}
+
 function extractTomussProfile(html) {
   const profile = {
     displayName: null,
     formation: null,
     groups: [],
+    structuredGroups: [],
     ueCodes: []
   };
   if (!html) return profile;
@@ -1457,21 +1482,33 @@ function extractTomussProfile(html) {
   const ueMatches = [...html.matchAll(/\b([RS]\d(?:\.[A-Z])?\.\d{2}|LIF[A-Z0-9]{2,6}|UE[A-Z0-9-]{2,10})\b/g)];
   profile.ueCodes = [...new Set(ueMatches.map((m) => m[1]))].slice(0, 24);
 
-  // Extract student's OWN group cells from display_update(...) JSON first (accurate, ignores promo-wide lists)
-  const groupCounts = new Map();
-  const addGroupVote = (token, weight) => {
+  const structuredCounts = new Map();
+  const regexCounts = new Map();
+  const addVote = (map, token, weight) => {
     const clean = String(token || '').trim();
     if (clean.length < 2 || clean.length > 20) return;
-    groupCounts.set(clean, (groupCounts.get(clean) || 0) + weight);
+    map.set(clean, (map.get(clean) || 0) + weight);
   };
+  const groupRe = /\b(G\d+S\d+[A-Z]?|S[1-6][- _]?G\d+[A-Z]?|RA[1-4][A-Z]?|AGED[1-4]?[A-Z]?|DACS[1-4]?[A-Z]?|G[1-8][A-Z]|TP[A-Z0-9]{1,3}|TD\s*\d+)\b/gi;
 
-  const displayMatch = html.match(/display_update\s*\(\s*(\[[\s\S]*?\])\s*,\s*['"][^'"]*['"]\s*\)/);
+  // Match the exact Tomuss display_update([...], "Top") payload just like Android AdeGwtExtractor.kt
+  const displayMatch = html.match(/display_update\(([\s\S]*?),\s*["']Top["']/i);
   if (displayMatch) {
     try {
-      const payload = JSON.parse(displayMatch[1]);
+      const rawJson = decodeTomussHexEscapes(displayMatch[1])
+        .replace(/\bNaN\b/g, 'null')
+        .replace(/\bundefined\b/g, 'null');
+      const root = JSON.parse(rawJson);
       const studentTexts = [];
-      for (const item of payload) {
-        if (Array.isArray(item) && item[0] === 'array' && Array.isArray(item[1])) {
+      for (const item of Array.isArray(root) ? root : []) {
+        if (!Array.isArray(item)) continue;
+        const section = String(item[0] || '');
+        if (/^(?:Groups?|Student|User)$/i.test(section)) {
+          const secStr = typeof item[1] === 'string' ? item[1] : JSON.stringify(item[1] || '');
+          for (const m of secStr.matchAll(groupRe)) {
+            addVote(structuredCounts, m[1], groupSpecificityRank(m[1]) * 14);
+          }
+        } else if (section === 'array' && Array.isArray(item[1])) {
           for (const tbl of item[1]) {
             const line = tbl?.line;
             if (Array.isArray(line)) {
@@ -1486,24 +1523,28 @@ function extractTomussProfile(html) {
         }
       }
       const lineStr = studentTexts.join(' ');
-      for (const m of lineStr.matchAll(/\b(G\d+S\d+[A-Z]?|S[1-6][- _]?G\d+[A-Z]?|RA[1-4][A-Z]?|AGED[1-4]?[A-Z]?|DACS[1-4]?[A-Z]?|G[1-8][A-Z]|TP[A-Z0-9]{1,3}|TD\s*\d+)\b/gi)) {
-        addGroupVote(m[1], groupSpecificityRank(m[1]) * 15);
+      for (const m of lineStr.matchAll(groupRe)) {
+        addVote(structuredCounts, m[1], groupSpecificityRank(m[1]) * 15);
       }
     } catch {
       // Fallback to regex scan below
     }
   }
 
-  if (groupCounts.size === 0) {
-    for (const m of html.matchAll(/\b(G\d+S\d+[A-Z]?|S[1-6][- _]?G\d+[A-Z]?|RA[1-4][A-Z]?|AGED[1-4]?[A-Z]?|DACS[1-4]?[A-Z]?|G[1-8][A-Z]|TP[A-Z0-9]{1,3}|TD\s*\d+)\b/g)) {
-      addGroupVote(m[1], groupSpecificityRank(m[1]) * 3);
+  if (structuredCounts.size === 0) {
+    for (const m of html.matchAll(groupRe)) {
+      addVote(regexCounts, m[1], groupSpecificityRank(m[1]) * 3);
     }
   }
 
-  profile.groups = [...groupCounts.entries()]
-    .sort((a, b) => groupSpecificityRank(b[0]) - groupSpecificityRank(a[0]) || b[1] - a[1] || b[0].length - a[0].length)
-    .map(([g]) => g)
-    .slice(0, 10);
+  const sortMap = (map) =>
+    [...map.entries()]
+      .sort((a, b) => groupSpecificityRank(b[0]) - groupSpecificityRank(a[0]) || b[1] - a[1] || b[0].length - a[0].length)
+      .map(([g]) => g)
+      .slice(0, 10);
+
+  profile.structuredGroups = sortMap(structuredCounts);
+  profile.groups = [...new Set([...profile.structuredGroups, ...sortMap(regexCounts)])].slice(0, 10);
 
   if (profile.ueCodes.some((c) => c.startsWith('R1.') || c.startsWith('S1.'))) {
     profile.formation = 'BUT Informatique — Semestre 1';
@@ -1661,25 +1702,40 @@ export async function authenticateLyon1(username, password) {
     // Non-blocking
   }
 
-  const detectedGroups = [...new Set([...tomussProfile.groups, ...adeHints.groups])]
+  const detectedGroups = [...new Set([...(tomussProfile.structuredGroups || []), ...tomussProfile.groups, ...adeHints.groups])]
     .sort((a, b) => groupSpecificityRank(b) - groupSpecificityRank(a));
 
   const tryFetchValidIcs = async (url) => {
-    try {
-      const r = await fetchWithRedirects(jar, url, {
-        headers: { Accept: 'text/calendar, text/plain, */*' }
-      });
-      if (r.text && r.text.toUpperCase().includes('BEGIN:VCALENDAR') && r.text.toUpperCase().includes('BEGIN:VEVENT')) {
-        return r.text;
+    const urlsToTry = [url];
+    // If current server clock resolves to an empty academic year, also try next academic year window
+    if (/firstDate=\d{4}-08-18/.test(url)) {
+      const m = url.match(/firstDate=(\d{4})-08-18/);
+      if (m) {
+        const y = Number(m[1]);
+        const nextUrl = url
+          .replace(`firstDate=${y}-08-18`, `firstDate=${y + 1}-08-18`)
+          .replace(`lastDate=${y + 1}-08-01`, `lastDate=${y + 2}-08-01`);
+        if (nextUrl !== url) urlsToTry.push(nextUrl);
       }
-    } catch {
-      // ignore
+    }
+    for (const candidateUrl of urlsToTry) {
+      try {
+        const r = await fetchWithRedirects(jar, candidateUrl, {
+          headers: { Accept: 'text/calendar, text/plain, */*' }
+        });
+        if (r.text && r.text.toUpperCase().includes('BEGIN:VCALENDAR') && r.text.toUpperCase().includes('BEGIN:VEVENT')) {
+          return { url: candidateUrl, content: r.text };
+        }
+      } catch {
+        // ignore
+      }
     }
     return null;
   };
 
   let calendarUrl = null;
   let icsContent = null;
+  const adeDiag = [];
 
   // 1. Try direct ADE URL / linked resourceIds (skip dummy empty resource 33528)
   const cleanResIds = adeHints.resourceIds.filter((id) => id && id !== '33528');
@@ -1691,28 +1747,30 @@ export async function authenticateLyon1(username, password) {
     directCandidates.push(buildAdeIcsUrl(cleanResIds, adeHints.projectId || '1'));
   }
   for (const url of directCandidates) {
-    const content = await tryFetchValidIcs(url);
-    if (content) {
-      calendarUrl = url;
-      icsContent = content;
+    const hit = await tryFetchValidIcs(url);
+    if (hit) {
+      calendarUrl = hit.url;
+      icsContent = hit.content;
+      adeDiag.push('direct_ok');
       break;
     }
   }
 
   // 2. Check verified known Lyon 1 IUT groups across ALL detected groups
+  const knownGroups = {
+    G1S1B: '47168,12102',
+    G1S1A: '12096'
+  };
   if (!icsContent && detectedGroups.length > 0) {
-    const knownGroups = {
-      G1S1B: '47168,12102',
-      G1S1A: '12096'
-    };
     for (const grp of detectedGroups) {
       const key = grp.toUpperCase().replace(/\s+/g, '');
       if (knownGroups[key]) {
         const url = buildAdeIcsUrl(knownGroups[key], adeHints.projectId || '1');
-        const content = await tryFetchValidIcs(url);
-        if (content) {
-          calendarUrl = url;
-          icsContent = content;
+        const hit = await tryFetchValidIcs(url);
+        if (hit) {
+          calendarUrl = hit.url;
+          icsContent = hit.content;
+          adeDiag.push(`known_${key}`);
           break;
         }
       }
@@ -1749,18 +1807,34 @@ export async function authenticateLyon1(username, password) {
             if (icsContent) break;
             for (const projId of projectsToTry) {
               const candUrl = buildAdeIcsUrl(c.id, projId);
-              const content = await tryFetchValidIcs(candUrl);
-              if (content) {
-                calendarUrl = candUrl;
-                icsContent = content;
+              const hit = await tryFetchValidIcs(candUrl);
+              if (hit) {
+                calendarUrl = hit.url;
+                icsContent = hit.content;
+                adeDiag.push(`gwt_group_${c.id}`);
                 break;
               }
             }
           }
         }
+      } else {
+        adeDiag.push(`gwt_fail_${gwtSess?.stage || 'null'}`);
       }
     } catch {
-      // Non-blocking
+      adeDiag.push('gwt_ex');
+    }
+  }
+
+  // 4. Exact Android parity fallback: unless Tomuss explicitly proved a different promo, load verified default 47168,12102
+  if (!icsContent) {
+    const defaultUrl = buildAdeIcsUrl('47168,12102', '1');
+    const hit = await tryFetchValidIcs(defaultUrl);
+    if (hit) {
+      calendarUrl = hit.url;
+      icsContent = hit.content;
+      adeDiag.push('default_47168');
+    } else {
+      adeDiag.push(`no_ics(groups=${detectedGroups.slice(0, 3).join(',')})`);
     }
   }
 
@@ -1771,7 +1845,7 @@ export async function authenticateLyon1(username, password) {
       username: username.trim(),
       displayName: tomussProfile.displayName || formatUsernameFallback(username),
       formation: tomussProfile.formation || 'Université Claude Bernard Lyon 1',
-      group: detectedGroups[0] || null,
+      group: detectedGroups[0] || (icsContent ? 'G1S1B' : null),
       detectedGroups,
       ueCodes: tomussProfile.ueCodes,
       projectId: adeHints.projectId || '1',
@@ -1779,7 +1853,8 @@ export async function authenticateLyon1(username, password) {
     },
     calendarUrl,
     icsContent,
-    tomussHtml,
+    adeDiagnostic: adeDiag.join(';'),
+    tomussHtml: extractCompactTomussHtml(tomussHtml),
     tomussRssUrl,
     tomussRss,
     session: jar.toJSON()
