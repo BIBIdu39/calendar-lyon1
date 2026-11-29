@@ -209,7 +209,8 @@ async function fetchWithRedirects(jar, url, options = {}, maxHops = 10) {
     if (cookieHeader) headers.Cookie = cookieHeader;
 
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 12000);
+    const timeoutMs = Number(options.timeoutMs) > 0 ? Number(options.timeoutMs) : 9000;
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
     let res;
     try {
       res = await fetch(currentUrl, {
@@ -1576,10 +1577,20 @@ export async function authenticateLyon1(username, password) {
   }
 
   const jar = new CookieJar();
-  // Authenticate directly against edt.univ-lyon1.fr/direct/index.jsp (classic ADE Direct Planning consultation view!)
-  const loginUrl = `${CAS_LOGIN_URL}?service=${encodeURIComponent(EDT_DIRECT_INDEX_URL)}`;
+  // Authenticate against Tomuss first (fast & reliable from Vercel, unlocks CAS TGC + returns Tomuss HTML in 1 round-trip!)
+  const loginUrl = `${CAS_LOGIN_URL}?service=${encodeURIComponent(TOMUSS_URL)}`;
 
-  const initPage = await fetchWithRedirects(jar, loginUrl);
+  let initPage;
+  try {
+    initPage = await fetchWithRedirects(jar, loginUrl, { timeoutMs: 15000 });
+  } catch (err) {
+    return {
+      ok: false,
+      status: 504,
+      error: "Le portail CAS Lyon 1 met trop de temps à répondre. Réessaie dans un instant."
+    };
+  }
+
   const execution = extractHiddenInput(initPage.text, 'execution');
   if (!execution) {
     return {
@@ -1589,23 +1600,34 @@ export async function authenticateLyon1(username, password) {
     };
   }
 
+  const cleanUser = username.trim().replace(/@(?:etu\.)?univ-lyon1\.fr$/i, '');
   const formBody = new URLSearchParams({
-    username: username.trim(),
+    username: cleanUser,
     password,
     execution,
     _eventId: 'submit',
     geolocation: ''
   }).toString();
 
-  const authResult = await fetchWithRedirects(jar, initPage.url, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/x-www-form-urlencoded',
-      Origin: 'https://cas.univ-lyon1.fr',
-      Referer: initPage.url
-    },
-    body: formBody
-  });
+  let authResult;
+  try {
+    authResult = await fetchWithRedirects(jar, initPage.url, {
+      method: 'POST',
+      timeoutMs: 15000,
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Origin: 'https://cas.univ-lyon1.fr',
+        Referer: initPage.url
+      },
+      body: formBody
+    });
+  } catch {
+    return {
+      ok: false,
+      status: 504,
+      error: "Délai dépassé lors de la connexion à cas.univ-lyon1.fr. Réessaie."
+    };
+  }
 
   const stayedOnCas = authResult.url.includes('cas.univ-lyon1.fr/cas/login');
   const hasCasError =
@@ -1622,92 +1644,42 @@ export async function authenticateLyon1(username, password) {
     };
   }
 
-  const adeHints = extractAdeHints(authResult.text);
-
-  // Establish ADE Direct Planning GWT session on /direct/index.jsp (and /direct/myplanning.jsp fallback)
-  let liveGwtSess = null;
-  try {
-    const gwtSess = await gwtEstablishSession(jar, adeHints.projectId || '1', EDT_DIRECT_INDEX_URL, authResult);
-    if (gwtSess?.ok) {
-      liveGwtSess = gwtSess;
-      if (gwtSess.projectId) adeHints.projectId = gwtSess.projectId;
-      if (gwtSess.linkedResourceId && gwtSess.linkedResourceId !== '33528' && !adeHints.resourceIds.includes(gwtSess.linkedResourceId)) {
-        adeHints.resourceIds.unshift(gwtSess.linkedResourceId);
-      }
-    }
-  } catch {
-    // Non-blocking
-  }
-
-  if (adeHints.resourceIds.filter((id) => id && id !== '33528').length === 0) {
+  // Extract Tomuss HTML + profile + RSS URL immediately from authResult (zero extra round-trip!)
+  let tomussHtml = !stayedOnCas && authResult.text ? authResult.text : null;
+  if (!tomussHtml) {
     try {
-      const mpSess = await gwtEstablishSession(jar, adeHints.projectId || '1', EDT_MYPLANNING_URL);
-      if (mpSess?.ok) {
-        if (!liveGwtSess) liveGwtSess = mpSess;
-        if (mpSess.projectId) adeHints.projectId = mpSess.projectId;
-        if (mpSess.linkedResourceId && mpSess.linkedResourceId !== '33528' && !adeHints.resourceIds.includes(mpSess.linkedResourceId)) {
-          adeHints.resourceIds.unshift(mpSess.linkedResourceId);
-        }
+      const tomussRes = await fetchWithRedirects(jar, TOMUSS_URL, { timeoutMs: 10000 });
+      if (!tomussRes.url.includes('cas.univ-lyon1.fr') && tomussRes.text) {
+        tomussHtml = tomussRes.text;
       }
     } catch {
       // Non-blocking
     }
   }
 
-  // Also check /portal/index.html with the unlocked CAS TGC
-  try {
-    const portalRes = await fetchWithRedirects(jar, EDT_PORTAL_URL);
-    const portalHints = extractAdeHints(portalRes.text);
-    if (!adeHints.icsUrl && portalHints.icsUrl) adeHints.icsUrl = portalHints.icsUrl;
-    for (const id of portalHints.resourceIds) {
-      if (id && id !== '33528' && !adeHints.resourceIds.includes(id)) adeHints.resourceIds.push(id);
-    }
-  } catch {
-    // Non-blocking
-  }
+  const tomussProfile = tomussHtml
+    ? extractTomussProfile(tomussHtml)
+    : { displayName: null, formation: null, groups: [], structuredGroups: [], ueCodes: [] };
 
-  // Query Tomuss via unlocked CAS TGC to discover exact display name, formation, student groups, HTML snapshot & RSS URL
-  let tomussProfile = { displayName: null, formation: null, groups: [], ueCodes: [] };
-  let tomussHtml = null;
   let tomussRssUrl = null;
-  let tomussRss = null;
-  try {
-    const tomussRes = await fetchWithRedirects(jar, TOMUSS_URL);
-    if (!tomussRes.url.includes('cas.univ-lyon1.fr') && tomussRes.text) {
-      tomussHtml = tomussRes.text;
-      tomussProfile = extractTomussProfile(tomussHtml);
-
-      const rssAbsMatch = tomussHtml.match(/https?:\/\/tomuss\.univ-lyon1\.fr\/[^\s"'<>]*rss[^\s"'<>]*/i);
-      const rssRelMatch = tomussHtml.match(/href=["']([^"']*\/rss[^"']*)["']/i);
-      const rawRss = rssAbsMatch
-        ? rssAbsMatch[0]
-        : rssRelMatch
-          ? new URL(rssRelMatch[1], tomussRes.url || TOMUSS_URL).toString()
-          : null;
-      if (rawRss) {
-        tomussRssUrl = rawRss.replace(/&amp;/g, '&').replace(/^http:\/\//i, 'https://');
-        try {
-          const rssRes = await fetchWithRedirects(jar, tomussRssUrl, {
-            headers: { Accept: 'application/rss+xml, application/xml, text/xml, */*' }
-          });
-          if (rssRes.text && /<(?:rss|feed|rdf:rdf)\b/i.test(rssRes.text)) {
-            tomussRss = rssRes.text;
-          }
-        } catch {
-          // Non-blocking
-        }
-      }
+  if (tomussHtml) {
+    const rssAbsMatch = tomussHtml.match(/https?:\/\/tomuss\.univ-lyon1\.fr\/[^\s"'<>]*rss[^\s"'<>]*/i);
+    const rssRelMatch = tomussHtml.match(/href=["']([^"']*\/rss[^"']*)["']/i);
+    const rawRss = rssAbsMatch
+      ? rssAbsMatch[0]
+      : rssRelMatch
+        ? new URL(rssRelMatch[1], authResult.url || TOMUSS_URL).toString()
+        : null;
+    if (rawRss) {
+      tomussRssUrl = rawRss.replace(/&amp;/g, '&').replace(/^http:\/\//i, 'https://');
     }
-  } catch {
-    // Non-blocking
   }
 
-  const detectedGroups = [...new Set([...(tomussProfile.structuredGroups || []), ...tomussProfile.groups, ...adeHints.groups])]
+  const detectedGroups = [...new Set([...(tomussProfile.structuredGroups || []), ...tomussProfile.groups])]
     .sort((a, b) => groupSpecificityRank(b) - groupSpecificityRank(a));
 
   const tryFetchValidIcs = async (url) => {
     const urlsToTry = [url];
-    // If current server clock resolves to an empty academic year, also try next academic year window
     if (/firstDate=\d{4}-08-18/.test(url)) {
       const m = url.match(/firstDate=(\d{4})-08-18/);
       if (m) {
@@ -1721,6 +1693,7 @@ export async function authenticateLyon1(username, password) {
     for (const candidateUrl of urlsToTry) {
       try {
         const r = await fetchWithRedirects(jar, candidateUrl, {
+          timeoutMs: 7000,
           headers: { Accept: 'text/calendar, text/plain, */*' }
         });
         if (r.text && r.text.toUpperCase().includes('BEGIN:VCALENDAR') && r.text.toUpperCase().includes('BEGIN:VEVENT')) {
@@ -1733,40 +1706,37 @@ export async function authenticateLyon1(username, password) {
     return null;
   };
 
-  let calendarUrl = null;
-  let icsContent = null;
-  const adeDiag = [];
-
-  // 1. Try direct ADE URL / linked resourceIds (skip dummy empty resource 33528)
-  const cleanResIds = adeHints.resourceIds.filter((id) => id && id !== '33528');
-  const directCandidates = [];
-  if (adeHints.icsUrl && !/[?&]resources=33528(?:&|$)/.test(adeHints.icsUrl)) {
-    directCandidates.push(adeHints.icsUrl);
-  }
-  if (cleanResIds.length > 0) {
-    directCandidates.push(buildAdeIcsUrl(cleanResIds, adeHints.projectId || '1'));
-  }
-  for (const url of directCandidates) {
-    const hit = await tryFetchValidIcs(url);
-    if (hit) {
-      calendarUrl = hit.url;
-      icsContent = hit.content;
-      adeDiag.push('direct_ok');
-      break;
+  // Run Tomuss RSS fetch & fast ADE timetable discovery IN PARALLEL so total latency stays ~2-4s!
+  const fetchRssTask = (async () => {
+    if (!tomussRssUrl) return null;
+    try {
+      const rssRes = await fetchWithRedirects(jar, tomussRssUrl, {
+        timeoutMs: 7000,
+        headers: { Accept: 'application/rss+xml, application/xml, text/xml, */*' }
+      });
+      if (rssRes.text && /<(?:rss|feed|rdf:rdf)\b/i.test(rssRes.text)) {
+        return rssRes.text;
+      }
+    } catch {
+      // Non-blocking
     }
-  }
+    return null;
+  })();
 
-  // 2. Check verified known Lyon 1 IUT groups across ALL detected groups
-  const knownGroups = {
-    G1S1B: '47168,12102',
-    G1S1A: '12096'
-  };
-  if (!icsContent && detectedGroups.length > 0) {
+  const discoverAdeTask = (async () => {
+    let calendarUrl = null;
+    let icsContent = null;
+    const adeDiag = [];
+    const knownGroups = {
+      G1S1B: '47168,12102',
+      G1S1A: '12096'
+    };
+
+    // Fast Path 1: Exact verified group from Tomuss (0 GWT round-trips -> ~0.6s!)
     for (const grp of detectedGroups) {
       const key = grp.toUpperCase().replace(/\s+/g, '');
       if (knownGroups[key]) {
-        const url = buildAdeIcsUrl(knownGroups[key], adeHints.projectId || '1');
-        const hit = await tryFetchValidIcs(url);
+        const hit = await tryFetchValidIcs(buildAdeIcsUrl(knownGroups[key], '1'));
         if (hit) {
           calendarUrl = hit.url;
           icsContent = hit.content;
@@ -1775,85 +1745,92 @@ export async function authenticateLyon1(username, password) {
         }
       }
     }
-  }
 
-  // 3. Search ADE GWT-RPC Trainee/Group folder for detected student groups
-  if (!icsContent && detectedGroups.length > 0) {
-    try {
-      const gwtSess = liveGwtSess || (await gwtEstablishSession(jar, adeHints.projectId || '1', EDT_DIRECT_INDEX_URL));
-      if (gwtSess?.ok) {
-        const cfg = await getGwtConfig();
-        const projectsToTry = [...new Set([gwtSess.projectId || adeHints.projectId || '1', ...(gwtSess.projectIds || []), '1'])].slice(0, 2);
-        for (const grp of detectedGroups.slice(0, 3)) {
-          if (icsContent) break;
-          const searchStr = buildAdeSearchString(grp);
-          const payload = [
-            '7', '0', '7',
-            EDT_GWT_BASE,
-            cfg.directPlanningStrong,
-            'com.adesoft.gwt.directplan.client.rpc.DirectPlanningServiceProxy',
-            'method12searchResource',
-            'J',
-            'java.lang.String/2004016611',
-            searchStr,
-            '1', '2', '3', '4', '2', '5', '6',
-            gwtSess.clientIdToken,
-            '7', ''
-          ].join('|');
-          const res = await callGwtRpc(jar, 'DirectPlanningServiceProxy', payload, gwtSess.targetPageUrl);
-          if (!res.parsed) continue;
-          const cands = extractTraineeCandidatesFromGwt(res.parsed, grp);
-          for (const c of cands.slice(0, 5)) {
-            if (icsContent) break;
-            for (const projId of projectsToTry) {
-              const candUrl = buildAdeIcsUrl(c.id, projId);
-              const hit = await tryFetchValidIcs(candUrl);
-              if (hit) {
-                calendarUrl = hit.url;
-                icsContent = hit.content;
-                adeDiag.push(`gwt_group_${c.id}`);
-                break;
+    // Fast Path 2: Single GWT session on ADE Direct (only if Fast Path 1 didn't match)
+    if (!icsContent) {
+      try {
+        const gwtSess = await gwtEstablishSession(jar, '1', EDT_DIRECT_INDEX_URL);
+        if (gwtSess?.ok) {
+          if (gwtSess.linkedResourceId && gwtSess.linkedResourceId !== '33528') {
+            const hit = await tryFetchValidIcs(buildAdeIcsUrl(gwtSess.linkedResourceId, gwtSess.projectId || '1'));
+            if (hit) {
+              calendarUrl = hit.url;
+              icsContent = hit.content;
+              adeDiag.push(`linked_${gwtSess.linkedResourceId}`);
+            }
+          }
+          if (!icsContent && detectedGroups.length > 0) {
+            const cfg = await getGwtConfig();
+            const projId = gwtSess.projectId || '1';
+            for (const grp of detectedGroups.slice(0, 2)) {
+              if (icsContent) break;
+              const searchStr = buildAdeSearchString(grp);
+              const payload = [
+                '7', '0', '7',
+                EDT_GWT_BASE,
+                cfg.directPlanningStrong,
+                'com.adesoft.gwt.directplan.client.rpc.DirectPlanningServiceProxy',
+                'method12searchResource',
+                'J',
+                'java.lang.String/2004016611',
+                searchStr,
+                '1', '2', '3', '4', '2', '5', '6',
+                gwtSess.clientIdToken,
+                '7', ''
+              ].join('|');
+              const res = await callGwtRpc(jar, 'DirectPlanningServiceProxy', payload, gwtSess.targetPageUrl);
+              if (!res.parsed) continue;
+              const cands = extractTraineeCandidatesFromGwt(res.parsed, grp);
+              for (const c of cands.slice(0, 3)) {
+                const hit = await tryFetchValidIcs(buildAdeIcsUrl(c.id, projId));
+                if (hit) {
+                  calendarUrl = hit.url;
+                  icsContent = hit.content;
+                  adeDiag.push(`gwt_${c.id}`);
+                  break;
+                }
               }
             }
           }
+        } else {
+          adeDiag.push(`gwt_${gwtSess?.stage || 'fail'}`);
         }
-      } else {
-        adeDiag.push(`gwt_fail_${gwtSess?.stage || 'null'}`);
+      } catch {
+        adeDiag.push('gwt_timeout');
       }
-    } catch {
-      adeDiag.push('gwt_ex');
     }
-  }
 
-  // 4. Exact Android parity fallback: unless Tomuss explicitly proved a different promo, load verified default 47168,12102
-  if (!icsContent) {
-    const defaultUrl = buildAdeIcsUrl('47168,12102', '1');
-    const hit = await tryFetchValidIcs(defaultUrl);
-    if (hit) {
-      calendarUrl = hit.url;
-      icsContent = hit.content;
-      adeDiag.push('default_47168');
-    } else {
-      adeDiag.push(`no_ics(groups=${detectedGroups.slice(0, 3).join(',')})`);
+    // Fast Path 3: Verified default fallback (Android parity)
+    if (!icsContent) {
+      const hit = await tryFetchValidIcs(buildAdeIcsUrl('47168,12102', '1'));
+      if (hit) {
+        calendarUrl = hit.url;
+        icsContent = hit.content;
+        adeDiag.push('default_47168');
+      }
     }
-  }
+
+    return { calendarUrl, icsContent, adeDiag };
+  })();
+
+  const [tomussRss, adeRes] = await Promise.all([fetchRssTask, discoverAdeTask]);
 
   return {
     ok: true,
     status: 200,
     user: {
-      username: username.trim(),
-      displayName: tomussProfile.displayName || formatUsernameFallback(username),
+      username: cleanUser,
+      displayName: tomussProfile.displayName || formatUsernameFallback(cleanUser),
       formation: tomussProfile.formation || 'Université Claude Bernard Lyon 1',
-      group: detectedGroups[0] || (icsContent ? 'G1S1B' : null),
+      group: detectedGroups[0] || (adeRes.icsContent ? 'G1S1B' : null),
       detectedGroups,
       ueCodes: tomussProfile.ueCodes,
-      projectId: adeHints.projectId || '1',
-      resourceIds: adeHints.resourceIds
+      projectId: '1',
+      resourceIds: []
     },
-    calendarUrl,
-    icsContent,
-    adeDiagnostic: adeDiag.join(';'),
+    calendarUrl: adeRes.calendarUrl,
+    icsContent: adeRes.icsContent,
+    adeDiagnostic: adeRes.adeDiag.join(';'),
     tomussHtml: extractCompactTomussHtml(tomussHtml),
     tomussRssUrl,
     tomussRss,
