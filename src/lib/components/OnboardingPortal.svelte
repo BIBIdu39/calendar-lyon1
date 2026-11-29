@@ -14,7 +14,6 @@
     ArrowRight,
     ArrowLeft,
     Link2,
-    Sparkles,
     X,
     FileUp,
     Mail,
@@ -233,9 +232,11 @@
     {/if}
 
     <div class="text-center space-y-2.5 pt-2">
-      <div class="w-14 h-14 rounded-[22px] bg-primary text-primary-fg mx-auto flex items-center justify-center shadow-lg">
-        <Sparkles size={26} />
-      </div>
+      <img
+        src="/icon-192.png"
+        alt="Douapp"
+        class="w-14 h-14 rounded-[18px] mx-auto shadow-lg object-cover"
+      />
       <div>
         <div class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-surface border border-border text-[11px] font-semibold text-text-muted mb-2">
           <Lock size={11} class="text-emerald-500" />
