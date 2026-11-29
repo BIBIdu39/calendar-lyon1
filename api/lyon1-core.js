@@ -1337,10 +1337,11 @@ function getAcademicDateBounds() {
 
 export function buildAdeIcsUrl(resourceIds, projectId = '1') {
   const { firstDate, lastDate } = getAcademicDateBounds();
-  const resParam = Array.isArray(resourceIds) ? resourceIds.join(',') : String(resourceIds);
-  return `https://edt.univ-lyon1.fr/jsp/custom/modules/plannings/anonymous_cal.jsp?resources=${encodeURIComponent(
-    resParam
-  )}&projectId=${encodeURIComponent(projectId)}&calType=ical&firstDate=${firstDate}&lastDate=${lastDate}`;
+  const resParam = (Array.isArray(resourceIds) ? resourceIds.join(',') : String(resourceIds))
+    .replace(/[^0-9,]/g, '');
+  return `https://edt.univ-lyon1.fr/jsp/custom/modules/plannings/anonymous_cal.jsp?resources=${resParam}&projectId=${encodeURIComponent(
+    projectId
+  )}&calType=ical&firstDate=${firstDate}&lastDate=${lastDate}`;
 }
 
 function extractHiddenInput(html, name) {
@@ -1822,11 +1823,25 @@ export async function authenticateLyon1(username, password) {
 
     // Fast Path 3: Verified default fallback (Android parity)
     if (!icsContent) {
-      const hit = await tryFetchValidIcs(buildAdeIcsUrl('47168,12102', '1'));
+      const fallbackUrl = buildAdeIcsUrl('47168,12102', '1');
+      const hit = await tryFetchValidIcs(fallbackUrl);
       if (hit) {
         calendarUrl = hit.url;
         icsContent = hit.content;
         adeDiag.push('default_47168');
+      } else {
+        // Keep the best URL configured even if edt.univ-lyon1.fr is temporarily down (e.g. nightly maintenance),
+        // so a simple pull-to-refresh recovers automatically once Lyon 1 ADE is back online!
+        let bestKnownUrl = fallbackUrl;
+        for (const grp of detectedGroups) {
+          const key = grp.toUpperCase().replace(/\s+/g, '');
+          if (knownGroups[key]) {
+            bestKnownUrl = buildAdeIcsUrl(knownGroups[key], '1');
+            break;
+          }
+        }
+        calendarUrl = bestKnownUrl;
+        adeDiag.push('Serveur ADE Lyon 1 temporairement injoignable — glisse vers le bas pour réessayer.');
       }
     }
 
@@ -2034,9 +2049,15 @@ export async function fetchLyon1Feed(targetUrl, sessionData) {
   }
 
   const jar = new CookieJar(sessionData || []);
-  const res = await fetchWithRedirects(jar, safeUrl, {
-    headers: { Accept: 'text/calendar, application/rss+xml, application/xml, text/xml, text/plain, */*' }
-  });
+  let res;
+  try {
+    res = await fetchWithRedirects(jar, safeUrl, {
+      timeoutMs: 8500,
+      headers: { Accept: 'text/calendar, application/rss+xml, application/xml, text/xml, text/plain, */*' }
+    });
+  } catch {
+    return { ok: false, error: 'Le serveur Lyon 1 ne répond pas actuellement (maintenance nocturne possible).' };
+  }
   if (!res || !res.text) {
     return { ok: false, error: 'Le serveur Lyon 1 a renvoyé une réponse vide.' };
   }

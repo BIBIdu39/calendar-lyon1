@@ -184,6 +184,7 @@ interface WebSetupRecord {
   tomussRssUrl?: string;
   hasAdeUrl?: boolean;
   hasTomussRssUrl?: boolean;
+  lastAdeDiagnostic?: string;
   studentGroup?: string;
   studentFormation?: string;
   projectId?: string;
@@ -351,6 +352,7 @@ export const nativeBridge = {
       quietHoursEnabled: false,
       studentGroup: webSetup.studentGroup || '',
       studentFormation: webSetup.studentFormation || '',
+      lastAdeDiagnostic: webSetup.lastAdeDiagnostic || '',
       adeCandidatesJson: '[]',
       adeSelectedResourceId: '',
       adeIcs: ls?.getItem(DEV_KEYS.ADE_ICS) || '',
@@ -410,6 +412,7 @@ export const nativeBridge = {
         tomussRssUrl: loginRes.tomussRssUrl || '',
         hasAdeUrl: Boolean(loginRes.calendarUrl || loginRes.icsContent),
         hasTomussRssUrl: Boolean(loginRes.tomussRssUrl || loginRes.tomussHtml),
+        lastAdeDiagnostic: loginRes.icsContent ? '' : loginRes.adeDiagnostic || '',
         studentGroup: loginRes.user?.group || '',
         studentFormation: loginRes.user?.formation || '',
         projectId: loginRes.user?.projectId || '1',
