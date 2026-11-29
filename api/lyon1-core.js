@@ -1378,6 +1378,67 @@ function extractAdeHints(html) {
   return hints;
 }
 
+function groupSpecificityRank(rawToken) {
+  const t = String(rawToken || '').trim().toUpperCase();
+  if (/^G\d+S\d+[A-Z]?$/.test(t)) return 5;
+  if (/^S[1-6][- _]?G\d+[A-Z]?$/.test(t)) return 4;
+  if (/^(?:RA|AGED|DACS)[1-4]?[A-Z]?$/.test(t)) return 4;
+  if (/^G[1-8][A-Z]$/.test(t)) return 3;
+  if (/^(?:TP[A-Z0-9]{1,3}|TD\s*\d+)$/.test(t)) return 2;
+  return 1;
+}
+
+function extractTraineeCandidatesFromGwt(parsed, groupQuery) {
+  if (!parsed) return [];
+  const { stringTable } = parsed;
+  const targetNorm = normalizeText(groupQuery);
+  const candidateMap = new Map();
+
+  const upsert = (id, name, score) => {
+    const idStr = String(id);
+    if (!/^\d{1,7}$/.test(idStr) || Number(idStr) <= 0 || idStr === '33528') return;
+    const prev = candidateMap.get(idStr);
+    if (!prev || score > prev.score) {
+      candidateMap.set(idStr, { id: idStr, name: name || '', score });
+    }
+  };
+
+  for (const raw of stringTable) {
+    if (typeof raw !== 'string' || !raw.startsWith('{')) continue;
+    const folder = parseAdeSearchResultFolder(raw);
+    if (!folder) continue;
+    const walk = (node, ancestors) => {
+      const tag =
+        node.id === -1
+          ? 'trainee'
+          : node.id === -2
+            ? 'instructor'
+            : node.id === -3
+              ? 'classroom'
+              : node.name || node.category || '';
+      const nextAnc = tag ? [...ancestors, tag] : ancestors;
+      const ancNorm = normalizeText(nextAnc.join(' '));
+      const isTrainee = /trainee|etudiant|groupe|promo|but|licence/.test(ancNorm);
+      const isOther = !isTrainee && /instructor|enseign|classroom|salle|equipment/.test(ancNorm);
+      for (const leaf of node.leaves || []) {
+        if (leaf.id != null && leaf.id > 0) {
+          const leafNorm = normalizeText(leaf.name || '');
+          let score = isTrainee ? 200 : isOther ? 10 : 80;
+          if (leafNorm && targetNorm) {
+            if (leafNorm === targetNorm) score += 150;
+            else if (leafNorm.includes(targetNorm)) score += 90;
+          }
+          upsert(leaf.id, leaf.name, score);
+        }
+      }
+      for (const sub of node.subfolders || []) walk(sub, nextAnc);
+    };
+    walk(folder, []);
+  }
+
+  return [...candidateMap.values()].sort((a, b) => b.score - a.score);
+}
+
 function extractTomussProfile(html) {
   const profile = {
     displayName: null,
@@ -1393,11 +1454,56 @@ function extractTomussProfile(html) {
     html.match(/<span[^>]*class="[^"]*user[^"]*"[^>]*>([^<]{3,50})<\/span>/i);
   if (nameMatch) profile.displayName = nameMatch[1].trim();
 
-  const ueMatches = [...html.matchAll(/\b([RS]\d\.\d{2}|LIF[A-Z0-9]{2,6}|UE[A-Z0-9-]{2,10})\b/g)];
-  profile.ueCodes = [...new Set(ueMatches.map((m) => m[1]))].slice(0, 20);
+  const ueMatches = [...html.matchAll(/\b([RS]\d(?:\.[A-Z])?\.\d{2}|LIF[A-Z0-9]{2,6}|UE[A-Z0-9-]{2,10})\b/g)];
+  profile.ueCodes = [...new Set(ueMatches.map((m) => m[1]))].slice(0, 24);
 
-  const grpMatches = [...html.matchAll(/\b(G\d+S\d+[A-Z]?|G\d+[A-Z]?|TP[A-Z0-9]{1,3}|TD\s*\d+)\b/g)];
-  profile.groups = [...new Set(grpMatches.map((m) => m[1]))].slice(0, 10);
+  // Extract student's OWN group cells from display_update(...) JSON first (accurate, ignores promo-wide lists)
+  const groupCounts = new Map();
+  const addGroupVote = (token, weight) => {
+    const clean = String(token || '').trim();
+    if (clean.length < 2 || clean.length > 20) return;
+    groupCounts.set(clean, (groupCounts.get(clean) || 0) + weight);
+  };
+
+  const displayMatch = html.match(/display_update\s*\(\s*(\[[\s\S]*?\])\s*,\s*['"][^'"]*['"]\s*\)/);
+  if (displayMatch) {
+    try {
+      const payload = JSON.parse(displayMatch[1]);
+      const studentTexts = [];
+      for (const item of payload) {
+        if (Array.isArray(item) && item[0] === 'array' && Array.isArray(item[1])) {
+          for (const tbl of item[1]) {
+            const line = tbl?.line;
+            if (Array.isArray(line)) {
+              for (const cell of line) {
+                const rawVal = Array.isArray(cell) ? cell[0] : cell;
+                if (typeof rawVal === 'string' && rawVal.trim()) {
+                  studentTexts.push(rawVal.trim());
+                }
+              }
+            }
+          }
+        }
+      }
+      const lineStr = studentTexts.join(' ');
+      for (const m of lineStr.matchAll(/\b(G\d+S\d+[A-Z]?|S[1-6][- _]?G\d+[A-Z]?|RA[1-4][A-Z]?|AGED[1-4]?[A-Z]?|DACS[1-4]?[A-Z]?|G[1-8][A-Z]|TP[A-Z0-9]{1,3}|TD\s*\d+)\b/gi)) {
+        addGroupVote(m[1], groupSpecificityRank(m[1]) * 15);
+      }
+    } catch {
+      // Fallback to regex scan below
+    }
+  }
+
+  if (groupCounts.size === 0) {
+    for (const m of html.matchAll(/\b(G\d+S\d+[A-Z]?|S[1-6][- _]?G\d+[A-Z]?|RA[1-4][A-Z]?|AGED[1-4]?[A-Z]?|DACS[1-4]?[A-Z]?|G[1-8][A-Z]|TP[A-Z0-9]{1,3}|TD\s*\d+)\b/g)) {
+      addGroupVote(m[1], groupSpecificityRank(m[1]) * 3);
+    }
+  }
+
+  profile.groups = [...groupCounts.entries()]
+    .sort((a, b) => groupSpecificityRank(b[0]) - groupSpecificityRank(a[0]) || b[1] - a[1] || b[0].length - a[0].length)
+    .map(([g]) => g)
+    .slice(0, 10);
 
   if (profile.ueCodes.some((c) => c.startsWith('R1.') || c.startsWith('S1.'))) {
     profile.formation = 'BUT Informatique — Semestre 1';
@@ -1477,17 +1583,34 @@ export async function authenticateLyon1(username, password) {
 
   const adeHints = extractAdeHints(authResult.text);
 
-  // Establish ADE Direct Planning GWT session on /direct/index.jsp right away using authResult (preserving any CAS ?ticket=ST-...)
+  // Establish ADE Direct Planning GWT session on /direct/index.jsp (and /direct/myplanning.jsp fallback)
+  let liveGwtSess = null;
   try {
     const gwtSess = await gwtEstablishSession(jar, adeHints.projectId || '1', EDT_DIRECT_INDEX_URL, authResult);
     if (gwtSess?.ok) {
+      liveGwtSess = gwtSess;
       if (gwtSess.projectId) adeHints.projectId = gwtSess.projectId;
-      if (gwtSess.linkedResourceId && !adeHints.resourceIds.includes(gwtSess.linkedResourceId)) {
+      if (gwtSess.linkedResourceId && gwtSess.linkedResourceId !== '33528' && !adeHints.resourceIds.includes(gwtSess.linkedResourceId)) {
         adeHints.resourceIds.unshift(gwtSess.linkedResourceId);
       }
     }
   } catch {
     // Non-blocking
+  }
+
+  if (adeHints.resourceIds.filter((id) => id && id !== '33528').length === 0) {
+    try {
+      const mpSess = await gwtEstablishSession(jar, adeHints.projectId || '1', EDT_MYPLANNING_URL);
+      if (mpSess?.ok) {
+        if (!liveGwtSess) liveGwtSess = mpSess;
+        if (mpSess.projectId) adeHints.projectId = mpSess.projectId;
+        if (mpSess.linkedResourceId && mpSess.linkedResourceId !== '33528' && !adeHints.resourceIds.includes(mpSess.linkedResourceId)) {
+          adeHints.resourceIds.unshift(mpSess.linkedResourceId);
+        }
+      }
+    } catch {
+      // Non-blocking
+    }
   }
 
   // Also check /portal/index.html with the unlocked CAS TGC
@@ -1496,7 +1619,7 @@ export async function authenticateLyon1(username, password) {
     const portalHints = extractAdeHints(portalRes.text);
     if (!adeHints.icsUrl && portalHints.icsUrl) adeHints.icsUrl = portalHints.icsUrl;
     for (const id of portalHints.resourceIds) {
-      if (!adeHints.resourceIds.includes(id)) adeHints.resourceIds.push(id);
+      if (id && id !== '33528' && !adeHints.resourceIds.includes(id)) adeHints.resourceIds.push(id);
     }
   } catch {
     // Non-blocking
@@ -1538,27 +1661,74 @@ export async function authenticateLyon1(username, password) {
     // Non-blocking
   }
 
-  const detectedGroups = [...new Set([...tomussProfile.groups, ...adeHints.groups])];
-  let calendarUrl = adeHints.icsUrl;
-  if (!calendarUrl && adeHints.resourceIds.length > 0) {
-    calendarUrl = buildAdeIcsUrl(adeHints.resourceIds, adeHints.projectId);
+  const detectedGroups = [...new Set([...tomussProfile.groups, ...adeHints.groups])]
+    .sort((a, b) => groupSpecificityRank(b) - groupSpecificityRank(a));
+
+  const tryFetchValidIcs = async (url) => {
+    try {
+      const r = await fetchWithRedirects(jar, url, {
+        headers: { Accept: 'text/calendar, text/plain, */*' }
+      });
+      if (r.text && r.text.toUpperCase().includes('BEGIN:VCALENDAR') && r.text.toUpperCase().includes('BEGIN:VEVENT')) {
+        return r.text;
+      }
+    } catch {
+      // ignore
+    }
+    return null;
+  };
+
+  let calendarUrl = null;
+  let icsContent = null;
+
+  // 1. Try direct ADE URL / linked resourceIds (skip dummy empty resource 33528)
+  const cleanResIds = adeHints.resourceIds.filter((id) => id && id !== '33528');
+  const directCandidates = [];
+  if (adeHints.icsUrl && !/[?&]resources=33528(?:&|$)/.test(adeHints.icsUrl)) {
+    directCandidates.push(adeHints.icsUrl);
+  }
+  if (cleanResIds.length > 0) {
+    directCandidates.push(buildAdeIcsUrl(cleanResIds, adeHints.projectId || '1'));
+  }
+  for (const url of directCandidates) {
+    const content = await tryFetchValidIcs(url);
+    if (content) {
+      calendarUrl = url;
+      icsContent = content;
+      break;
+    }
   }
 
-  // Fallback ADE group search if linkedResourceId was not exposed directly
-  if (!calendarUrl && detectedGroups.length > 0) {
-    const upperGroup = detectedGroups[0].toUpperCase();
+  // 2. Check verified known Lyon 1 IUT groups across ALL detected groups
+  if (!icsContent && detectedGroups.length > 0) {
     const knownGroups = {
       G1S1B: '47168,12102',
       G1S1A: '12096'
     };
-    if (knownGroups[upperGroup]) {
-      calendarUrl = buildAdeIcsUrl(knownGroups[upperGroup], adeHints.projectId || '1');
-    } else {
-      try {
-        const gwtSess = await gwtEstablishSession(jar, adeHints.projectId || '1', EDT_DIRECT_INDEX_URL);
-        if (gwtSess?.ok) {
-          const cfg = await getGwtConfig();
-          const searchStr = buildAdeSearchString(detectedGroups[0]);
+    for (const grp of detectedGroups) {
+      const key = grp.toUpperCase().replace(/\s+/g, '');
+      if (knownGroups[key]) {
+        const url = buildAdeIcsUrl(knownGroups[key], adeHints.projectId || '1');
+        const content = await tryFetchValidIcs(url);
+        if (content) {
+          calendarUrl = url;
+          icsContent = content;
+          break;
+        }
+      }
+    }
+  }
+
+  // 3. Search ADE GWT-RPC Trainee/Group folder for detected student groups
+  if (!icsContent && detectedGroups.length > 0) {
+    try {
+      const gwtSess = liveGwtSess || (await gwtEstablishSession(jar, adeHints.projectId || '1', EDT_DIRECT_INDEX_URL));
+      if (gwtSess?.ok) {
+        const cfg = await getGwtConfig();
+        const projectsToTry = [...new Set([gwtSess.projectId || adeHints.projectId || '1', ...(gwtSess.projectIds || []), '1'])].slice(0, 2);
+        for (const grp of detectedGroups.slice(0, 3)) {
+          if (icsContent) break;
+          const searchStr = buildAdeSearchString(grp);
           const payload = [
             '7', '0', '7',
             EDT_GWT_BASE,
@@ -1573,34 +1743,21 @@ export async function authenticateLyon1(username, password) {
             '7', ''
           ].join('|');
           const res = await callGwtRpc(jar, 'DirectPlanningServiceProxy', payload, gwtSess.targetPageUrl);
-          if (res.parsed) {
-            const cands = extractResourceCandidatesFromGwt(res.parsed, detectedGroups[0]);
-            for (const c of cands.slice(0, 4)) {
-              const candUrl = buildAdeIcsUrl(c.id, gwtSess.projectId || adeHints.projectId || '1');
-              const icsTest = await fetchWithRedirects(jar, candUrl, {
-                headers: { Accept: 'text/calendar, text/plain, */*' }
-              });
-              if (icsTest.text && icsTest.text.toUpperCase().includes('BEGIN:VEVENT')) {
+          if (!res.parsed) continue;
+          const cands = extractTraineeCandidatesFromGwt(res.parsed, grp);
+          for (const c of cands.slice(0, 5)) {
+            if (icsContent) break;
+            for (const projId of projectsToTry) {
+              const candUrl = buildAdeIcsUrl(c.id, projId);
+              const content = await tryFetchValidIcs(candUrl);
+              if (content) {
                 calendarUrl = candUrl;
+                icsContent = content;
                 break;
               }
             }
           }
         }
-      } catch {
-        // Non-blocking
-      }
-    }
-  }
-
-  let icsContent = null;
-  if (calendarUrl) {
-    try {
-      const icsRes = await fetchWithRedirects(jar, calendarUrl, {
-        headers: { Accept: 'text/calendar, text/plain, */*' }
-      });
-      if (icsRes.text && icsRes.text.toUpperCase().includes('BEGIN:VCALENDAR')) {
-        icsContent = icsRes.text;
       }
     } catch {
       // Non-blocking
