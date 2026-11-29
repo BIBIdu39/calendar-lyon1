@@ -15,6 +15,21 @@ const config = {
     adapter: adapter(),
     serviceWorker: {
       register: false
+    },
+    csp: {
+      mode: 'auto',
+      directives: {
+        'default-src': ['self'],
+        'script-src': ['self'],
+        'style-src': ['self', 'unsafe-inline'],
+        'img-src': ['self', 'data:', 'blob:'],
+        'font-src': ['self', 'data:'],
+        'connect-src': ['self', 'https://api.github.com'],
+        'object-src': ['none'],
+        'frame-src': ['none'],
+        'base-uri': ['self'],
+        'form-action': ['self']
+      }
     }
   }
 };

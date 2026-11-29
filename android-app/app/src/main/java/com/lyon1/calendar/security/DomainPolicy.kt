@@ -23,6 +23,11 @@ object DomainPolicy {
         RegexOption.IGNORE_CASE
     )
 
+    fun isExactCasHost(host: String?): Boolean {
+        val h = host?.trim()?.lowercase()?.trimEnd('.') ?: return false
+        return h == "cas.univ-lyon1.fr"
+    }
+
     fun isAllowedLyon1Host(host: String?): Boolean {
         val h = host?.trim()?.lowercase()?.trimEnd('.') ?: return false
         if (h.isEmpty() || PRIVATE_HOST_REGEX.matches(h) || h.endsWith(".local") || h.endsWith(".internal")) {
@@ -39,6 +44,7 @@ object DomainPolicy {
             return false
         }
         if (uri.scheme?.lowercase() != "https") return false
+        if (!uri.userInfo.isNullOrEmpty()) return false
         return isAllowedLyon1Host(uri.host)
     }
 
@@ -49,7 +55,18 @@ object DomainPolicy {
 
     fun isAllowedGithubReleaseDownloadUrl(url: String?): Boolean {
         val raw = url?.trim() ?: return false
-        return raw == GITHUB_RELEASES_PAGE || raw.startsWith(GITHUB_RELEASES_PREFIX)
+        val uri = try {
+            Uri.parse(raw)
+        } catch (_: Exception) {
+            return false
+        }
+        if (uri.scheme?.lowercase() != "https") return false
+        if (!uri.host.equals("github.com", ignoreCase = true)) return false
+        if (!uri.userInfo.isNullOrEmpty()) return false
+        val path = uri.path ?: return false
+        if (path.contains("..") || path.contains("\\")) return false
+        return path == "/BIBIdu39/calendar-lyon1/releases" ||
+            path.startsWith("/BIBIdu39/calendar-lyon1/releases/")
     }
 
     fun isAllowedGithubAssetRedirectHost(host: String?): Boolean {
@@ -60,7 +77,36 @@ object DomainPolicy {
 
     fun isAllowedAssetUrl(url: String?): Boolean {
         val raw = url?.trim() ?: return false
-        return raw.startsWith("$LOCAL_ASSET_ORIGIN/")
+        val uri = try {
+            Uri.parse(raw)
+        } catch (_: Exception) {
+            return false
+        }
+        if (uri.scheme?.lowercase() != "https") return false
+        if (!uri.userInfo.isNullOrEmpty()) return false
+        return uri.host.equals("appassets.androidplatform.net", ignoreCase = true)
+    }
+
+    fun isSafeExternalBrowserUrl(url: String?): Boolean {
+        val raw = url?.trim() ?: return false
+        if (raw.isEmpty() || raw.length > 2048) return false
+        val uri = try {
+            Uri.parse(raw)
+        } catch (_: Exception) {
+            return false
+        }
+        val scheme = uri.scheme?.lowercase() ?: return false
+        if (scheme == "mailto") {
+            val ssp = uri.schemeSpecificPart?.trim() ?: return false
+            return ssp.contains("@") && !ssp.contains("\r") && !ssp.contains("\n")
+        }
+        if (scheme != "https" && scheme != "http") return false
+        if (!uri.userInfo.isNullOrEmpty()) return false
+        val host = uri.host?.trim()?.lowercase()?.trimEnd('.') ?: return false
+        if (host.isEmpty() || PRIVATE_HOST_REGEX.matches(host) || host.endsWith(".local") || host.endsWith(".internal")) {
+            return false
+        }
+        return true
     }
 
     fun normalizeCalendarUrl(rawInput: String?): String {

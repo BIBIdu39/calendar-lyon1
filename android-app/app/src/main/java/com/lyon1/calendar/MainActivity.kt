@@ -5,6 +5,7 @@ import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -14,6 +15,7 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import java.io.ByteArrayInputStream
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
@@ -31,6 +33,10 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var webView: WebView
     private var pendingCasCallback: ((String) -> Unit)? = null
+    @Volatile
+    private var bridgeOriginTrusted: Boolean = true
+
+    fun isBridgeOriginTrusted(): Boolean = bridgeOriginTrusted
 
     private val casLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -85,6 +91,12 @@ class MainActivity : AppCompatActivity() {
             allowFileAccessFromFileURLs = false
             @Suppress("DEPRECATION")
             allowUniversalAccessFromFileURLs = false
+            @Suppress("DEPRECATION")
+            setGeolocationEnabled(false)
+            @Suppress("DEPRECATION")
+            saveFormData = false
+            javaScriptCanOpenWindowsAutomatically = false
+            setSupportMultipleWindows(false)
             mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
             cacheMode = WebSettings.LOAD_DEFAULT
             useWideViewPort = true
@@ -104,7 +116,10 @@ class MainActivity : AppCompatActivity() {
                     val mime = guessMimeType(candidate)
                     val encoding = if (isTextMime(mime)) "UTF-8" else null
                     val headers = mapOf(
-                        "Access-Control-Allow-Origin" to DomainPolicy.LOCAL_ASSET_ORIGIN
+                        "Access-Control-Allow-Origin" to DomainPolicy.LOCAL_ASSET_ORIGIN,
+                        "X-Content-Type-Options" to "nosniff",
+                        "Referrer-Policy" to "no-referrer",
+                        "X-Frame-Options" to "DENY"
                     )
                     return@PathHandler WebResourceResponse(mime, encoding, 200, "OK", headers, stream)
                 } catch (_: Exception) {
@@ -123,12 +138,39 @@ class MainActivity : AppCompatActivity() {
         webView.webChromeClient = WebChromeClient()
 
         webView.webViewClient = object : WebViewClient() {
+            override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                super.onPageStarted(view, url, favicon)
+                val trusted = DomainPolicy.isAllowedAssetUrl(url)
+                bridgeOriginTrusted = trusted
+                if (!trusted && !url.isNullOrBlank()) {
+                    SafeLog.w("Stopped untrusted navigation inside main WebView")
+                    view?.stopLoading()
+                    view?.loadUrl("${DomainPolicy.LOCAL_ASSET_ORIGIN}/")
+                }
+            }
+
             override fun shouldInterceptRequest(
                 view: WebView?,
                 request: WebResourceRequest?
             ): WebResourceResponse? {
-                val url = request?.url ?: return null
-                return assetLoader.shouldInterceptRequest(url)
+                val uri = request?.url ?: return null
+                val urlStr = uri.toString()
+                if (DomainPolicy.isAllowedAssetUrl(urlStr)) {
+                    return assetLoader.shouldInterceptRequest(uri)
+                }
+                val scheme = uri.scheme?.lowercase()
+                if (scheme == "http" || scheme == "https" || scheme == "file" || scheme == "content") {
+                    SafeLog.w("Blocked external subresource request inside main WebView")
+                    return WebResourceResponse(
+                        "text/plain",
+                        "UTF-8",
+                        403,
+                        "Forbidden",
+                        mapOf("X-Content-Type-Options" to "nosniff"),
+                        ByteArrayInputStream(ByteArray(0))
+                    )
+                }
+                return null
             }
 
             override fun shouldOverrideUrlLoading(
@@ -139,14 +181,11 @@ class MainActivity : AppCompatActivity() {
                 if (DomainPolicy.isAllowedAssetUrl(url)) {
                     return false
                 }
-                if (DomainPolicy.isAllowedGithubReleaseDownloadUrl(url)) {
-                    try {
-                        startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
-                    } catch (_: Exception) {
-                    }
+                if (DomainPolicy.isSafeExternalBrowserUrl(url)) {
+                    openInSystemBrowser(url)
                     return true
                 }
-                SafeLog.w("Blocked external navigation inside main WebView")
+                SafeLog.w("Blocked unsafe navigation inside main WebView")
                 return true
             }
         }
@@ -217,8 +256,39 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    fun openInSystemBrowser(url: String) {
+        if (!DomainPolicy.isSafeExternalBrowserUrl(url)) {
+            SafeLog.w("Blocked unsafe external browser URL")
+            return
+        }
+        try {
+            val parsedUri = Uri.parse(url)
+            val intent = Intent(Intent.ACTION_VIEW, parsedUri).apply {
+                if (parsedUri.scheme.equals("http", ignoreCase = true) ||
+                    parsedUri.scheme.equals("https", ignoreCase = true)
+                ) {
+                    addCategory(Intent.CATEGORY_BROWSABLE)
+                }
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(intent)
+        } catch (_: Exception) {
+        }
+    }
+
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
         webView.saveState(outState)
+    }
+
+    override fun onDestroy() {
+        bridgeOriginTrusted = false
+        try {
+            webView.removeJavascriptInterface("LaDouappNative")
+            webView.stopLoading()
+            webView.destroy()
+        } catch (_: Exception) {
+        }
+        super.onDestroy()
     }
 }

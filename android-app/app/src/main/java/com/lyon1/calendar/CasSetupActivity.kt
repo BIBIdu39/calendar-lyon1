@@ -96,11 +96,16 @@ class CasSetupActivity : AppCompatActivity() {
     private var directCasFallbackStarted = false
     private var isFinishingSetup = false
     private var silentTimeoutRunnable: Runnable? = null
+    @Volatile
+    private var currentPageHost: String = ""
 
     private inner class CasMailConsentBridge {
         @JavascriptInterface
         fun onMailConsentCredentials(username: String?, password: String?) {
             if (!enableMailSetup) return
+            if (isFinishingSetup || stage != Stage.TOMUSS || !DomainPolicy.isExactCasHost(currentPageHost)) {
+                return
+            }
             val u = username?.trim() ?: ""
             val p = password ?: ""
             if (u.isNotEmpty() && p.isNotEmpty()) {
@@ -111,6 +116,9 @@ class CasSetupActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun onCasLoginSubmitted() {
+            if (isFinishingSetup || stage != Stage.TOMUSS || !DomainPolicy.isExactCasHost(currentPageHost)) {
+                return
+            }
             runOnUiThread {
                 if (!isFinishingSetup && stage == Stage.TOMUSS) {
                     showLoadingOverlay(
@@ -218,14 +226,20 @@ class CasSetupActivity : AppCompatActivity() {
         wv.settings.apply {
             javaScriptEnabled = true
             domStorageEnabled = true
+            databaseEnabled = false
             allowFileAccess = false
             allowContentAccess = false
             @Suppress("DEPRECATION")
             allowFileAccessFromFileURLs = false
             @Suppress("DEPRECATION")
             allowUniversalAccessFromFileURLs = false
+            @Suppress("DEPRECATION")
+            setGeolocationEnabled(false)
+            javaScriptCanOpenWindowsAutomatically = false
+            setSupportMultipleWindows(false)
             mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
             cacheMode = WebSettings.LOAD_NO_CACHE
+            @Suppress("DEPRECATION")
             saveFormData = false
             @Suppress("DEPRECATION")
             savePassword = false
@@ -241,8 +255,15 @@ class CasSetupActivity : AppCompatActivity() {
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 super.onPageStarted(view, url, favicon)
                 if (isFinishingSetup || url.isNullOrBlank()) return
+                if (!DomainPolicy.isAllowedLyon1Url(url)) {
+                    currentPageHost = ""
+                    SafeLog.w("Stopped non-Lyon1 navigation inside CAS setup WebView")
+                    view?.stopLoading()
+                    return
+                }
                 val host = android.net.Uri.parse(url).host?.lowercase() ?: ""
-                if (!host.contains("cas.univ-lyon1.fr")) {
+                currentPageHost = host
+                if (!DomainPolicy.isExactCasHost(host)) {
                     showLoadingOverlay(
                         headline = "Récupération de tes données…",
                         detail = "Synchronisation de tes notes et de ton emploi du temps…"
@@ -260,7 +281,7 @@ class CasSetupActivity : AppCompatActivity() {
                     return true
                 }
                 val host = request.url?.host?.lowercase() ?: ""
-                if (!host.contains("cas.univ-lyon1.fr")) {
+                if (!DomainPolicy.isExactCasHost(host)) {
                     showLoadingOverlay(
                         headline = "Récupération de tes données…",
                         detail = "Synchronisation de tes notes et de ton emploi du temps…"
@@ -317,8 +338,10 @@ class CasSetupActivity : AppCompatActivity() {
     }
 
     private fun handlePageFinished(wv: WebView, url: String) {
+        if (!DomainPolicy.isAllowedLyon1Url(url)) return
         val host = android.net.Uri.parse(url).host?.lowercase() ?: return
-        if (host.contains("cas.univ-lyon1.fr")) {
+        currentPageHost = host
+        if (DomainPolicy.isExactCasHost(host)) {
             when (stage) {
                 Stage.TOMUSS -> {
                     statusLabel.text = "Connecte-toi sur le portail CAS Lyon 1…"
@@ -484,6 +507,10 @@ class CasSetupActivity : AppCompatActivity() {
             }
 
             stage = Stage.ADE_DISCOVERY
+            try {
+                wv.removeJavascriptInterface("LaDouappCasMail")
+            } catch (_: Exception) {
+            }
             val summaryTag = listOfNotNull(
                 detectedProfile.formation,
                 detectedProfile.groups.firstOrNull()

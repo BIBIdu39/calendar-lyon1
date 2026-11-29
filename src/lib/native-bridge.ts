@@ -1,3 +1,5 @@
+import { isSafeExternalUrl } from './security/sanitize.ts';
+
 export interface NativeBootstrapState {
   isAndroidNative: boolean;
   appVersion: string;
@@ -97,6 +99,7 @@ interface LaDouappAndroidInterface {
   requestNotificationPermission(): void;
   checkGithubUpdate(reqId: string, force: boolean): void;
   openExternalReleaseUrl(url: string): void;
+  openExternalBrowserUrl?(url: string): void;
   downloadAndInstallApk(reqId: string, url: string): void;
 }
 
@@ -1057,9 +1060,20 @@ export const nativeBridge = {
   },
 
   openExternalReleaseUrl(url: string): void {
+    if (!isSafeExternalUrl(url)) return;
     const native = getNative();
     if (native) {
       native.openExternalReleaseUrl(url);
+    } else if (typeof window !== 'undefined') {
+      window.open(url, '_blank', 'noopener,noreferrer');
+    }
+  },
+
+  openExternalUrl(url: string): void {
+    if (!isSafeExternalUrl(url)) return;
+    const native = getNative();
+    if (native && typeof native.openExternalBrowserUrl === 'function') {
+      native.openExternalBrowserUrl(url);
     } else if (typeof window !== 'undefined') {
       window.open(url, '_blank', 'noopener,noreferrer');
     }
@@ -1069,6 +1083,9 @@ export const nativeBridge = {
     url: string,
     onProgress?: (percent: number) => void
   ): Promise<{ ok: boolean; status?: string; message?: string; error?: string }> {
+    if (!isSafeExternalUrl(url)) {
+      return { ok: false, error: 'URL de mise à jour invalide.' };
+    }
     const native = getNative();
     if (!native || typeof native.downloadAndInstallApk !== 'function') {
       if (typeof window !== 'undefined') {

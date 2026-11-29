@@ -2,6 +2,7 @@ package com.lyon1.calendar
 
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.VibrationEffect
@@ -47,8 +48,19 @@ class LaDouappBridge(
     private val vault = SecureVault(activity)
     private val cache = LocalCacheStore(activity)
 
+    private fun isTrustedCall(): Boolean {
+        if (!activity.isBridgeOriginTrusted()) {
+            SafeLog.w("Blocked bridge call from untrusted WebView origin")
+            return false
+        }
+        return true
+    }
+
     @JavascriptInterface
-    fun getBootstrapState(): String = buildBootstrapJson(targetService = null).toString()
+    fun getBootstrapState(): String {
+        if (!isTrustedCall()) return "{}"
+        return buildBootstrapJson(targetService = null).toString()
+    }
 
     private fun buildBootstrapJson(targetService: String?): JSONObject {
         val includeAde = targetService == null || targetService == "ade"
@@ -123,6 +135,7 @@ class LaDouappBridge(
 
     @JavascriptInterface
     fun startCasSetup(reqId: String, enableMail: Boolean) {
+        if (!isTrustedCall()) return
         activity.runOnUiThread {
             activity.launchCasSetup(enableMail) { resultJson ->
                 resolveCallback(reqId, resultJson)
@@ -132,6 +145,7 @@ class LaDouappBridge(
 
     @JavascriptInterface
     fun saveManualConfig(reqId: String, rawAdeUrl: String, rawTomussRssUrl: String) {
+        if (!isTrustedCall()) return
         scope.launch {
             val adeUrl = DomainPolicy.normalizeCalendarUrl(rawAdeUrl)
             val tomussUrl = rawTomussRssUrl.trim()
@@ -181,6 +195,7 @@ class LaDouappBridge(
 
     @JavascriptInterface
     fun syncAll(reqId: String, force: Boolean) {
+        if (!isTrustedCall()) return
         scope.launch {
             val summary = SyncEngine.syncAll(activity, isManual = force)
             val payload = JSONObject(summary.toJson()).apply {
@@ -193,6 +208,7 @@ class LaDouappBridge(
 
     @JavascriptInterface
     fun syncService(reqId: String, service: String) {
+        if (!isTrustedCall()) return
         scope.launch {
             val safeService = when (service) {
                 "ade", "tomuss", "mail" -> service
@@ -209,6 +225,7 @@ class LaDouappBridge(
 
     @JavascriptInterface
     fun selectAdeCandidate(reqId: String, resourceId: String, projectId: String, groupName: String) {
+        if (!isTrustedCall()) return
         scope.launch {
             val cleanRes = resourceId.trim()
             val cleanProj = projectId.trim().ifEmpty { "1" }
@@ -253,6 +270,7 @@ class LaDouappBridge(
 
     @JavascriptInterface
     fun configureMail(reqId: String, host: String, port: Int, username: String, password: String) {
+        if (!isTrustedCall()) return
         scope.launch {
             val outcome = ImapMailClient.testAndSaveCredentials(
                 context = activity,
@@ -274,6 +292,7 @@ class LaDouappBridge(
 
     @JavascriptInterface
     fun disconnectMail(reqId: String) {
+        if (!isTrustedCall()) return
         scope.launch {
             vault.clearMailOnly()
             val payload = JSONObject().apply {
@@ -286,6 +305,7 @@ class LaDouappBridge(
 
     @JavascriptInterface
     fun sendMail(reqId: String, to: String, subject: String, body: String, fromAddress: String) {
+        if (!isTrustedCall()) return
         scope.launch {
             val outcome = ImapMailClient.sendMail(
                 context = activity,
@@ -306,6 +326,7 @@ class LaDouappBridge(
 
     @JavascriptInterface
     fun fetchSentMails(reqId: String) {
+        if (!isTrustedCall()) return
         scope.launch {
             val outcome = ImapMailClient.fetchSentFolder(activity)
             val payload = JSONObject().apply {
@@ -319,6 +340,7 @@ class LaDouappBridge(
 
     @JavascriptInterface
     fun fetchOlderMails(reqId: String, oldestUid: Long) {
+        if (!isTrustedCall()) return
         scope.launch {
             val outcome = ImapMailClient.fetchOlderInboxMessages(activity, oldestUid)
             val payload = JSONObject().apply {
@@ -333,6 +355,7 @@ class LaDouappBridge(
 
     @JavascriptInterface
     fun markMailsAsRead(uidsJson: String) {
+        if (!isTrustedCall()) return
         scope.launch {
             val uids = mutableListOf<Long>()
             try {
@@ -351,6 +374,7 @@ class LaDouappBridge(
 
     @JavascriptInterface
     fun fetchTeacherSchedule(reqId: String, teacherName: String, explicitResourceId: String) {
+        if (!isTrustedCall()) return
         scope.launch {
             val outcome = AdeGwtExtractor.discoverTeacherSchedule(
                 teacherName = teacherName,
@@ -373,6 +397,7 @@ class LaDouappBridge(
 
     @JavascriptInterface
     fun triggerHaptic(kind: String) {
+        if (!isTrustedCall()) return
         activity.runOnUiThread {
             try {
                 val vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -427,6 +452,7 @@ class LaDouappBridge(
 
     @JavascriptInterface
     fun updateSyncSettings(intervalMinutes: Int, quietHoursEnabled: Boolean) {
+        if (!isTrustedCall()) return
         vault.syncIntervalMinutes = intervalMinutes.coerceIn(15, 120)
         vault.quietHoursEnabled = quietHoursEnabled
         LaDouappSyncWorker.schedule(activity, forceUpdate = true)
@@ -434,6 +460,7 @@ class LaDouappBridge(
 
     @JavascriptInterface
     fun sendTestNotification(reqId: String) {
+        if (!isTrustedCall()) return
         scope.launch {
             if (!NotificationHelper.hasNotificationPermission(activity)) {
                 activity.runOnUiThread {
@@ -461,6 +488,7 @@ class LaDouappBridge(
 
     @JavascriptInterface
     fun logoutAll(reqId: String) {
+        if (!isTrustedCall()) return
         scope.launch {
             vault.clearAll()
             val payload = JSONObject().apply {
@@ -473,16 +501,30 @@ class LaDouappBridge(
 
     @JavascriptInterface
     fun saveUiPrefs(json: String) {
-        cache.writeUiPrefsJson(json)
+        if (!isTrustedCall()) return
+        if (json.length > MAX_UI_PREFS_CHARS) return
+        try {
+            JSONObject(json)
+            cache.writeUiPrefsJson(json)
+        } catch (_: Exception) {
+        }
     }
 
     @JavascriptInterface
     fun saveNotesState(json: String) {
-        cache.writeNotesStateJson(json)
+        if (!isTrustedCall()) return
+        if (json.length > MAX_NOTES_STATE_CHARS) return
+        try {
+            JSONObject(json)
+            cache.writeNotesStateJson(json)
+        } catch (_: Exception) {
+        }
     }
 
     @JavascriptInterface
     fun saveLocalAdeIcs(rawIcs: String) {
+        if (!isTrustedCall()) return
+        if (rawIcs.length > MAX_ICS_CHARS) return
         if (rawIcs.contains("BEGIN:VCALENDAR", ignoreCase = true)) {
             cache.writeAdeIcs(rawIcs)
         }
@@ -490,6 +532,7 @@ class LaDouappBridge(
 
     @JavascriptInterface
     fun requestNotificationPermission() {
+        if (!isTrustedCall()) return
         activity.runOnUiThread {
             activity.requestPostNotificationsIfNeeded()
         }
@@ -497,6 +540,7 @@ class LaDouappBridge(
 
     @JavascriptInterface
     fun checkGithubUpdate(reqId: String, force: Boolean) {
+        if (!isTrustedCall()) return
         scope.launch {
             val now = System.currentTimeMillis()
             val dayMs = 24L * 3_600_000L
@@ -631,15 +675,25 @@ class LaDouappBridge(
 
     @JavascriptInterface
     fun openExternalReleaseUrl(url: String) {
+        if (!isTrustedCall()) return
         if (!DomainPolicy.isAllowedGithubReleaseDownloadUrl(url)) {
             SafeLog.w("Blocked external URL outside GitHub releases")
             return
         }
         activity.runOnUiThread {
-            try {
-                activity.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
-            } catch (_: Exception) {
-            }
+            activity.openInSystemBrowser(url)
+        }
+    }
+
+    @JavascriptInterface
+    fun openExternalBrowserUrl(url: String) {
+        if (!isTrustedCall()) return
+        if (!DomainPolicy.isSafeExternalBrowserUrl(url)) {
+            SafeLog.w("Blocked unsafe external browser URL from bridge")
+            return
+        }
+        activity.runOnUiThread {
+            activity.openInSystemBrowser(url)
         }
     }
 
@@ -648,6 +702,7 @@ class LaDouappBridge(
 
     @JavascriptInterface
     fun downloadAndInstallApk(reqId: String, apkUrl: String) {
+        if (!isTrustedCall()) return
         scope.launch {
             if (!DomainPolicy.isAllowedGithubReleaseDownloadUrl(apkUrl)) {
                 resolveCallback(reqId, errorJson("URL de mise à jour refusée."))
@@ -705,26 +760,34 @@ class LaDouappBridge(
                                 val body = resp.body ?: throw IllegalStateException("Fichier APK vide.")
                                 val totalBytes = body.contentLength()
                                 val tmpFile = File(updatesDir, "LaDouapp-update.apk.part")
-                                body.byteStream().use { input ->
-                                    FileOutputStream(tmpFile).use { out ->
-                                        val buf = ByteArray(16384)
-                                        var written = 0L
-                                        var lastPct = 2
-                                        while (true) {
-                                            val n = input.read(buf)
-                                            if (n <= 0) break
-                                            out.write(buf, 0, n)
-                                            written += n
-                                            if (totalBytes > 0L) {
-                                                val pct = ((written * 96L) / totalBytes).toInt().coerceIn(3, 98)
-                                                if (pct >= lastPct + 2) {
-                                                    lastPct = pct
-                                                    emitUpdateProgress(pct)
+                                try {
+                                    body.byteStream().use { input ->
+                                        FileOutputStream(tmpFile).use { out ->
+                                            val buf = ByteArray(16384)
+                                            var written = 0L
+                                            var lastPct = 2
+                                            while (true) {
+                                                val n = input.read(buf)
+                                                if (n <= 0) break
+                                                written += n
+                                                if (written > MAX_APK_BYTES) {
+                                                    throw IllegalStateException("Fichier APK trop volumineux.")
+                                                }
+                                                out.write(buf, 0, n)
+                                                if (totalBytes > 0L) {
+                                                    val pct = ((written * 96L) / totalBytes).toInt().coerceIn(3, 98)
+                                                    if (pct >= lastPct + 2) {
+                                                        lastPct = pct
+                                                        emitUpdateProgress(pct)
+                                                    }
                                                 }
                                             }
+                                            out.flush()
                                         }
-                                        out.flush()
                                     }
+                                } catch (e: Exception) {
+                                    tmpFile.delete()
+                                    throw e
                                 }
                                 if (tmpFile.length() < 300_000L) {
                                     tmpFile.delete()
@@ -736,6 +799,20 @@ class LaDouappBridge(
                                 if (magic[0] != 0x50.toByte() || magic[1] != 0x4B.toByte()) {
                                     tmpFile.delete()
                                     throw IllegalStateException("Le fichier téléchargé n'est pas un APK valide.")
+                                }
+                                // Verify APK packageName matches this application
+                                val archiveInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                    activity.packageManager.getPackageArchiveInfo(
+                                        tmpFile.absolutePath,
+                                        PackageManager.PackageInfoFlags.of(0L)
+                                    )
+                                } else {
+                                    @Suppress("DEPRECATION")
+                                    activity.packageManager.getPackageArchiveInfo(tmpFile.absolutePath, 0)
+                                }
+                                if (archiveInfo == null || archiveInfo.packageName != activity.packageName) {
+                                    tmpFile.delete()
+                                    throw IllegalStateException("L'APK téléchargé ne correspond pas à Douapp.")
                                 }
                                 if (apkFile.exists()) apkFile.delete()
                                 if (!tmpFile.renameTo(apkFile)) {
@@ -813,7 +890,7 @@ class LaDouappBridge(
                     reqId,
                     JSONObject()
                         .put("ok", false)
-                        .put("error", e.message ?: "Téléchargement direct impossible — ouverture dans le navigateur.")
+                        .put("error", "Téléchargement direct impossible — ouverture dans le navigateur.")
                         .toString()
                 )
             }
@@ -823,6 +900,7 @@ class LaDouappBridge(
     private fun emitUpdateProgress(percent: Int) {
         val clamped = percent.coerceIn(0, 100)
         activity.runOnUiThread {
+            if (!activity.isBridgeOriginTrusted()) return@runOnUiThread
             webView.evaluateJavascript(
                 "window.__ladouappUpdateProgress && window.__ladouappUpdateProgress($clamped);",
                 null
@@ -831,9 +909,11 @@ class LaDouappBridge(
     }
 
     private fun resolveCallback(reqId: String, jsonPayload: String) {
+        if (!REQ_ID_REGEX.matches(reqId)) return
         val safeReqId = JSONObject.quote(reqId)
         val safePayload = JSONObject.quote(jsonPayload)
         activity.runOnUiThread {
+            if (!activity.isBridgeOriginTrusted()) return@runOnUiThread
             webView.evaluateJavascript(
                 "window.__ladouappResolve && window.__ladouappResolve($safeReqId, $safePayload);",
                 null
@@ -843,4 +923,12 @@ class LaDouappBridge(
 
     private fun errorJson(msg: String): String =
         JSONObject().put("ok", false).put("error", msg).toString()
+
+    companion object {
+        private val REQ_ID_REGEX = Regex("^[a-zA-Z0-9_-]{1,64}$")
+        private const val MAX_UI_PREFS_CHARS = 512 * 1024
+        private const val MAX_NOTES_STATE_CHARS = 2 * 1024 * 1024
+        private const val MAX_ICS_CHARS = 5 * 1024 * 1024
+        private const val MAX_APK_BYTES = 100L * 1024L * 1024L
+    }
 }

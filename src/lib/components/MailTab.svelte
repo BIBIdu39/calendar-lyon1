@@ -3,6 +3,7 @@
   import { notesStore } from '$lib/notes/notesStore.svelte';
   import { nativeBridge } from '$lib/native-bridge';
   import { registerBackHandler } from '$lib/back-handler';
+  import { sanitizePlainText, tokenizeTextWithSafeLinks } from '$lib/security/sanitize';
   import type { MailMessage } from '$lib/mail/types';
   import { onMount } from 'svelte';
   import PullToRefresh from '$lib/components/PullToRefresh.svelte';
@@ -474,6 +475,9 @@
     {@const peerLabel = isSent ? (msg.to || 'Destinataire') : msg.from}
     {@const cat = isSent ? null : categorizeMail(msg)}
     {@const isMoodle = !isSent && isMoodleOrSystemAvatar(msg)}
+    {@const safeBodyTokens = tokenizeTextWithSafeLinks(
+      sanitizePlainText(msg.body || msg.snippet || '(Message vide)') || '(Message vide)'
+    )}
     <div class="flex-1 flex flex-col overflow-hidden bg-surface">
       <div class="px-5 pt-4 pb-3 flex items-center justify-between gap-2 border-b border-border-subtle shrink-0">
         <button
@@ -535,7 +539,19 @@
         </div>
 
         <div class="pt-3 border-t border-border-subtle text-[13.5px] leading-relaxed whitespace-pre-wrap break-words select-text text-text/90">
-          {msg.body || msg.snippet || '(Message vide)'}
+          {#each safeBodyTokens as token}
+            {#if token.type === 'link'}
+              <button
+                type="button"
+                onclick={() => nativeBridge.openExternalUrl(token.href)}
+                class="inline text-left text-blue-600 dark:text-blue-400 underline break-all hover:opacity-80"
+              >
+                {token.label}
+              </button>
+            {:else}
+              {token.value}
+            {/if}
+          {/each}
         </div>
       </div>
     </div>

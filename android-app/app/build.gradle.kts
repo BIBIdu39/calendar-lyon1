@@ -9,7 +9,7 @@ android {
 
     defaultConfig {
         applicationId = "com.lyon1.calendar"
-        minSdk = 24
+        minSdk = 29
         targetSdk = 34
         versionCode = (System.getenv("APP_VERSION_CODE")?.toIntOrNull() ?: 220)
         versionName = (System.getenv("APP_VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "2.2.0")
@@ -45,7 +45,11 @@ android {
     }
 
     buildTypes {
+        debug {
+            isDebuggable = true
+        }
         release {
+            isDebuggable = false
             isMinifyEnabled = false
             val keystorePath = System.getenv("KEYSTORE_PATH")
             if (!keystorePath.isNullOrBlank()) {

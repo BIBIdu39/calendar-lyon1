@@ -22,6 +22,12 @@ import { validateLyon1FeedUrl, isLyon1Host, normalizeCalendarUrl } from '../src/
 import { encodeProfileToQR, decodeQRToProfile } from '../src/lib/notes/qrShareService.ts';
 import { DEFAULT_NOTES_SETTINGS } from '../src/lib/notes/types.ts';
 import { isNewerSemver } from '../src/lib/updater.ts';
+import {
+  sanitizeExternalHtml,
+  sanitizePlainText,
+  isSafeExternalUrl,
+  tokenizeTextWithSafeLinks
+} from '../src/lib/security/sanitize.ts';
 
 test('Domain policy allows only HTTPS *.univ-lyon1.fr hosts and upgrades http Lyon 1 URLs safely', () => {
   assert.equal(isLyon1Host('edt.univ-lyon1.fr'), true);
@@ -623,4 +629,43 @@ test('sanitizeAndDeduplicateSemesters merges duplicate subjects with fewer grade
   assert.equal(math.grades.length, 2);
   assert.ok(ues.some((u) => u.code === 'R1.01-1'));
   assert.ok(ues.some((u) => u.code === 'R1.01-2'));
+});
+
+test('XSS sanitization strips scripts, iframes, event handlers, and dangerous protocols', () => {
+  const dirty =
+    '<p>Bonjour</p><script>window.LaDouappNative.logoutAll("1")</script>' +
+    '<iframe src="https://evil.test"></iframe>' +
+    '<object data="evil.swf"></object><embed src="evil.swf">' +
+    '<img src="x" onerror="alert(1)">' +
+    '<a href="javascript:alert(1)">click</a>';
+
+  const sanitizedHtml = sanitizeExternalHtml(dirty);
+  assert.equal(/<script/i.test(sanitizedHtml), false);
+  assert.equal(/<iframe/i.test(sanitizedHtml), false);
+  assert.equal(/<object/i.test(sanitizedHtml), false);
+  assert.equal(/<embed/i.test(sanitizedHtml), false);
+  assert.equal(/onerror/i.test(sanitizedHtml), false);
+  assert.equal(/javascript:/i.test(sanitizedHtml), false);
+
+  const plain = sanitizePlainText(dirty);
+  assert.equal(/<script/i.test(plain), false);
+  assert.equal(/LaDouappNative/i.test(plain), false);
+  assert.ok(plain.includes('Bonjour'));
+
+  assert.equal(isSafeExternalUrl('https://moodle.univ-lyon1.fr/course/123'), true);
+  assert.equal(isSafeExternalUrl('http://example.org/docs'), true);
+  assert.equal(isSafeExternalUrl('mailto:prof@univ-lyon1.fr'), true);
+  assert.equal(isSafeExternalUrl('javascript:alert(1)'), false);
+  assert.equal(isSafeExternalUrl('data:text/html,<script>alert(1)</script>'), false);
+  assert.equal(isSafeExternalUrl('file:///etc/passwd'), false);
+  assert.equal(isSafeExternalUrl('intent://scan/#Intent;end'), false);
+  assert.equal(isSafeExternalUrl('http://127.0.0.1:8080/admin'), false);
+  assert.equal(isSafeExternalUrl('http://localhost/test'), false);
+
+  const tokens = tokenizeTextWithSafeLinks(
+    'Voir https://moodle.univ-lyon1.fr/mod/page et javascript:alert(1) merci.'
+  );
+  const links = tokens.filter((t) => t.type === 'link');
+  assert.equal(links.length, 1);
+  assert.equal(links[0].href, 'https://moodle.univ-lyon1.fr/mod/page');
 });

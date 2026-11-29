@@ -29,7 +29,8 @@ object Lyon1HttpClient {
         OkHttpClient.Builder()
             .connectTimeout(10, TimeUnit.SECONDS)
             .readTimeout(15, TimeUnit.SECONDS)
-            .followRedirects(true)
+            .followRedirects(false)
+            .followSslRedirects(false)
             .build()
     }
 
@@ -76,39 +77,68 @@ object Lyon1HttpClient {
         allowedHostPredicate: (String) -> Boolean
     ): FetchResult {
         return try {
-            val reqBuilder = Request.Builder()
-                .url(url)
-                .header("User-Agent", DomainPolicy.USER_AGENT)
-                .header("Accept", extraAccept)
+            var currentUrl = url
+            for (hop in 0..5) {
+                val reqBuilder = Request.Builder()
+                    .url(currentUrl)
+                    .header("User-Agent", DomainPolicy.USER_AGENT)
+                    .header("Accept", extraAccept)
 
-            if (!etag.isNullOrBlank()) {
-                reqBuilder.header("If-None-Match", etag)
-            }
-            if (!lastModified.isNullOrBlank()) {
-                reqBuilder.header("If-Modified-Since", lastModified)
-            }
-
-            client.newCall(reqBuilder.build()).execute().use { resp ->
-                val finalHost = resp.request.url.host
-                if (!allowedHostPredicate(finalHost)) {
-                    return FetchResult.NetworkError("Redirection vers un domaine non autorisé.")
+                if (hop == 0 && !etag.isNullOrBlank()) {
+                    reqBuilder.header("If-None-Match", etag)
+                }
+                if (hop == 0 && !lastModified.isNullOrBlank()) {
+                    reqBuilder.header("If-Modified-Since", lastModified)
                 }
 
-                when (resp.code) {
-                    304 -> FetchResult.NotModified
-                    401, 403, 404, 410 -> FetchResult.AuthOrFeedExpired(resp.code)
-                    429, 500, 502, 503, 504 -> FetchResult.RateLimitedOrServerError(resp.code)
-                    in 200..299 -> {
-                        val body = resp.body?.string() ?: ""
-                        FetchResult.Success(
-                            body = body,
-                            etag = resp.header("ETag"),
-                            lastModified = resp.header("Last-Modified")
-                        )
+                var nextRedirectUrl: String? = null
+                var terminal: FetchResult? = null
+
+                client.newCall(reqBuilder.build()).execute().use { resp ->
+                    val finalHost = resp.request.url.host
+                    if (resp.request.url.scheme != "https" || !allowedHostPredicate(finalHost)) {
+                        terminal = FetchResult.NetworkError("Redirection vers un domaine non autorisé.")
+                        return@use
                     }
-                    else -> FetchResult.NetworkError("Erreur HTTP ${resp.code}")
+
+                    if (resp.code in 300..399 && resp.code != 304) {
+                        val loc = resp.header("Location")
+                        val resolved = if (!loc.isNullOrBlank()) resp.request.url.resolve(loc) else null
+                        if (resolved == null ||
+                            resolved.scheme != "https" ||
+                            !allowedHostPredicate(resolved.host)
+                        ) {
+                            terminal = FetchResult.NetworkError("Redirection vers un domaine non autorisé.")
+                        } else {
+                            nextRedirectUrl = resolved.toString()
+                        }
+                        return@use
+                    }
+
+                    terminal = when (resp.code) {
+                        304 -> FetchResult.NotModified
+                        401, 403, 404, 410 -> FetchResult.AuthOrFeedExpired(resp.code)
+                        429, 500, 502, 503, 504 -> FetchResult.RateLimitedOrServerError(resp.code)
+                        in 200..299 -> {
+                            val body = resp.body?.string() ?: ""
+                            FetchResult.Success(
+                                body = body,
+                                etag = resp.header("ETag"),
+                                lastModified = resp.header("Last-Modified")
+                            )
+                        }
+                        else -> FetchResult.NetworkError("Erreur HTTP ${resp.code}")
+                    }
+                }
+
+                if (terminal != null) return terminal!!
+                if (nextRedirectUrl != null) {
+                    currentUrl = nextRedirectUrl!!
+                } else {
+                    break
                 }
             }
+            FetchResult.NetworkError("Trop de redirections HTTP.")
         } catch (e: Exception) {
             SafeLog.w("HTTP request failed: ${e.javaClass.simpleName}")
             FetchResult.NetworkError("Impossible de joindre le serveur.")

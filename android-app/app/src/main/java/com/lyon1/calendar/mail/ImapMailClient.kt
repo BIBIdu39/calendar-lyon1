@@ -188,6 +188,7 @@ object ImapMailClient {
             var transport: Transport? = null
             try {
                 val props = Properties().apply {
+                    put("mail.debug", "false")
                     if (useSsl) {
                         put("mail.transport.protocol", "smtps")
                         put("mail.smtps.host", host)
@@ -244,12 +245,7 @@ object ImapMailClient {
                 )
             } catch (e: Exception) {
                 SafeLog.w("SMTP send attempt failed on port $port: ${e.javaClass.simpleName}")
-                val detail = e.message?.take(120)?.trim()
-                lastError = if (!detail.isNullOrBlank()) {
-                    "Envoi impossible : $detail"
-                } else {
-                    "Impossible d'envoyer le message via $host."
-                }
+                lastError = "Impossible d'envoyer le message via $host."
             } finally {
                 try {
                     transport?.close()
@@ -268,6 +264,7 @@ object ImapMailClient {
         cachedByUid: Map<Long, JSONObject>
     ): MailSyncOutcome {
         val props = Properties().apply {
+            put("mail.debug", "false")
             put("mail.store.protocol", "imaps")
             put("mail.imaps.host", host)
             put("mail.imaps.port", port.toString())
@@ -468,6 +465,7 @@ object ImapMailClient {
         val cachedByUid = parseCachedMessagesByUid(cache.readMailsJson())
 
         val props = Properties().apply {
+            put("mail.debug", "false")
             put("mail.store.protocol", "imaps")
             put("mail.imaps.host", host)
             put("mail.imaps.port", port.toString())
@@ -652,6 +650,7 @@ object ImapMailClient {
         var inbox: Folder? = null
         try {
             val props = Properties().apply {
+                put("mail.debug", "false")
                 put("mail.store.protocol", "imaps")
                 put("mail.imaps.host", host)
                 put("mail.imaps.port", port.toString())
@@ -703,6 +702,7 @@ object ImapMailClient {
         val cachedByUid = parseCachedMessagesByUid(cache.readSentMailsJson())
 
         val props = Properties().apply {
+            put("mail.debug", "false")
             put("mail.store.protocol", "imaps")
             put("mail.imaps.host", host)
             put("mail.imaps.port", port.toString())
@@ -901,6 +901,7 @@ object ImapMailClient {
         var sentFolder: Folder? = null
         try {
             val props = Properties().apply {
+                put("mail.debug", "false")
                 put("mail.store.protocol", "imaps")
                 put("mail.imaps.host", host)
                 put("mail.imaps.port", port.toString())
@@ -1043,8 +1044,8 @@ object ImapMailClient {
 
     private fun stripHtml(html: String): String {
         return html
-            .replace(Regex("(?is)<style.*?>.*?</style>"), " ")
-            .replace(Regex("(?is)<script.*?>.*?</script>"), " ")
+            .replace(Regex("(?is)<!--.*?-->"), " ")
+            .replace(Regex("(?is)<(style|script|iframe|object|embed|applet|svg|math|noscript|head)\\b[^>]*>.*?</\\1>"), " ")
             .replace(Regex("(?i)<br\\s*/?>"), "\n")
             .replace(Regex("(?i)</(p|div|li|tr|h[1-6])>"), "\n")
             .replace(Regex("<[^>]+>"), " ")
