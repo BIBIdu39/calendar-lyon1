@@ -369,7 +369,7 @@ export function createCalendarStore() {
 
   async function loadPreferences() {
     try {
-      const boot = nativeBridge.getBootstrapState();
+      const boot = await nativeBridge.loadBootstrapState();
       applyBootstrap(boot, 'all');
     } finally {
       hydrated = true;

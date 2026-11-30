@@ -1,7 +1,15 @@
 package com.lyon1.calendar.security
 
 import android.content.Context
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import android.util.AtomicFile
 import java.io.File
+import java.security.KeyStore
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
 
 /**
  * Offline-first local file cache stored strictly inside app-private filesDir (allowBackup="false").
@@ -12,11 +20,11 @@ class LocalCacheStore(private val context: Context) {
 
     fun readAdeIcs(): String = readText(FILE_ADE_ICS)
     fun writeAdeIcs(ics: String) = writeText(FILE_ADE_ICS, ics)
-    fun hasAdeIcs(): Boolean = file(FILE_ADE_ICS).let { it.exists() && it.length() > 0 }
+    fun hasAdeIcs(): Boolean = readAdeIcs().isNotBlank()
 
     fun readTomussHtml(): String = readText(FILE_TOMUSS_HTML)
     fun writeTomussHtml(html: String) = writeText(FILE_TOMUSS_HTML, html)
-    fun hasTomussSnapshot(): Boolean = file(FILE_TOMUSS_HTML).let { it.exists() && it.length() > 0 }
+    fun hasTomussSnapshot(): Boolean = readTomussHtml().isNotBlank()
 
     fun readTomussRss(): String = readText(FILE_TOMUSS_RSS)
     fun writeTomussRss(xml: String) = writeText(FILE_TOMUSS_RSS, xml)
@@ -31,13 +39,18 @@ class LocalCacheStore(private val context: Context) {
         writeText(FILE_TOMUSS_RSS_IDS, ids.joinToString("\n"))
     }
 
+    fun readSyncState(): String = readText(FILE_SYNC_STATE).ifBlank { "{}" }
+    fun writeSyncState(json: String) = writeText(FILE_SYNC_STATE, json)
+
     fun readMailsJson(): String = readText(FILE_MAIL_JSON).ifBlank { "[]" }
     fun writeMailsJson(json: String) = writeText(FILE_MAIL_JSON, json)
     fun readSentMailsJson(): String = readText(FILE_SENT_MAIL_JSON).ifBlank { "[]" }
     fun writeSentMailsJson(json: String) = writeText(FILE_SENT_MAIL_JSON, json)
-    fun clearMails() {
-        file(FILE_MAIL_JSON).delete()
-        file(FILE_SENT_MAIL_JSON).delete()
+    fun clearMails() = synchronized(storageLock) {
+        listOf(FILE_MAIL_JSON, FILE_SENT_MAIL_JSON).forEach { name ->
+            AtomicFile(file(name)).delete()
+            File(context.filesDir, "$name.tmp").delete()
+        }
     }
 
     fun readUiPrefsJson(): String = readText(FILE_UI_PREFS).ifBlank { "{}" }
@@ -46,7 +59,7 @@ class LocalCacheStore(private val context: Context) {
     fun readNotesStateJson(): String = readText(FILE_NOTES_STATE).ifBlank { "{}" }
     fun writeNotesStateJson(json: String) = writeText(FILE_NOTES_STATE, json)
 
-    fun clearAll() {
+    fun clearAll() = synchronized(storageLock) {
         listOf(
             FILE_ADE_ICS,
             FILE_TOMUSS_HTML,
@@ -55,29 +68,85 @@ class LocalCacheStore(private val context: Context) {
             FILE_MAIL_JSON,
             FILE_SENT_MAIL_JSON,
             FILE_UI_PREFS,
-            FILE_NOTES_STATE
-        ).forEach { file(it).delete() }
+            FILE_NOTES_STATE,
+            FILE_SYNC_STATE
+        ).forEach { name ->
+            AtomicFile(file(name)).delete()
+            File(context.filesDir, "$name.tmp").delete()
+        }
     }
 
-    private fun readText(name: String): String {
-        return try {
-            val f = file(name)
-            if (f.exists()) f.readText(Charsets.UTF_8) else ""
+    private fun readText(name: String): String = synchronized(storageLock) {
+        val target = AtomicFile(file(name))
+        try {
+            val stored = target.readFully()
+            if (stored.size >= FORMAT.size &&
+                stored.copyOfRange(0, FORMAT.size).contentEquals(FORMAT)
+            ) {
+                val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                val nonceEnd = FORMAT.size + NONCE_BYTES
+                cipher.init(Cipher.DECRYPT_MODE, cacheKey(), GCMParameterSpec(128, stored.copyOfRange(FORMAT.size, nonceEnd)))
+                cipher.updateAAD(name.toByteArray(Charsets.UTF_8))
+                cipher.doFinal(stored, nonceEnd, stored.size - nonceEnd).toString(Charsets.UTF_8)
+            } else {
+                val previous = stored.toString(Charsets.UTF_8)
+                writeText(name, previous)
+                previous
+            }
         } catch (_: Exception) {
             ""
         }
     }
 
-    private fun writeText(name: String, content: String) {
-        try {
-            val tmp = File(context.filesDir, "$name.tmp")
-            tmp.writeText(content, Charsets.UTF_8)
-            tmp.renameTo(file(name))
+    private fun writeText(name: String, content: String): Boolean = synchronized(storageLock) {
+        val target = AtomicFile(file(name))
+        val encrypted = try {
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.ENCRYPT_MODE, cacheKey())
+            cipher.updateAAD(name.toByteArray(Charsets.UTF_8))
+            FORMAT + cipher.iv + cipher.doFinal(content.toByteArray(Charsets.UTF_8))
         } catch (_: Exception) {
+            return@synchronized false
+        }
+        val stream = try {
+            target.startWrite()
+        } catch (_: Exception) {
+            return@synchronized false
+        }
+        try {
+            stream.write(encrypted)
+            stream.fd.sync()
+            target.finishWrite(stream)
+            val committed = target.readFully().contentEquals(encrypted)
+            if (committed) File(context.filesDir, "$name.tmp").delete()
+            committed
+        } catch (_: Exception) {
+            target.failWrite(stream)
+            false
+        }
+    }
+
+    private fun cacheKey(): SecretKey {
+        val keyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        (keyStore.getKey(KEY_ALIAS, null) as? SecretKey)?.let { return it }
+        return KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore").run {
+            init(
+                KeyGenParameterSpec.Builder(KEY_ALIAS, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
+                    .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                    .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                    .setKeySize(256)
+                    .build()
+            )
+            generateKey()
         }
     }
 
     companion object {
+        private val storageLock = Any()
+        private val FORMAT = byteArrayOf(68, 79, 85, 65, 80, 80, 1)
+        private const val NONCE_BYTES = 12
+        private const val KEY_ALIAS = "douapp_cache_v1"
+        private const val FILE_SYNC_STATE = "sync_state.json"
         private const val FILE_ADE_ICS = "cache_ade.ics"
         private const val FILE_TOMUSS_HTML = "cache_tomuss_html.txt"
         private const val FILE_TOMUSS_RSS = "cache_tomuss_rss.xml"

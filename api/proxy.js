@@ -1,50 +1,28 @@
-// @ts-nocheck
-import { validateExternalCalendarUrl } from './lyon1-core.js';
+import { fetchWithRedirects } from '../server/lyon1-core.js';
+import { calendarUrl, isCalendar } from '../server/outbound.js';
+import { prepareRequest, publicError, RequestError } from '../server/api-request.js';
+import { chargeRate } from '../server/web-session.js';
 
 export default async function handler(req, res) {
-  res.setHeader('X-Content-Type-Options', 'nosniff');
-  res.setHeader('Cache-Control', 'no-store, private');
-  res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
-
-  const origin = req.headers?.origin;
-  if (origin) {
-    res.setHeader('Access-Control-Allow-Origin', origin);
-    res.setHeader('Vary', 'Origin');
-  }
-
-  if (req.method === 'OPTIONS') {
-    return res.status(200).end();
-  }
-
-  const { url } = req.query;
-  if (!url) {
-    return res.status(400).send('Paramètre url manquant');
-  }
-
   try {
-    const targetUrl = validateExternalCalendarUrl(decodeURIComponent(String(url)), false);
-
-    const response = await fetch(targetUrl, {
-      headers: {
-        'User-Agent':
-          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
-        Accept: 'text/calendar, text/plain, */*'
-      }
-    });
-
-    if (!response.ok) {
-      return res.status(response.status).send(`Le serveur universitaire a renvoyé HTTP ${response.status}`);
+    if (!prepareRequest(req, res, 'GET')) return;
+    let url;
+    try {
+      url = calendarUrl(req.query?.url);
+    } catch {
+      throw new RequestError(400, 'URL de calendrier invalide.');
     }
-
-    const text = await response.text();
-    if (!text.toUpperCase().includes('BEGIN:VCALENDAR')) {
-      return res.status(422).send('La réponse distante ne contient pas de calendrier iCalendar valide.');
+    if (process.env.NODE_ENV === 'production') await chargeRate(req, 'public-calendar', null, 60);
+    const result = await fetchWithRedirects(null, url.toString(), {
+      policy: 'public-calendar',
+      headers: { Accept: 'text/calendar, text/plain' }
+    }, 5);
+    if (!result.res.ok || !isCalendar(result.text)) {
+      throw new RequestError(422, 'La réponse distante ne contient pas de calendrier iCalendar valide.');
     }
-
     res.setHeader('Content-Type', 'text/calendar; charset=utf-8');
-    return res.status(200).send(text);
-  } catch (err) {
-    return res.status(400).send(err?.message || 'Erreur proxy');
+    return res.status(200).send(result.text);
+  } catch (error) {
+    return publicError(res, error);
   }
 }

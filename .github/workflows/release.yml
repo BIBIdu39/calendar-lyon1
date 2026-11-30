@@ -3,6 +3,8 @@ name: Manual Android Release Reminder
 on:
   workflow_dispatch:
 
+permissions: {}
+
 jobs:
   info:
     runs-on: ubuntu-latest

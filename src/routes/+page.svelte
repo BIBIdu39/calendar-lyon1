@@ -5,20 +5,20 @@
     getEventTheme,
     MODERN_PALETTES,
     TEACHER_GRADIENTS
-  } from '$lib/store.svelte';
-  import { notesStore } from '$lib/notes/notesStore.svelte';
-  import { mailStore } from '$lib/mail/mailStore.svelte';
-  import { nativeBridge } from '$lib/native-bridge';
-  import { registerBackHandler, dispatchNativeBack } from '$lib/back-handler';
-  import type { CourseEvent, CourseType, HomeworkItem, TeacherGradientId } from '$lib/types';
-  import { checkGithubUpdate, type UpdateCheckResult } from '$lib/updater';
-  import OnboardingPortal from '$lib/components/OnboardingPortal.svelte';
-  import NotesTab from '$lib/components/NotesTab.svelte';
-  import MailTab from '$lib/components/MailTab.svelte';
-  import AddHomeworkSheet from '$lib/components/AddHomeworkSheet.svelte';
-  import EventBottomSheet from '$lib/components/EventBottomSheet.svelte';
-  import TeacherWeekView from '$lib/components/TeacherWeekView.svelte';
-  import PullToRefresh from '$lib/components/PullToRefresh.svelte';
+  } from '#lib/store.svelte.ts';
+  import { notesStore } from '#lib/notes/notesStore.svelte.ts';
+  import { mailStore } from '#lib/mail/mailStore.svelte.ts';
+  import { nativeBridge } from '#lib/native-bridge.ts';
+  import { registerBackHandler, dispatchNativeBack } from '#lib/back-handler.ts';
+  import type { CourseEvent, CourseType, HomeworkItem, TeacherGradientId } from '#lib/types.ts';
+  import { checkGithubUpdate, type UpdateCheckResult } from '#lib/updater.ts';
+  import OnboardingPortal from '#lib/components/OnboardingPortal.svelte';
+  import NotesTab from '#lib/components/NotesTab.svelte';
+  import MailTab from '#lib/components/MailTab.svelte';
+  import AddHomeworkSheet from '#lib/components/AddHomeworkSheet.svelte';
+  import EventBottomSheet from '#lib/components/EventBottomSheet.svelte';
+  import TeacherWeekView from '#lib/components/TeacherWeekView.svelte';
+  import PullToRefresh from '#lib/components/PullToRefresh.svelte';
   import {
     ChevronLeft,
     ChevronRight,

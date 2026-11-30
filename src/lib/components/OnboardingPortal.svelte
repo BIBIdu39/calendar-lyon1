@@ -1,10 +1,10 @@
 <script lang="ts">
-  import { calendarStore } from '$lib/store.svelte';
-  import { notesStore } from '$lib/notes/notesStore.svelte';
-  import { nativeBridge } from '$lib/native-bridge';
-  import { registerBackHandler } from '$lib/back-handler';
+  import { calendarStore } from '#lib/store.svelte.ts';
+  import { notesStore } from '#lib/notes/notesStore.svelte.ts';
+  import { nativeBridge } from '#lib/native-bridge.ts';
+  import { registerBackHandler } from '#lib/back-handler.ts';
   import { onMount } from 'svelte';
-  import { validateLyon1FeedUrl } from '$lib/domain-policy';
+  import { validateLyon1FeedUrl } from '#lib/domain-policy.ts';
   import {
     ShieldCheck,
     Lock,

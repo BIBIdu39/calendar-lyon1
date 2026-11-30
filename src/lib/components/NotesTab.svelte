@@ -4,18 +4,18 @@
     type NotifAlertMode,
     type NotifDetailMode,
     type SubjectSortOption
-  } from '$lib/notes/notesStore.svelte';
-  import { IUT_DEPARTMENTS } from '$lib/notes/iutDepartments';
+  } from '#lib/notes/notesStore.svelte.ts';
+  import { IUT_DEPARTMENTS } from '#lib/notes/iutDepartments.ts';
   import {
     computeUEAverage,
     getGradeOutOf20,
     parseExamCoef
-  } from '$lib/notes/gradeCalculator';
-  import type { UE } from '$lib/notes/types';
-  import { nativeBridge } from '$lib/native-bridge';
-  import { registerBackHandler } from '$lib/back-handler';
+  } from '#lib/notes/gradeCalculator.ts';
+  import type { UE } from '#lib/notes/types.ts';
+  import { nativeBridge } from '#lib/native-bridge.ts';
+  import { registerBackHandler } from '#lib/back-handler.ts';
   import { onMount } from 'svelte';
-  import PullToRefresh from '$lib/components/PullToRefresh.svelte';
+  import PullToRefresh from '#lib/components/PullToRefresh.svelte';
   import {
     Search,
     X,

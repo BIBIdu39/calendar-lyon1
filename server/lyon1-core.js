@@ -2,6 +2,8 @@
 // Core server-side connector for Université Claude Bernard Lyon 1 (CAS + ADE Direct Planning + Tomuss)
 // Stateless: credentials are forwarded directly over HTTPS to cas.univ-lyon1.fr and never stored server-side.
 
+import { calendarUrl, isCalendar, isLyon1WebHost, isRss, requestHttps } from './outbound.js';
+
 const USER_AGENT =
   'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36';
 
@@ -12,40 +14,8 @@ const EDT_PORTAL_URL = 'https://edt.univ-lyon1.fr/portal/index.html';
 const EDT_GWT_BASE = 'https://edt.univ-lyon1.fr/direct/gwtdirectplanning/';
 const TOMUSS_URL = 'https://tomuss.univ-lyon1.fr/';
 
-const PRIVATE_IP_OR_HOST_RE =
-  /^(localhost|127\.|10\.|192\.168\.|169\.254\.|0\.0\.0\.0|172\.(1[6-9]|2\d|3[0-1])\.|\[?::1\]?|\[?fe80:|\[?fc00:|\[?fd)/i;
-
-export function isLyon1Host(hostname) {
-  const h = (hostname || '').toLowerCase();
-  return h === 'univ-lyon1.fr' || h.endsWith('.univ-lyon1.fr');
-}
-
 export function validateExternalCalendarUrl(rawUrl, requireLyon1 = false) {
-  let urlStr = String(rawUrl || '').trim();
-  if (urlStr.startsWith('webcal://')) urlStr = urlStr.replace(/^webcal:\/\//i, 'https://');
-  if (urlStr.startsWith('webcals://')) urlStr = urlStr.replace(/^webcals:\/\//i, 'https://');
-
-  let parsed;
-  try {
-    parsed = new URL(urlStr);
-  } catch {
-    throw new Error('URL de calendrier invalide.');
-  }
-
-  if (parsed.protocol !== 'https:') {
-    throw new Error('Seules les URLs HTTPS sécurisées sont autorisées.');
-  }
-
-  const host = parsed.hostname.toLowerCase();
-  if (PRIVATE_IP_OR_HOST_RE.test(host) || host.endsWith('.local') || host.endsWith('.internal')) {
-    throw new Error('Adresse hôte interdite par la politique de sécurité.');
-  }
-
-  if (requireLyon1 && !isLyon1Host(host)) {
-    throw new Error('Seuls les serveurs officiels univ-lyon1.fr peuvent recevoir une session authentifiée.');
-  }
-
-  return parsed.toString();
+  return calendarUrl(rawUrl, requireLyon1 ? 'lyon1' : 'public').toString();
 }
 
 function normalizeCookiePath(path) {
@@ -61,13 +31,11 @@ class CookieJar {
     // Array of { domain, path, name, value }
     this.entries = [];
     if (Array.isArray(initial)) {
-      this.entries = initial
-        .filter((c) => c && c.domain && c.name && c.value)
-        .map((c) => ({
-          domain: String(c.domain).toLowerCase().replace(/^\./, ''),
-          path: normalizeCookiePath(c.path),
-          name: String(c.name),
-          value: String(c.value)
+      initial.slice(0, 100)
+        .filter((c) => typeof c?.domain === 'string' && typeof c.name === 'string')
+        .forEach((c) => this.setCookie(c.domain, c.path, c.name, c.value, {
+          hostOnly: c.hostOnly ?? c.domain !== 'univ-lyon1.fr',
+          expiresAt: c.expiresAt
         }));
     } else if (initial && typeof initial === 'object') {
       // Backwards-compatible with old { domain: { name: value } } format
@@ -83,19 +51,20 @@ class CookieJar {
     }
   }
 
-  setCookie(domain, path, name, value) {
+  setCookie(domain, path, name, value, { hostOnly = true, expiresAt } = {}) {
     const d = String(domain).toLowerCase().replace(/^\./, '');
-    const p = normalizeCookiePath(path);
+    const p = normalizeCookiePath(typeof path === 'string' && path.startsWith('/') && path.length <= 512 ? path : '/');
+    if ((!isLyon1WebHost(d) && d !== 'univ-lyon1.fr') ||
+        !/^[!#$%&'*+.^_`|~0-9A-Za-z-]{1,128}$/.test(name) ||
+        typeof value !== 'string' || value.length > 4096 || /[\x00-\x20\x7f;,]/.test(value)) return;
     const idx = this.entries.findIndex((c) => c.domain === d && c.path === p && c.name === name);
-    if (!value || value === '""') {
+    if (!value || value === '""' || (Number.isFinite(expiresAt) && expiresAt <= Date.now())) {
       if (idx >= 0) this.entries.splice(idx, 1);
       return;
     }
-    if (idx >= 0) {
-      this.entries[idx].value = value;
-    } else {
-      this.entries.push({ domain: d, path: p, name, value });
-    }
+    const entry = { domain: d, path: p, name, value, hostOnly: hostOnly !== false, expiresAt };
+    if (idx >= 0) this.entries[idx] = entry;
+    else if (this.entries.length < 100) this.entries.push(entry);
   }
 
   clearCookiesFor(domain, pathPrefix = null) {
@@ -132,20 +101,29 @@ class CookieJar {
       const value = nameVal.slice(eqIdx + 1).trim();
 
       let domain = parsed.hostname;
-      let path = '/';
-      let expired = false;
+      let path = parsed.pathname.slice(0, parsed.pathname.lastIndexOf('/')) || '/';
+      let hostOnly = true;
+      let expiresAt;
+      let maxAge;
       for (const attr of attrs) {
         const lower = attr.toLowerCase();
         if (lower.startsWith('domain=')) {
           domain = attr.slice(7).trim().replace(/^\./, '');
+          hostOnly = false;
         } else if (lower.startsWith('path=')) {
           path = attr.slice(5).trim() || '/';
-        } else if (lower === 'max-age=0' || lower.includes('expires=thu, 01 jan 1970')) {
-          expired = true;
+        } else if (lower.startsWith('max-age=')) {
+          maxAge = Number(attr.slice(8));
+        } else if (lower.startsWith('expires=')) {
+          expiresAt = Date.parse(attr.slice(8));
         }
       }
 
-      this.setCookie(domain, path, name, expired ? '' : value);
+      domain = domain.toLowerCase();
+      if (parsed.hostname === domain || parsed.hostname.endsWith('.' + domain)) {
+        if (Number.isFinite(maxAge)) expiresAt = Date.now() + maxAge * 1000;
+        this.setCookie(domain, path, name, value, { hostOnly, expiresAt });
+      }
     }
   }
 
@@ -162,10 +140,10 @@ class CookieJar {
     // Prefer more specific paths first (RFC 6265)
     const matching = this.entries
       .filter((c) => {
-        const hostOk = host === c.domain || host.endsWith('.' + c.domain);
+        const hostOk = host === c.domain || (!c.hostOnly && host.endsWith('.' + c.domain));
         const pathOk =
           c.path === '/' || pathname === c.path || pathname.startsWith(c.path + '/');
-        return hostOk && pathOk;
+        return hostOk && pathOk && (!Number.isFinite(c.expiresAt) || c.expiresAt > Date.now());
       })
       .sort((a, b) => b.path.length - a.path.length);
 
@@ -190,16 +168,24 @@ class CookieJar {
   }
 }
 
-async function fetchWithRedirects(jar, url, options = {}, maxHops = 10) {
+export function sanitizeLyon1Cookies(entries) {
+  return new CookieJar(Array.isArray(entries) ? entries : []).toJSON();
+}
+
+export async function fetchWithRedirects(jar, url, options = {}, maxHops = 10) {
   let currentUrl = url;
   let currentMethod = options.method || 'GET';
   let currentBody = options.body;
   let currentHeaders = { ...(options.headers || {}) };
   const hops = [];
+  const deadline = AbortSignal.timeout(options.timeoutMs || 9000);
+  const policy = options.policy || 'lyon1';
 
   for (let hop = 0; hop < maxHops; hop++) {
+    const destination = calendarUrl(currentUrl, policy);
+    currentUrl = destination.toString();
     hops.push(currentUrl);
-    const cookieHeader = jar.headerFor(currentUrl);
+    const cookieHeader = policy === 'lyon1' ? jar?.headerFor(currentUrl) : '';
     const headers = {
       'User-Agent': USER_AGENT,
       Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
@@ -208,28 +194,27 @@ async function fetchWithRedirects(jar, url, options = {}, maxHops = 10) {
     };
     if (cookieHeader) headers.Cookie = cookieHeader;
 
-    const controller = new AbortController();
-    const timeoutMs = Number(options.timeoutMs) > 0 ? Number(options.timeoutMs) : 9000;
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
-    let res;
-    try {
-      res = await fetch(currentUrl, {
-        method: currentMethod,
-        headers,
-        body: currentMethod === 'GET' || currentMethod === 'HEAD' ? undefined : currentBody,
-        redirect: 'manual',
-        signal: controller.signal
-      });
-    } finally {
-      clearTimeout(timer);
+    if (currentMethod === 'POST' && destination.origin !== options.postOrigin) {
+      throw new Error('Destination de connexion non autorisée.');
     }
-
-    jar.capture(currentUrl, res.headers);
+    const res = await requestHttps(currentUrl, {
+      policy,
+      method: currentMethod,
+      headers,
+      body: currentMethod === 'GET' || currentMethod === 'HEAD' ? undefined : currentBody,
+      timeoutMs: options.timeoutMs || 9000,
+      signal: deadline
+    });
+    if (policy === 'lyon1') jar?.capture(currentUrl, res.headers);
 
     if (res.status >= 300 && res.status < 400) {
       const loc = res.headers.get('location');
       if (!loc) return { res, url: currentUrl, text: '', hops };
-      currentUrl = new URL(loc, currentUrl).toString();
+      const next = calendarUrl(new URL(loc, currentUrl).toString(), policy);
+      if (next.origin !== destination.origin) {
+        for (const header of ['Authorization', 'Cookie', 'Referer', 'Origin']) delete currentHeaders[header];
+      }
+      currentUrl = next.toString();
       if (res.status === 301 || res.status === 302 || res.status === 303) {
         currentMethod = 'GET';
         currentBody = undefined;
@@ -266,7 +251,7 @@ async function getGwtConfig(forceRefresh = false) {
   try {
     const ctrl = new AbortController();
     const t = setTimeout(() => ctrl.abort(), 2500);
-    const r = await fetch(EDT_GWT_BASE + 'gwtdirectplanning.nocache.js', {
+    const r = await requestHttps(EDT_GWT_BASE + 'gwtdirectplanning.nocache.js', {
       headers: { 'User-Agent': USER_AGENT },
       signal: ctrl.signal
     }).finally(() => clearTimeout(t));
@@ -276,7 +261,7 @@ async function getGwtConfig(forceRefresh = false) {
       if (perm && perm !== gwtConfigCache.permutation) {
         const ctrl2 = new AbortController();
         const t2 = setTimeout(() => ctrl2.abort(), 3000);
-        const r2 = await fetch(EDT_GWT_BASE + perm + '.cache.html', {
+        const r2 = await requestHttps(EDT_GWT_BASE + perm + '.cache.html', {
           headers: { 'User-Agent': USER_AGENT },
           signal: ctrl2.signal
         }).finally(() => clearTimeout(t2));
@@ -356,7 +341,7 @@ async function callGwtRpc(jar, proxyName, payload, referer = EDT_DIRECT_INDEX_UR
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 12000);
   try {
-    const res = await fetch(url, {
+    const res = await requestHttps(url, {
       method: 'POST',
       headers,
       body: payload,
@@ -1337,11 +1322,10 @@ function getAcademicDateBounds() {
 
 export function buildAdeIcsUrl(resourceIds, projectId = '1') {
   const { firstDate, lastDate } = getAcademicDateBounds();
-  const resParam = (Array.isArray(resourceIds) ? resourceIds.join(',') : String(resourceIds))
-    .replace(/[^0-9,]/g, '');
-  return `https://edt.univ-lyon1.fr/jsp/custom/modules/plannings/anonymous_cal.jsp?resources=${resParam}&projectId=${encodeURIComponent(
-    projectId
-  )}&calType=ical&firstDate=${firstDate}&lastDate=${lastDate}`;
+  const resParam = (Array.isArray(resourceIds) ? resourceIds.join(',') : String(resourceIds)).replace(/[^0-9,]/g, '');
+  return `https://edt.univ-lyon1.fr/jsp/custom/modules/plannings/anonymous_cal.jsp?resources=${encodeURIComponent(
+    resParam
+  ).replace(/%2C/gi, ',')}&projectId=${encodeURIComponent(projectId)}&calType=ical&firstDate=${firstDate}&lastDate=${lastDate}`;
 }
 
 function extractHiddenInput(html, name) {
@@ -1467,14 +1451,9 @@ function decodeTomussHexEscapes(str) {
   });
 }
 
-function extractCompactTomussHtml(html) {
-  if (!html) return null;
-  if (html.length <= 280000) return html;
-  const match = html.match(/display_update\s*\([\s\S]*?,\s*["']Top["']\s*\)/i);
-  if (match) {
-    return `<script>${match[0]}</script>`;
-  }
-  return html.slice(0, 280000);
+export function extractCompactTomussHtml(html) {
+  const match = html?.match(/display_update\([\s\S]*?,\s*["']Top["']/i);
+  return match ? `<script>${match[0]})</script>` : null;
 }
 
 function extractTomussProfile(html) {
@@ -1626,6 +1605,7 @@ export async function authenticateLyon1(username, password) {
   try {
     authResult = await fetchWithRedirects(jar, initPage.url, {
       method: 'POST',
+      postOrigin: 'https://cas.univ-lyon1.fr',
       timeoutMs: 15000,
       headers: {
         'Content-Type': 'application/x-www-form-urlencoded',
@@ -1830,18 +1810,8 @@ export async function authenticateLyon1(username, password) {
         icsContent = hit.content;
         adeDiag.push('default_47168');
       } else {
-        // Keep the best URL configured even if edt.univ-lyon1.fr is temporarily down (e.g. nightly maintenance),
-        // so a simple pull-to-refresh recovers automatically once Lyon 1 ADE is back online!
-        let bestKnownUrl = fallbackUrl;
-        for (const grp of detectedGroups) {
-          const key = grp.toUpperCase().replace(/\s+/g, '');
-          if (knownGroups[key]) {
-            bestKnownUrl = buildAdeIcsUrl(knownGroups[key], '1');
-            break;
-          }
-        }
-        calendarUrl = bestKnownUrl;
-        adeDiag.push('Serveur ADE Lyon 1 temporairement injoignable — glisse vers le bas pour réessayer.');
+        const group = detectedGroups.find((name) => knownGroups[name.toUpperCase().replace(/\s+/g, '')]);
+        calendarUrl = group ? buildAdeIcsUrl(knownGroups[group.toUpperCase().replace(/\s+/g, '')], '1') : fallbackUrl;
       }
     }
 
@@ -1928,6 +1898,7 @@ export async function fetchTeacherSchedule(
         }).toString();
         await fetchWithRedirects(jar, initPage.url, {
           method: 'POST',
+          postOrigin: 'https://cas.univ-lyon1.fr',
           headers: {
             'Content-Type': 'application/x-www-form-urlencoded',
             Origin: 'https://cas.univ-lyon1.fr',
@@ -1945,7 +1916,6 @@ export async function fetchTeacherSchedule(
   const cleanName = String(teacherName || '').trim().slice(0, 120);
   const hasSession = jar.entries.length > 0;
   let lastStage = hasSession ? 'init' : 'no_session';
-  let lastDetail = '';
   let seenRootFolders = [];
 
   if (cleanName && hasSession) {
@@ -1955,7 +1925,6 @@ export async function fetchTeacherSchedule(
         const gwtSess = await gwtEstablishSession(jar, safeProjectId, targetUrl);
         if (!gwtSess || !gwtSess.ok) {
           lastStage = gwtSess?.stage || 'gwt_sso_rejected';
-          lastDetail = gwtSess?.detail || '';
           if (lastStage === 'cas_expired') break;
           continue;
         }
@@ -1974,7 +1943,6 @@ export async function fetchTeacherSchedule(
           };
         }
         lastStage = 'teacher_not_matched';
-        lastDetail = searchOut.diag || '';
         if (searchOut.rootFolders?.length) {
           seenRootFolders = searchOut.rootFolders;
         }
@@ -1982,9 +1950,8 @@ export async function fetchTeacherSchedule(
         if (seenRootFolders.some((f) => /instruct|enseign|prof|intervenant/i.test(normalizeText(f)))) {
           break;
         }
-      } catch (err) {
+      } catch {
         lastStage = 'gwt_error';
-        lastDetail = err?.message ? String(err.message).slice(0, 80) : 'exception';
       }
     }
   }
@@ -1996,17 +1963,17 @@ export async function fetchTeacherSchedule(
   } else if (lastStage === 'cas_expired') {
     hint = 'Ta session CAS Lyon 1 a expiré — appuie sur Reconnecter pour réactiver l’accès ADE.';
   } else if (lastStage === 'gwt_sso_rejected') {
-    hint = `Session ADE Direct refusée (${lastDetail || 'reconnecter'}) — appuie sur Reconnecter ou lie l’ID ADE.`;
+    hint = 'Session ADE Direct refusée. Appuie sur Reconnecter ou lie l’ID ADE.';
   } else if (
     lastStage === 'teacher_not_matched' &&
     seenRootFolders.length > 0 &&
     !seenRootFolders.some((f) => /instruct|enseign|prof|intervenant/i.test(normalizeText(f)))
   ) {
-    hint = `ADE Direct connecté (dossiers visibles : ${seenRootFolders.join(', ')}) — le rôle étudiant n’expose pas le dossier Enseignants sur /direct. Tu peux lier l’ID ADE du prof.`;
+    hint = 'ADE Direct connecté. Le rôle étudiant n’expose pas le dossier Enseignants sur /direct. Tu peux lier l’ID ADE du prof.';
   } else if (lastStage === 'teacher_not_matched') {
-    hint = `« ${cleanName} » introuvable sur ADE (${lastDetail || 'aucun résultat'}). Tu peux lier son ID ADE manuellement.`;
+    hint = `« ${cleanName} » introuvable sur ADE. Tu peux lier son ID ADE manuellement.`;
   } else {
-    hint = `Serveur ADE indisponible (${lastDetail || lastStage}). Réessaie ou lie l’ID ADE.`;
+    hint = 'Serveur ADE indisponible. Réessaie ou lie l’ID ADE.';
   }
 
   return {
@@ -2024,17 +1991,18 @@ export async function fetchAuthenticatedIcs(targetUrl, sessionData) {
   let safeUrl;
   try {
     safeUrl = validateExternalCalendarUrl(targetUrl, false);
-  } catch (err) {
-    return { ok: false, error: err?.message || 'URL refusée par la politique de sécurité.' };
+  } catch {
+    return { ok: false, error: 'URL refusée par la politique de sécurité.' };
   }
 
-  const targetHost = new URL(safeUrl).hostname;
-  const jar = new CookieJar(isLyon1Host(targetHost) ? sessionData || [] : []);
+  const institutional = isLyon1WebHost(new URL(safeUrl).hostname);
+  const jar = institutional ? new CookieJar(sessionData) : null;
 
   const res = await fetchWithRedirects(jar, safeUrl, {
+    policy: institutional ? 'lyon1' : 'public',
     headers: { Accept: 'text/calendar, text/plain, */*' }
   });
-  if (res.text && res.text.toUpperCase().includes('BEGIN:VCALENDAR')) {
+  if (res.res.ok && isCalendar(res.text)) {
     return { ok: true, icsContent: res.text };
   }
   return { ok: false, error: 'Le serveur universitaire n’a pas retourné un fichier iCalendar (.ics) valide.' };
@@ -2044,8 +2012,8 @@ export async function fetchLyon1Feed(targetUrl, sessionData) {
   let safeUrl;
   try {
     safeUrl = validateExternalCalendarUrl(targetUrl, true);
-  } catch (err) {
-    return { ok: false, error: err?.message || 'URL refusée par la politique de sécurité.' };
+  } catch {
+    return { ok: false, error: 'URL refusée par la politique de sécurité.' };
   }
 
   const jar = new CookieJar(sessionData || []);
@@ -2056,13 +2024,14 @@ export async function fetchLyon1Feed(targetUrl, sessionData) {
       headers: { Accept: 'text/calendar, application/rss+xml, application/xml, text/xml, text/plain, */*' }
     });
   } catch {
-    return { ok: false, error: 'Le serveur Lyon 1 ne répond pas actuellement (maintenance nocturne possible).' };
+    return { ok: false, error: 'Le serveur Lyon 1 ne répond pas actuellement.' };
   }
-  if (!res || !res.text) {
-    return { ok: false, error: 'Le serveur Lyon 1 a renvoyé une réponse vide.' };
+  const status = res.res.status;
+  if ([401, 403, 404, 410].includes(status) || new URL(res.url).hostname === 'cas.univ-lyon1.fr') {
+    return { ok: false, expired: true, error: 'Flux Lyon 1 expiré ou inaccessible.' };
   }
-  if (res.status === 401 || res.status === 403 || res.status === 404) {
-    return { ok: false, status: res.status, expired: true, error: `Flux Lyon 1 expiré ou inaccessible (HTTP ${res.status}).` };
+  if (!res.res.ok || !(isCalendar(res.text) || isRss(res.text))) {
+    return { ok: false, error: 'Le serveur Lyon 1 n’a pas renvoyé un flux valide.' };
   }
   return { ok: true, content: res.text };
 }

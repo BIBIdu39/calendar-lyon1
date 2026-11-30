@@ -1,11 +1,11 @@
 <script lang="ts">
-  import { mailStore } from '$lib/mail/mailStore.svelte';
-  import { notesStore } from '$lib/notes/notesStore.svelte';
-  import { nativeBridge } from '$lib/native-bridge';
-  import { registerBackHandler } from '$lib/back-handler';
-  import type { MailMessage } from '$lib/mail/types';
+  import { mailStore } from '#lib/mail/mailStore.svelte.ts';
+  import { notesStore } from '#lib/notes/notesStore.svelte.ts';
+  import { nativeBridge } from '#lib/native-bridge.ts';
+  import { registerBackHandler } from '#lib/back-handler.ts';
+  import type { MailMessage } from '#lib/mail/types.ts';
   import { onMount } from 'svelte';
-  import PullToRefresh from '$lib/components/PullToRefresh.svelte';
+  import PullToRefresh from '#lib/components/PullToRefresh.svelte';
   import {
     Mail,
     Lock,

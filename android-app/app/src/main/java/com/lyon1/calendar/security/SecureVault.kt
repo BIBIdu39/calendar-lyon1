@@ -14,17 +14,13 @@ import androidx.security.crypto.MasterKey
 class SecureVault(private val context: Context) {
 
     private val prefs: SharedPreferences by lazy {
-        createOrResetEncryptedPrefs()
-    }
-
-    private fun createOrResetEncryptedPrefs(): SharedPreferences {
-        val appCtx = context.applicationContext
-        fun openPrefs(): SharedPreferences {
+        synchronized(vaultLock) {
+            val appCtx = context.applicationContext
             val masterKey = MasterKey.Builder(appCtx)
                 .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
                 .build()
 
-            return EncryptedSharedPreferences.create(
+            EncryptedSharedPreferences.create(
                 appCtx,
                 VAULT_FILE_NAME,
                 masterKey,
@@ -33,16 +29,6 @@ class SecureVault(private val context: Context) {
             )
         }
 
-        return try {
-            openPrefs()
-        } catch (_: Exception) {
-            // Recover cleanly if Keystore key or encrypted XML was invalidated after reinstall
-            try {
-                appCtx.deleteSharedPreferences(VAULT_FILE_NAME)
-            } catch (_: Exception) {
-            }
-            openPrefs()
-        }
     }
 
     var adeIcalUrl: String?
@@ -147,7 +133,9 @@ class SecureVault(private val context: Context) {
 
     var mailPassword: String?
         get() = prefs.getString(KEY_MAIL_PASSWORD, null)
-        set(value) = edit { putStringOrRemove(KEY_MAIL_PASSWORD, value) }
+        set(value) = edit {
+            if (value.isNullOrEmpty()) remove(KEY_MAIL_PASSWORD) else putString(KEY_MAIL_PASSWORD, value)
+        }
 
     var mailFromAddress: String?
         get() = prefs.getString(KEY_MAIL_FROM_ADDRESS, null)
@@ -210,7 +198,11 @@ class SecureVault(private val context: Context) {
     }
 
     fun clearAll() {
-        edit { clear() }
+        synchronized(vaultLock) {
+            if (!runCatching { prefs.edit().clear().commit() }.getOrDefault(false)) {
+                context.applicationContext.deleteSharedPreferences(VAULT_FILE_NAME)
+            }
+        }
         LocalCacheStore(context).clearAll()
         context.getSharedPreferences("calendar_widget", Context.MODE_PRIVATE).edit().clear().apply()
         purgeWebViewSessionData()
@@ -229,6 +221,7 @@ class SecureVault(private val context: Context) {
     }
 
     companion object {
+        private val vaultLock = Any()
         private const val VAULT_FILE_NAME = "ladouapp_secure_vault"
         const val DEFAULT_MAIL_HOST = "accesbv.univ-lyon1.fr"
         const val DEFAULT_MAIL_PORT = 993

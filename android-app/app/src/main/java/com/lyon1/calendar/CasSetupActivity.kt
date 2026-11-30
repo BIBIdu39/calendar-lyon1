@@ -26,6 +26,9 @@ import android.widget.TextView
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.WindowCompat
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
+import androidx.webkit.WebMessageCompat
 import com.lyon1.calendar.mail.ImapMailClient
 import com.lyon1.calendar.net.AdeCandidateInfo
 import com.lyon1.calendar.net.AdeDiscoveryResult
@@ -38,6 +41,8 @@ import com.lyon1.calendar.security.LocalCacheStore
 import com.lyon1.calendar.security.SafeLog
 import com.lyon1.calendar.security.SecureVault
 import com.lyon1.calendar.sync.SyncEngine
+import com.lyon1.calendar.sync.NotificationJournal
+import com.lyon1.calendar.widget.NextCourseWidgetProvider
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -97,28 +102,41 @@ class CasSetupActivity : AppCompatActivity() {
     private var isFinishingSetup = false
     private var silentTimeoutRunnable: Runnable? = null
 
+    private val consentNonce = java.util.UUID.randomUUID().toString()
+
     private inner class CasMailConsentBridge {
         @JavascriptInterface
-        fun onMailConsentCredentials(username: String?, password: String?) {
-            if (!enableMailSetup) return
-            val u = username?.trim() ?: ""
-            val p = password ?: ""
-            if (u.isNotEmpty() && p.isNotEmpty()) {
-                pendingMailUser = u
-                pendingMailPass = p
+        fun submit(nonce: String, raw: String) {
+            if (nonce != consentNonce) return
+            runOnUiThread {
+                if (isCasLogin(webView?.url)) acceptCasMessage(raw)
             }
         }
+    }
 
-        @JavascriptInterface
-        fun onCasLoginSubmitted() {
-            runOnUiThread {
-                if (!isFinishingSetup && stage == Stage.TOMUSS) {
-                    showLoadingOverlay(
-                        headline = "Connexion à Lyon 1…",
-                        detail = "Récupération de tes notes, de ton emploi du temps et de tes mails…"
-                    )
+    private fun isCasLogin(url: String?): Boolean {
+        if (!DomainPolicy.isAllowedLyon1Url(url)) return false
+        val parsed = android.net.Uri.parse(url)
+        return parsed.host == "cas.univ-lyon1.fr" && parsed.path == "/cas/login"
+    }
+
+    private fun acceptCasMessage(raw: String) {
+        if (isFinishingSetup || stage != Stage.TOMUSS || raw.length > 2048) return
+        val message = runCatching { JSONObject(raw) }.getOrNull() ?: return
+        when (message.optString("action")) {
+            "credentials" -> {
+                if (!enableMailSetup) return
+                val user = message.optString("username").trim()
+                val pass = message.optString("password")
+                if (user.length in 1..128 && pass.length in 1..256) {
+                    pendingMailUser = user
+                    pendingMailPass = pass
                 }
             }
+            "submitted" -> showLoadingOverlay(
+                headline = "Connexion à Lyon 1…",
+                detail = "Récupération de tes notes, de ton emploi du temps et de tes mails…"
+            )
         }
     }
 
@@ -232,7 +250,19 @@ class CasSetupActivity : AppCompatActivity() {
         }
         webViewUserAgent = wv.settings.userAgentString
 
-        wv.addJavascriptInterface(CasMailConsentBridge(), "LaDouappCasMail")
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
+            WebViewCompat.addWebMessageListener(
+                wv, "LaDouappCasMessages", setOf("https://cas.univ-lyon1.fr")
+            ) { view, message, origin, isMainFrame, _ ->
+                if (isMainFrame && origin.toString() == "https://cas.univ-lyon1.fr" &&
+                    message.type == WebMessageCompat.TYPE_STRING && isCasLogin(view.url)
+                ) {
+                    message.data?.let(::acceptCasMessage)
+                }
+            }
+        } else {
+            wv.addJavascriptInterface(CasMailConsentBridge(), "LaDouappCasMail")
+        }
 
         CookieManager.getInstance().setAcceptCookie(true)
         CookieManager.getInstance().setAcceptThirdPartyCookies(wv, false)
@@ -242,7 +272,7 @@ class CasSetupActivity : AppCompatActivity() {
                 super.onPageStarted(view, url, favicon)
                 if (isFinishingSetup || url.isNullOrBlank()) return
                 val host = android.net.Uri.parse(url).host?.lowercase() ?: ""
-                if (!host.contains("cas.univ-lyon1.fr")) {
+                if (!(host == "cas.univ-lyon1.fr")) {
                     showLoadingOverlay(
                         headline = "Récupération de tes données…",
                         detail = "Synchronisation de tes notes et de ton emploi du temps…"
@@ -260,7 +290,7 @@ class CasSetupActivity : AppCompatActivity() {
                     return true
                 }
                 val host = request.url?.host?.lowercase() ?: ""
-                if (!host.contains("cas.univ-lyon1.fr")) {
+                if (!(host == "cas.univ-lyon1.fr")) {
                     showLoadingOverlay(
                         headline = "Récupération de tes données…",
                         detail = "Synchronisation de tes notes et de ton emploi du temps…"
@@ -318,12 +348,12 @@ class CasSetupActivity : AppCompatActivity() {
 
     private fun handlePageFinished(wv: WebView, url: String) {
         val host = android.net.Uri.parse(url).host?.lowercase() ?: return
-        if (host.contains("cas.univ-lyon1.fr")) {
+        if ((host == "cas.univ-lyon1.fr")) {
             when (stage) {
                 Stage.TOMUSS -> {
                     statusLabel.text = "Connecte-toi sur le portail CAS Lyon 1…"
                     hideLoadingOverlayForCas()
-                    attachMailConsentSubmitHook(wv)
+                    if (isCasLogin(url)) attachMailConsentSubmitHook(wv)
                 }
                 Stage.ADE_SILENT_WEBVIEW -> {
                     if (!silentFallbackStarted) {
@@ -367,21 +397,27 @@ class CasSetupActivity : AppCompatActivity() {
             (function() {
               if (window.__ladouappMailHooked) return;
               window.__ladouappMailHooked = true;
+              function post(message) {
+                var json = JSON.stringify(message);
+                if (window.LaDouappCasMessages) {
+                  window.LaDouappCasMessages.postMessage(json);
+                } else if (window.LaDouappCasMail) {
+                  window.LaDouappCasMail.submit(${JSONObject.quote(consentNonce)}, json);
+                }
+              }
               function sendCreds() {
                 try {
                   var u = document.querySelector('input[name="username"], #username');
                   var p = document.querySelector('input[name="password"], #password');
-                  if (u && p && u.value && p.value && window.LaDouappCasMail) {
-                    window.LaDouappCasMail.onMailConsentCredentials(u.value, p.value);
+                  if ($enableMailSetup && u && p && u.value && p.value) {
+                    post({ action: 'credentials', username: u.value, password: p.value });
                   }
                 } catch(e) {}
               }
               document.addEventListener('submit', function() {
                 sendCreds();
                 try {
-                  if (window.LaDouappCasMail && window.LaDouappCasMail.onCasLoginSubmitted) {
-                    window.LaDouappCasMail.onCasLoginSubmitted();
-                  }
+                  post({ action: 'submitted' });
                 } catch(e) {}
               }, true);
               document.addEventListener('change', sendCreds, true);
@@ -724,27 +760,6 @@ class CasSetupActivity : AppCompatActivity() {
         cancelSilentTimeout()
 
         val vault = SecureVault(this)
-        vault.authMode = "cas_disposable"
-        val bestGroup = discoveredGroupName?.takeIf { it.isNotBlank() } ?: detectedProfile.groups.firstOrNull()
-        bestGroup?.let { vault.studentGroup = it }
-        detectedProfile.formation?.let { vault.studentFormation = it }
-        vault.lastAdeDiagnostic = if (!capturedAdeUrl.isNullOrBlank()) "" else (lastAdeDiag ?: "")
-
-        if (!capturedAdeUrl.isNullOrBlank()) {
-            vault.adeIcalUrl = capturedAdeUrl
-            vault.adeExpiredError = false
-            vault.adeEtag = null
-            vault.adeLastModified = null
-            vault.adeSelectedResourceId = discoveredResourceId
-            vault.adeCandidatesJson = discoveredCandidatesJson
-        }
-        if (!capturedTomussRss.isNullOrBlank()) {
-            vault.tomussRssUrl = capturedTomussRss
-            vault.tomussExpiredError = false
-            vault.tomussEtag = null
-            vault.tomussLastModified = null
-        }
-
         // Purge CAS cookies, cache, history & WebStorage immediately
         purgeWebViewCompletely()
 
@@ -759,55 +774,83 @@ class CasSetupActivity : AppCompatActivity() {
             var mailError: String? = null
 
             withContext(Dispatchers.IO) {
-                val cache = LocalCacheStore(this@CasSetupActivity)
+                SyncEngine.exclusive {
+                    val cache = LocalCacheStore(this@CasSetupActivity)
+                    val journal = NotificationJournal(cache)
+                    vault.authMode = "cas_disposable"
+                    val setupGroup = discoveredGroupName?.takeIf { it.isNotBlank() } ?: detectedProfile.groups.firstOrNull()
+                    setupGroup?.let { vault.studentGroup = it }
+                    detectedProfile.formation?.let { vault.studentFormation = it }
+                    vault.lastAdeDiagnostic = if (!capturedAdeUrl.isNullOrBlank()) "" else (lastAdeDiag ?: "")
 
-                var ics = capturedAdeIcs
-                val adeUrl = capturedAdeUrl
-                if (ics.isNullOrBlank() && !adeUrl.isNullOrBlank()) {
-                    when (val res = Lyon1HttpClient.fetchLyon1Feed(adeUrl)) {
-                        is FetchResult.Success -> {
-                            if (res.body.contains("BEGIN:VCALENDAR", ignoreCase = true)) {
-                                ics = res.body
+                    capturedAdeUrl?.takeIf(String::isNotBlank)?.let { url ->
+                        if (vault.adeIcalUrl != url) journal.clear(this@CasSetupActivity, "ade")
+                        vault.adeIcalUrl = url
+                        vault.adeExpiredError = false
+                        vault.adeEtag = null
+                        vault.adeLastModified = null
+                        vault.adeBackoffUntil = 0L
+                        vault.adeSelectedResourceId = discoveredResourceId
+                        vault.adeCandidatesJson = discoveredCandidatesJson
+                    }
+                    capturedTomussRss?.takeIf(String::isNotBlank)?.let { url ->
+                        if (vault.tomussRssUrl != url) journal.clear(this@CasSetupActivity, "tomuss")
+                        vault.tomussRssUrl = url
+                        vault.tomussExpiredError = false
+                        vault.tomussEtag = null
+                        vault.tomussLastModified = null
+                        vault.tomussBackoffUntil = 0L
+                    }
+
+                    var ics = capturedAdeIcs
+                    val adeUrl = capturedAdeUrl
+                    if (ics.isNullOrBlank() && !adeUrl.isNullOrBlank()) {
+                        when (val res = Lyon1HttpClient.fetchLyon1Feed(adeUrl)) {
+                            is FetchResult.Success -> {
+                                if (res.body.contains("BEGIN:VCALENDAR", ignoreCase = true)) {
+                                    ics = res.body
+                                }
                             }
+                            else -> Unit
                         }
-                        else -> Unit
                     }
-                }
-                if (!ics.isNullOrBlank() && ics.contains("BEGIN:VCALENDAR", ignoreCase = true)) {
-                    cache.writeAdeIcs(ics)
-                    vault.lastSyncAdeMs = System.currentTimeMillis()
-                    val parsedEvents = SyncEngine.parseIcsEvents(ics)
-                    adeEventsCount = parsedEvents.size
-                }
+                    if (!ics.isNullOrBlank() && SyncEngine.isCalendar(ics) && cache.writeAdeIcs(ics)) {
+                        vault.lastSyncAdeMs = System.currentTimeMillis()
+                        val parsedEvents = SyncEngine.parseIcsEvents(ics)
+                        adeEventsCount = parsedEvents.size
+                        NextCourseWidgetProvider.publish(this@CasSetupActivity, parsedEvents)
+                    }
 
-                if (!capturedTomussRss.isNullOrBlank()) {
-                    when (val res = Lyon1HttpClient.fetchLyon1Feed(capturedTomussRss!!)) {
-                        is FetchResult.Success -> {
-                            cache.writeTomussRss(res.body)
-                            val ids = SyncEngine.extractRssItemsSafely(res.body).map { it.key }.toSet()
-                            if (ids.isNotEmpty()) cache.writeTomussRssKnownIds(ids)
-                            vault.tomussEtag = res.etag
-                            vault.tomussLastModified = res.lastModified
-                            vault.lastSyncTomussMs = System.currentTimeMillis()
+                    if (!capturedTomussRss.isNullOrBlank()) {
+                        when (val res = Lyon1HttpClient.fetchLyon1Feed(capturedTomussRss!!)) {
+                            is FetchResult.Success -> {
+                                if (SyncEngine.isRss(res.body) && cache.writeTomussRss(res.body)) {
+                                    val ids = SyncEngine.extractRssItemsSafely(res.body).map { it.key }.toSet()
+                                    cache.writeTomussRssKnownIds(ids)
+                                    vault.tomussEtag = res.etag
+                                    vault.tomussLastModified = res.lastModified
+                                    vault.lastSyncTomussMs = System.currentTimeMillis()
+                                }
+                            }
+                            else -> Unit
                         }
-                        else -> Unit
                     }
-                }
 
-                if (enableMailSetup && !mailUser.isNullOrBlank() && !mailPass.isNullOrBlank()) {
-                    loadingDetail.post {
-                        loadingDetail.text = "Connexion automatique à la messagerie Lyon 1…"
-                    }
-                    val mailOutcome = ImapMailClient.testAndSaveCredentials(
-                        context = this@CasSetupActivity,
-                        rawHost = SecureVault.DEFAULT_MAIL_HOST,
-                        port = SecureVault.DEFAULT_MAIL_PORT,
-                        username = mailUser,
-                        password = mailPass
-                    )
-                    mailConnected = mailOutcome.ok
-                    if (!mailOutcome.ok) {
-                        mailError = mailOutcome.error
+                    if (enableMailSetup && !mailUser.isNullOrBlank() && !mailPass.isNullOrBlank()) {
+                        loadingDetail.post {
+                            loadingDetail.text = "Connexion automatique à la messagerie Lyon 1…"
+                        }
+                        val mailOutcome = ImapMailClient.testAndSaveCredentials(
+                            context = this@CasSetupActivity,
+                            rawHost = SecureVault.DEFAULT_MAIL_HOST,
+                            port = SecureVault.DEFAULT_MAIL_PORT,
+                            username = mailUser,
+                            password = mailPass
+                        )
+                        mailConnected = mailOutcome.ok
+                        if (!mailOutcome.ok) {
+                            mailError = mailOutcome.error
+                        }
                     }
                 }
             }

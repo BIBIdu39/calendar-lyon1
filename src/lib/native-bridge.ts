@@ -75,6 +75,7 @@ export interface GithubCheckNativeResult {
 
 interface LaDouappAndroidInterface {
   getBootstrapState(): string;
+  requestBootstrapState?(reqId: string): void;
   startCasSetup(reqId: string, enableMail: boolean): void;
   saveManualConfig(reqId: string, adeUrl: string, tomussRssUrl: string): void;
   syncAll(reqId: string, force: boolean): void;
@@ -103,12 +104,19 @@ interface LaDouappAndroidInterface {
 declare global {
   interface Window {
     LaDouappNative?: LaDouappAndroidInterface;
+    LaDouappMessages?: { postMessage(message: string): void };
     __ladouappResolve?: (reqId: string, payloadJson: string) => void;
     __ladouappUpdateProgress?: (percent: number) => void;
   }
 }
 
 const pendingCalls = new Map<string, (rawJson: string) => void>();
+
+const webMessageBridge = new Proxy({} as LaDouappAndroidInterface, {
+  get(_target, method) {
+    return (...args: unknown[]) => window.LaDouappMessages?.postMessage(JSON.stringify({ method, args }));
+  }
+});
 
 if (typeof window !== 'undefined') {
   window.__ladouappResolve = (reqId: string, payloadJson: string) => {
@@ -121,6 +129,7 @@ if (typeof window !== 'undefined') {
 }
 
 function getNative(): LaDouappAndroidInterface | null {
+  if (typeof window !== 'undefined' && window.LaDouappMessages) return webMessageBridge;
   if (typeof window !== 'undefined' && window.LaDouappNative) {
     return window.LaDouappNative;
   }
@@ -180,11 +189,11 @@ const DEV_KEYS = {
 interface WebSetupRecord {
   setupComplete?: boolean;
   authMode?: 'cas_disposable' | 'manual' | '';
+  lastAdeDiagnostic?: string;
   adeUrl?: string;
   tomussRssUrl?: string;
   hasAdeUrl?: boolean;
   hasTomussRssUrl?: boolean;
-  lastAdeDiagnostic?: string;
   studentGroup?: string;
   studentFormation?: string;
   projectId?: string;
@@ -198,8 +207,9 @@ interface WebMailConfig {
   host: string;
   port: number;
   username: string;
-  password: string;
+  password?: string; // Only present on records written by older web builds.
   fromAddress?: string;
+  uidValidity?: string;
 }
 
 function readWebSetup(): WebSetupRecord {
@@ -259,14 +269,75 @@ function readWebCasSession(): unknown[] {
   }
 }
 
-async function postJsonApi<T = any>(path: string, payload: Record<string, unknown>): Promise<T> {
+async function postJsonApiRaw<T = any>(path: string, payload: Record<string, unknown>): Promise<T> {
+  const csrf = typeof document === 'undefined' ? '' : document.cookie.split('; ')
+    .find((entry) => entry.startsWith('__Host-douapp-csrf='))?.split('=')[1] || '';
   const res = await fetch(path, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    credentials: 'same-origin',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Douapp-Request': '1',
+      ...(csrf ? { 'X-Douapp-CSRF': csrf } : {})
+    },
     body: JSON.stringify(payload)
   });
   const data = await res.json().catch(() => ({ ok: false, error: `Erreur HTTP ${res.status}` }));
-  return data as T;
+  return { ...data, status: res.status } as T;
+}
+
+let legacyMigration: Promise<void> | undefined;
+
+function migrateLegacyWebSession(): Promise<void> {
+  if (legacyMigration) return legacyMigration;
+  legacyMigration = (async () => {
+    if (typeof localStorage === 'undefined') return;
+    const snapshot = localStorage.getItem(DEV_KEYS.TOMUSS_HTML);
+    if (snapshot) {
+      const payload = snapshot.match(/display_update\([\s\S]*?,\s*["']Top["']/i);
+      if (payload) {
+        const compact = `<script>${payload[0]})</script>`;
+        if (snapshot !== compact) safeLsSet(DEV_KEYS.TOMUSS_HTML, compact);
+      } else {
+        localStorage.removeItem(DEV_KEYS.TOMUSS_HTML);
+      }
+    }
+    const setup = readWebSetup();
+    const cookies = readWebCasSession();
+    if (cookies.length || setup.adeUrl || setup.tomussRssUrl) {
+      const result = await postJsonApiRaw('/api/lyon1', {
+        action: 'import', ade: setup.adeUrl || '', tomuss: setup.tomussRssUrl || '', session: cookies
+      });
+      if (result?.ok || result?.status === 400) {
+        const { adeUrl, tomussRssUrl, ...metadata } = readWebSetup();
+        const saved = safeLsSet(DEV_KEYS.SETUP, JSON.stringify({
+          ...metadata,
+          hasAdeUrl: metadata.hasAdeUrl || Boolean(adeUrl),
+          hasTomussRssUrl: metadata.hasTomussRssUrl || Boolean(tomussRssUrl)
+        }));
+        if (saved) localStorage.removeItem(DEV_KEYS.CAS_SESSION);
+      }
+    }
+    const mail = readWebMailCfg();
+    if (mail?.password) {
+      const result = await postJsonApiRaw('/api/mail', {
+        action: 'import', host: mail.host, port: mail.port, username: mail.username, password: mail.password
+      });
+      if (result?.ok || [400, 401].includes(result?.status)) {
+        const { password, ...metadata } = mail;
+        safeLsSet(DEV_KEYS.MAIL_CFG, JSON.stringify(metadata));
+      }
+    }
+  })().catch(() => {
+    // Preserve the existing local configuration during a temporary migration outage.
+  }).finally(() => { legacyMigration = undefined; });
+  return legacyMigration;
+}
+
+async function postJsonApi<T = any>(path: string, payload: Record<string, unknown>): Promise<T> {
+  if (!['logout', 'disconnect'].includes(String(payload.action))) await migrateLegacyWebSession();
+  else if (legacyMigration) await legacyMigration;
+  return postJsonApiRaw<T>(path, payload);
 }
 
 // iOS Safari 17.4+ subtle native Taptic Engine trigger via offscreen <input type="checkbox" switch>
@@ -312,7 +383,7 @@ export const nativeBridge = {
   },
 
   getBootstrapState(): NativeBootstrapState {
-    const native = getNative();
+    const native = typeof window !== 'undefined' ? window.LaDouappNative : undefined;
     if (native) {
       try {
         return JSON.parse(native.getBootstrapState()) as NativeBootstrapState;
@@ -365,6 +436,14 @@ export const nativeBridge = {
     };
   },
 
+  async loadBootstrapState(): Promise<NativeBootstrapState> {
+    if (typeof window !== 'undefined' && window.LaDouappMessages) {
+      return callNativeAsync<NativeBootstrapState>((native, id) => native.requestBootstrapState?.(id));
+    }
+    if (!getNative()) void migrateLegacyWebSession();
+    return this.getBootstrapState();
+  },
+
   async startCasSetup(enableMail = true): Promise<NativeActionResult> {
     if (!getNative()) {
       return {
@@ -401,18 +480,17 @@ export const nativeBridge = {
       if (loginRes.icsContent) safeLsSet(DEV_KEYS.ADE_ICS, loginRes.icsContent);
       if (loginRes.tomussHtml) safeLsSet(DEV_KEYS.TOMUSS_HTML, loginRes.tomussHtml);
       if (loginRes.tomussRss) safeLsSet(DEV_KEYS.TOMUSS_RSS, loginRes.tomussRss);
-      if (Array.isArray(loginRes.session)) {
-        safeLsSet(DEV_KEYS.CAS_SESSION, JSON.stringify(loginRes.session));
-      }
 
       writeWebSetup({
         setupComplete: true,
         authMode: 'cas_disposable',
-        adeUrl: loginRes.calendarUrl || '',
-        tomussRssUrl: loginRes.tomussRssUrl || '',
-        hasAdeUrl: Boolean(loginRes.calendarUrl || loginRes.icsContent),
-        hasTomussRssUrl: Boolean(loginRes.tomussRssUrl || loginRes.tomussHtml),
-        lastAdeDiagnostic: loginRes.icsContent ? '' : loginRes.adeDiagnostic || '',
+        adeUrl: undefined,
+        tomussRssUrl: undefined,
+        hasAdeUrl: Boolean(loginRes.hasAdeUrl || loginRes.icsContent),
+        lastAdeDiagnostic: loginRes.hasAdeUrl && !loginRes.icsContent
+          ? 'Serveur ADE Lyon 1 temporairement injoignable. Glisse vers le bas pour réessayer.'
+          : '',
+        hasTomussRssUrl: Boolean(loginRes.hasTomussRssUrl || loginRes.tomussHtml),
         studentGroup: loginRes.user?.group || '',
         studentFormation: loginRes.user?.formation || '',
         projectId: loginRes.user?.projectId || '1',
@@ -464,53 +542,23 @@ export const nativeBridge = {
         n.saveManualConfig(id, adeUrl, tomussRssUrl)
       );
     }
-    const ls = typeof localStorage !== 'undefined' ? localStorage : null;
     const now = Date.now();
-    let adeOk = false;
-    let tomussOk = false;
-    let lastErr: string | undefined;
-
-    if (adeUrl.trim()) {
-      try {
-        const res = await postJsonApi<any>('/api/lyon1', {
-          action: 'fetch_feed',
-          url: adeUrl.trim(),
-          session: readWebCasSession()
-        });
-        if (res?.ok && res.content && res.content.toUpperCase().includes('BEGIN:VCALENDAR')) {
-          safeLsSet(DEV_KEYS.ADE_ICS, res.content);
-          adeOk = true;
-        } else {
-          lastErr = res?.error || 'Lien ADE invalide.';
-        }
-      } catch (e: any) {
-        lastErr = e?.message || 'Erreur lors du chargement du lien ADE.';
-      }
-    }
-
-    if (tomussRssUrl.trim()) {
-      try {
-        const res = await postJsonApi<any>('/api/lyon1', {
-          action: 'fetch_feed',
-          url: tomussRssUrl.trim(),
-          session: readWebCasSession()
-        });
-        if (res?.ok && res.content) {
-          safeLsSet(DEV_KEYS.TOMUSS_RSS, res.content);
-          tomussOk = true;
-        } else if (!lastErr) {
-          lastErr = res?.error || 'Lien RSS Tomuss invalide.';
-        }
-      } catch (e: any) {
-        if (!lastErr) lastErr = e?.message || 'Erreur lors du chargement de Tomuss.';
-      }
-    }
-
+    const result = await postJsonApi('/api/lyon1', {
+      action: 'configure', ade: adeUrl.trim(), tomuss: tomussRssUrl.trim()
+    }).catch(() => ({ ok: false, error: 'Impossible de joindre Lyon 1.' }));
+    if (!result?.ok) return { ok: false, error: result?.error, bootstrap: this.getBootstrapState() };
+    const ade = result.adeResult;
+    const tomuss = result.tomussResult;
+    const adeOk = Boolean(ade?.ok && ade.content?.toUpperCase().includes('BEGIN:VCALENDAR'));
+    const tomussOk = Boolean(tomuss?.ok && tomuss.content);
+    if (adeOk) safeLsSet(DEV_KEYS.ADE_ICS, ade.content);
+    if (tomussOk) safeLsSet(DEV_KEYS.TOMUSS_RSS, tomuss.content);
+    const lastErr = ade?.error || tomuss?.error;
     writeWebSetup({
       setupComplete: true,
       authMode: 'manual',
-      adeUrl: adeUrl.trim(),
-      tomussRssUrl: tomussRssUrl.trim(),
+      adeUrl: undefined,
+      tomussRssUrl: undefined,
       hasAdeUrl: Boolean(adeUrl.trim()),
       hasTomussRssUrl: Boolean(tomussRssUrl.trim()),
       lastSyncAdeMs: adeOk ? now : readWebSetup().lastSyncAdeMs,
@@ -543,21 +591,20 @@ export const nativeBridge = {
     const setup = readWebSetup();
 
     if (service === 'ade') {
-      if (!setup.adeUrl) return { ok: true, bootstrap: this.getBootstrapState() };
+      if (!setup.hasAdeUrl && !setup.adeUrl) return { ok: true, bootstrap: this.getBootstrapState() };
       try {
         const res = await postJsonApi<any>('/api/lyon1', {
           action: 'fetch_feed',
-          url: setup.adeUrl,
-          session: readWebCasSession()
+          service: 'ade'
         });
         if (res?.ok && res.content && res.content.toUpperCase().includes('BEGIN:VCALENDAR')) {
           safeLsSet(DEV_KEYS.ADE_ICS, res.content);
-          writeWebSetup({ lastSyncAdeMs: Date.now() });
+          writeWebSetup({ lastSyncAdeMs: Date.now(), lastAdeDiagnostic: '' });
           return { ok: true, adeUpdated: true, bootstrap: this.getBootstrapState() };
         }
         return {
           ok: false,
-          adeExpired: Boolean(res?.expired),
+          adeExpired: Boolean(res?.expired || res?.status === 401),
           error: res?.error,
           bootstrap: this.getBootstrapState()
         };
@@ -567,12 +614,11 @@ export const nativeBridge = {
     }
 
     if (service === 'tomuss') {
-      if (!setup.tomussRssUrl) return { ok: true, bootstrap: this.getBootstrapState() };
+      if (!setup.hasTomussRssUrl && !setup.tomussRssUrl) return { ok: true, bootstrap: this.getBootstrapState() };
       try {
         const res = await postJsonApi<any>('/api/lyon1', {
           action: 'fetch_feed',
-          url: setup.tomussRssUrl,
-          session: readWebCasSession()
+          service: 'tomuss'
         });
         if (res?.ok && res.content) {
           safeLsSet(DEV_KEYS.TOMUSS_RSS, res.content);
@@ -581,7 +627,7 @@ export const nativeBridge = {
         }
         return {
           ok: false,
-          tomussExpired: Boolean(res?.expired),
+          tomussExpired: Boolean(res?.expired || res?.status === 401),
           error: res?.error,
           bootstrap: this.getBootstrapState()
         };
@@ -596,19 +642,24 @@ export const nativeBridge = {
     try {
       const res = await postJsonApi<any>('/api/mail', {
         action: 'sync',
-        host: cfg.host,
-        port: cfg.port,
-        username: cfg.username,
-        password: cfg.password
       });
       if (!res?.ok) {
         return { ok: false, error: res?.error, bootstrap: this.getBootstrapState() };
       }
       const incoming = Array.isArray(res.messages) ? res.messages : [];
+      const currentMail = readWebMailCfg() || cfg;
+      const newValidity = typeof res.uidValidity === 'string' ? res.uidValidity : '';
+      const changedMailbox = Boolean(currentMail.uidValidity && newValidity &&
+        currentMail.uidValidity !== newValidity);
+      if (newValidity && newValidity !== currentMail.uidValidity) {
+        const { password, ...metadata } = currentMail;
+        safeLsSet(DEV_KEYS.MAIL_CFG, JSON.stringify({ ...metadata, uidValidity: newValidity }));
+      }
+      if (changedMailbox) ls?.removeItem('douapp_mail_read_uids');
       // Merge with existing older cached messages so we never wipe loaded history
       let existing: any[] = [];
       try {
-        existing = JSON.parse(ls?.getItem(DEV_KEYS.MAILS_JSON) || '[]');
+        if (!changedMailbox) existing = JSON.parse(ls?.getItem(DEV_KEYS.MAILS_JSON) || '[]');
       } catch {
         existing = [];
       }
@@ -655,7 +706,7 @@ export const nativeBridge = {
     }
     try {
       const res = await postJsonApi<any>('/api/mail', {
-        action: 'sync',
+        action: 'connect',
         host,
         port,
         username,
@@ -667,7 +718,7 @@ export const nativeBridge = {
       const fromAddress = username.includes('@') ? username : `${username}@etu.univ-lyon1.fr`;
       safeLsSet(
         DEV_KEYS.MAIL_CFG,
-        JSON.stringify({ enabled: true, host, port, username, password, fromAddress })
+        JSON.stringify({ enabled: true, host, port, username, fromAddress, uidValidity: res.uidValidity })
       );
       safeLsSet(DEV_KEYS.MAILS_JSON, JSON.stringify(Array.isArray(res.messages) ? res.messages : []));
       writeWebSetup({ lastSyncMailMs: Date.now() });
@@ -681,6 +732,8 @@ export const nativeBridge = {
     if (getNative()) {
       return callNativeAsync<NativeActionResult>((n, id) => n.disconnectMail(id));
     }
+    const response = await postJsonApi('/api/mail', { action: 'disconnect' }).catch(() => null);
+    if (!response?.ok) return { ok: false, error: response?.error || 'Déconnexion indisponible.' };
     if (typeof localStorage !== 'undefined') {
       localStorage.removeItem(DEV_KEYS.MAIL_CFG);
       localStorage.removeItem(DEV_KEYS.MAILS_JSON);
@@ -707,10 +760,6 @@ export const nativeBridge = {
     try {
       const res = await postJsonApi<any>('/api/mail', {
         action: 'send',
-        host: cfg.host,
-        port: cfg.port,
-        username: cfg.username,
-        password: cfg.password,
         to,
         subject,
         body,
@@ -754,10 +803,6 @@ export const nativeBridge = {
     try {
       const res = await postJsonApi<any>('/api/mail', {
         action: 'sent',
-        host: cfg.host,
-        port: cfg.port,
-        username: cfg.username,
-        password: cfg.password
       });
       if (!res?.ok) {
         return {
@@ -786,10 +831,6 @@ export const nativeBridge = {
     try {
       const res = await postJsonApi<any>('/api/mail', {
         action: 'older',
-        host: cfg.host,
-        port: cfg.port,
-        username: cfg.username,
-        password: cfg.password,
         oldestUid
       });
       if (!res?.ok) {
@@ -844,10 +885,6 @@ export const nativeBridge = {
     if (cfg) {
       postJsonApi('/api/mail', {
         action: 'mark_read',
-        host: cfg.host,
-        port: cfg.port,
-        username: cfg.username,
-        password: cfg.password,
         uids
       }).catch(() => {});
     }
@@ -865,19 +902,12 @@ export const nativeBridge = {
     }
     try {
       const setup = readWebSetup();
-      const mailCfg = readWebMailCfg();
       const res = await postJsonApi<any>('/api/lyon1', {
         action: 'teacher_schedule',
         teacherName,
-        session: readWebCasSession(),
         projectId: setup.projectId || '1',
-        resourceId: explicitResourceId || null,
-        username: mailCfg?.username || null,
-        password: mailCfg?.password || null
+        resourceId: explicitResourceId || null
       });
-      if (Array.isArray(res?.session) && typeof localStorage !== 'undefined') {
-        localStorage.setItem(DEV_KEYS.CAS_SESSION, JSON.stringify(res.session));
-      }
       return {
         ok: Boolean(res?.ok && res?.icsContent),
         source: res?.source === 'ade' ? 'ade' : 'local',
@@ -951,6 +981,8 @@ export const nativeBridge = {
     if (getNative()) {
       return callNativeAsync<NativeActionResult>((n, id) => n.logoutAll(id));
     }
+    const response = await postJsonApi('/api/lyon1', { action: 'logout' }).catch(() => null);
+    if (!response?.ok) return { ok: false, error: response?.error || 'Déconnexion indisponible.' };
     if (typeof localStorage !== 'undefined') {
       Object.values(DEV_KEYS).forEach((k) => localStorage.removeItem(k));
       localStorage.removeItem('douapp_mail_read_uids');

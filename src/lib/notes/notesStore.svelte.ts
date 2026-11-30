@@ -1,4 +1,4 @@
-import { nativeBridge, type NativeBootstrapState } from '$lib/native-bridge';
+import { nativeBridge, type NativeBootstrapState } from '#lib/native-bridge.ts';
 import {
   IUT_DEPARTMENTS,
   detectDepartmentAndSemester,

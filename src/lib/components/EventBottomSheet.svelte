@@ -1,9 +1,9 @@
 <script lang="ts">
-  import { calendarStore, getEventTheme, TYPE_STYLES } from '$lib/store.svelte';
-  import { notesStore } from '$lib/notes/notesStore.svelte';
-  import { nativeBridge } from '$lib/native-bridge';
-  import { registerBackHandler } from '$lib/back-handler';
-  import type { CourseEvent } from '$lib/types';
+  import { calendarStore, getEventTheme, TYPE_STYLES } from '#lib/store.svelte.ts';
+  import { notesStore } from '#lib/notes/notesStore.svelte.ts';
+  import { nativeBridge } from '#lib/native-bridge.ts';
+  import { registerBackHandler } from '#lib/back-handler.ts';
+  import type { CourseEvent } from '#lib/types.ts';
   import { format } from 'date-fns';
   import { fr } from 'date-fns/locale';
   import { onMount } from 'svelte';

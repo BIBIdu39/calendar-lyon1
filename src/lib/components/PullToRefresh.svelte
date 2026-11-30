@@ -1,8 +1,8 @@
 <script lang="ts">
   import type { Snippet } from 'svelte';
   import { Check, ArrowDown } from 'lucide-svelte';
-  import { nativeBridge } from '$lib/native-bridge';
-  import { notesStore } from '$lib/notes/notesStore.svelte';
+  import { nativeBridge } from '#lib/native-bridge.ts';
+  import { notesStore } from '#lib/notes/notesStore.svelte.ts';
 
   let {
     onRefresh,

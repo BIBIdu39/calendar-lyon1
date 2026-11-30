@@ -4,6 +4,7 @@ import com.lyon1.calendar.security.DomainPolicy
 import com.lyon1.calendar.security.SafeLog
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.ResponseBody
 import java.util.concurrent.TimeUnit
 
 sealed class FetchResult {
@@ -15,7 +16,7 @@ sealed class FetchResult {
 
     object NotModified : FetchResult()
     data class AuthOrFeedExpired(val statusCode: Int) : FetchResult()
-    data class RateLimitedOrServerError(val statusCode: Int) : FetchResult()
+    data class RateLimitedOrServerError(val statusCode: Int, val retryAtMs: Long = 0L) : FetchResult()
     data class NetworkError(val message: String) : FetchResult()
 }
 
@@ -29,7 +30,10 @@ object Lyon1HttpClient {
         OkHttpClient.Builder()
             .connectTimeout(10, TimeUnit.SECONDS)
             .readTimeout(15, TimeUnit.SECONDS)
-            .followRedirects(true)
+            .callTimeout(30, TimeUnit.SECONDS)
+            .dns(DomainPolicy.publicDns)
+            .followRedirects(false)
+            .followSslRedirects(false)
             .build()
     }
 
@@ -42,7 +46,7 @@ object Lyon1HttpClient {
             return FetchResult.NetworkError("Domaine non autorisé par la politique de sécurité.")
         }
         return executeConditionalGet(url, etag, lastModified) { redirectedHost ->
-            DomainPolicy.isAllowedLyon1Host(redirectedHost)
+            DomainPolicy.isAllowedLyon1Url("https://$redirectedHost/")
         }
     }
 
@@ -52,6 +56,23 @@ object Lyon1HttpClient {
             return executeGithubGet(DomainPolicy.GITHUB_RELEASES_LIST_API)
         }
         return latestRes
+    }
+
+    private fun retryAt(value: String?): Long {
+        if (value.isNullOrBlank()) return 0L
+        val now = System.currentTimeMillis()
+        return value.toLongOrNull()?.let { now + it.coerceIn(0L, 86_400L) * 1000L }
+            ?: runCatching {
+                val formatter = java.text.SimpleDateFormat("EEE, dd MMM yyyy HH:mm:ss zzz", java.util.Locale.US)
+                formatter.parse(value)?.time ?: 0L
+            }.getOrDefault(0L).coerceAtMost(now + 86_400_000L)
+    }
+
+    private fun ResponseBody.readBounded(): String {
+        val source = source()
+        val limit = 12L * 1024L * 1024L
+        if (source.request(limit + 1)) throw java.io.IOException("Réponse trop volumineuse")
+        return source.readString(contentType()?.charset(Charsets.UTF_8) ?: Charsets.UTF_8)
     }
 
     private fun executeGithubGet(url: String): FetchResult {
@@ -88,27 +109,39 @@ object Lyon1HttpClient {
                 reqBuilder.header("If-Modified-Since", lastModified)
             }
 
-            client.newCall(reqBuilder.build()).execute().use { resp ->
-                val finalHost = resp.request.url.host
-                if (!allowedHostPredicate(finalHost)) {
-                    return FetchResult.NetworkError("Redirection vers un domaine non autorisé.")
-                }
-
-                when (resp.code) {
-                    304 -> FetchResult.NotModified
-                    401, 403, 404, 410 -> FetchResult.AuthOrFeedExpired(resp.code)
-                    429, 500, 502, 503, 504 -> FetchResult.RateLimitedOrServerError(resp.code)
-                    in 200..299 -> {
-                        val body = resp.body?.string() ?: ""
-                        FetchResult.Success(
-                            body = body,
-                            etag = resp.header("ETag"),
-                            lastModified = resp.header("Last-Modified")
-                        )
+            var request = reqBuilder.build()
+            repeat(6) {
+                if (Thread.currentThread().isInterrupted) throw InterruptedException()
+                val response = client.newCall(request).execute()
+                response.use { resp ->
+                    if (resp.code in listOf(301, 302, 303, 307, 308)) {
+                        val next = resp.header("Location")?.let(request.url::resolve)
+                        if (next == null || next.scheme != "https" || next.port != 443 ||
+                            next.username.isNotEmpty() || next.password.isNotEmpty() ||
+                            !allowedHostPredicate(next.host)
+                        ) return FetchResult.NetworkError("Redirection vers un domaine non autorisé.")
+                        request = request.newBuilder().url(next).build()
+                    } else {
+                        return when (resp.code) {
+                            304 -> FetchResult.NotModified
+                            401, 403, 404, 410 -> FetchResult.AuthOrFeedExpired(resp.code)
+                            429, 500, 502, 503, 504 -> FetchResult.RateLimitedOrServerError(
+                                resp.code, retryAt(resp.header("Retry-After"))
+                            )
+                            in 200..299 -> {
+                                val body = resp.body?.readBounded() ?: ""
+                                if (resp.request.url.host == "cas.univ-lyon1.fr") {
+                                    FetchResult.AuthOrFeedExpired(resp.code)
+                                } else {
+                                    FetchResult.Success(body, resp.header("ETag"), resp.header("Last-Modified"))
+                                }
+                            }
+                            else -> FetchResult.NetworkError("Erreur HTTP ${resp.code}")
+                        }
                     }
-                    else -> FetchResult.NetworkError("Erreur HTTP ${resp.code}")
                 }
             }
+            FetchResult.NetworkError("Trop de redirections.")
         } catch (e: Exception) {
             SafeLog.w("HTTP request failed: ${e.javaClass.simpleName}")
             FetchResult.NetworkError("Impossible de joindre le serveur.")

@@ -1,6 +1,6 @@
 <script lang="ts">
-  import { calendarStore, TYPE_STYLES } from '$lib/store.svelte';
-  import type { CourseType } from '$lib/types';
+  import { calendarStore, TYPE_STYLES } from '#lib/store.svelte.ts';
+  import type { CourseType } from '#lib/types.ts';
   import { format } from 'date-fns';
 
   let {

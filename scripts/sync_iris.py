@@ -10,7 +10,7 @@ import sys
 import re
 import html
 import requests
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 
 # Configuration par défaut
 CAS_LOGIN_URL = "https://authc.univ-toulouse.fr/login?service=https%3A%2F%2Firis.univ-tlse2.fr%2Flogin%2Findex.php"
@@ -18,6 +18,29 @@ IRIS_BASE_URL = "https://iris.univ-tlse2.fr"
 DEFAULT_OUTPUT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "static", "edt.ics")
 
 USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+CAS_HOST = "authc.univ-toulouse.fr"
+IRIS_HOST = "iris.univ-tlse2.fr"
+
+
+def request_iris(session, url, method="GET", data=None, headers=None, hosts=(IRIS_HOST, CAS_HOST)):
+    """Keep redirects on the institutional HTTPS endpoints and pin login POSTs to CAS."""
+    for _ in range(6):
+        destination = urlsplit(url)
+        if (destination.scheme != "https" or destination.hostname not in hosts
+                or destination.port not in (None, 443) or destination.username is not None
+                or destination.password is not None or destination.fragment
+                or (method == "POST" and destination.hostname != CAS_HOST)):
+            raise ValueError("Destination IRIS refusée.")
+        response = session.request(method, url, data=data, headers=headers,
+                                   allow_redirects=False, timeout=(10, 20))
+        if not response.is_redirect:
+            response.raise_for_status()
+            return response
+        url = urljoin(url, response.headers["Location"])
+        if response.status_code in (301, 302, 303):
+            method, data, headers = "GET", None, None
+        response.close()
+    raise ValueError("Trop de redirections sur IRIS.")
 
 
 def clean_html_tags(text: str) -> str:
@@ -80,11 +103,10 @@ def sanitize_ics(raw_ics: str) -> str:
 
 def fetch_via_token_url(token_url: str) -> str:
     """Télécharge l'ICS directement avec l'URL de jeton Moodle."""
-    print(f"[+] Récupération via le flux direct : {token_url[:40]}...")
-    headers = {"User-Agent": USER_AGENT}
-    resp = requests.get(token_url, headers=headers, timeout=30)
-    resp.raise_for_status()
-    return resp.text
+    print("[+] Récupération via le flux direct.")
+    with requests.Session() as session:
+        session.headers["User-Agent"] = USER_AGENT
+        return request_iris(session, token_url, hosts=(IRIS_HOST,)).text
 
 
 def fetch_via_cas_login(username: str, password: str, pscope: str = "ut2") -> str:
@@ -97,8 +119,7 @@ def fetch_via_cas_login(username: str, password: str, pscope: str = "ut2") -> st
     })
 
     print("[+] Accès à la page de connexion CAS...")
-    res = session.get(CAS_LOGIN_URL, timeout=30)
-    res.raise_for_status()
+    res = request_iris(session, CAS_LOGIN_URL)
 
     # Extraction des tokens de sécurité du formulaire CAS
     match_lt = re.search(r'name=["\']lt["\'][^>]+value=["\']([^"\']+)["\']', res.text)
@@ -127,8 +148,8 @@ def fetch_via_cas_login(username: str, password: str, pscope: str = "ut2") -> st
         "Content-Type": "application/x-www-form-urlencoded"
     }
 
-    print(f"[+] Tentative de connexion pour l'utilisateur '{username}' (pscope: {pscope})...")
-    res_post = session.post(post_url, data=login_data, headers=headers, allow_redirects=True, timeout=30)
+    print("[+] Tentative de connexion CAS.")
+    res_post = request_iris(session, post_url, "POST", login_data, headers)
 
     if "flash_error" in res_post.text or "incorrect" in res_post.text.lower():
         raise ValueError("Identifiant ou mot de passe incorrect sur le portail CAS UT2J.")
@@ -137,21 +158,19 @@ def fetch_via_cas_login(username: str, password: str, pscope: str = "ut2") -> st
 
     # Téléchargement de l'export calendrier Moodle
     export_url = f"{IRIS_BASE_URL}/calendar/export_execute.php?preset_what=all&preset_time=recentupcoming"
-    print(f"[+] Téléchargement du calendrier depuis : {export_url}")
-    cal_res = session.get(export_url, timeout=30)
-    cal_res.raise_for_status()
+    print("[+] Téléchargement du calendrier IRIS.")
+    cal_res = request_iris(session, export_url)
 
     # Si Moodle nous renvoie vers une page HTML au lieu d'un fichier ICS
     if "BEGIN:VCALENDAR" not in cal_res.text:
         # Essai alternatif : chercher l'URL d'export sur calendar/export.php
         print("[!] Format ICS non détecté directement, tentative de récupération de l'URL d'export...")
-        export_page = session.get(f"{IRIS_BASE_URL}/calendar/export.php", timeout=30)
-        match_url = re.search(r'(https?://iris\.univ-tlse2\.fr/calendar/export_execute\.php[^\s"\'<>]+)', export_page.text)
+        export_page = request_iris(session, f"{IRIS_BASE_URL}/calendar/export.php")
+        match_url = re.search(r'(https://iris\.univ-tlse2\.fr/calendar/export_execute\.php[^\s"\'<>]+)', export_page.text)
         if match_url:
             real_url = html.unescape(match_url.group(1))
-            print(f"[+] URL d'export trouvée : {real_url}")
-            cal_res = session.get(real_url, timeout=30)
-            cal_res.raise_for_status()
+            print("[+] Lien d'export IRIS trouvé.")
+            cal_res = request_iris(session, real_url, hosts=(IRIS_HOST,))
 
     return cal_res.text
 
@@ -200,4 +219,8 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception:
+        print("[-] Impossible de synchroniser le calendrier IRIS.", file=sys.stderr)
+        sys.exit(1)
