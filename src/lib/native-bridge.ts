@@ -189,6 +189,7 @@ const DEV_KEYS = {
 interface WebSetupRecord {
   setupComplete?: boolean;
   authMode?: 'cas_disposable' | 'manual' | '';
+  lastAdeDiagnostic?: string;
   adeUrl?: string;
   tomussRssUrl?: string;
   hasAdeUrl?: boolean;
@@ -422,6 +423,7 @@ export const nativeBridge = {
       quietHoursEnabled: false,
       studentGroup: webSetup.studentGroup || '',
       studentFormation: webSetup.studentFormation || '',
+      lastAdeDiagnostic: webSetup.lastAdeDiagnostic || '',
       adeCandidatesJson: '[]',
       adeSelectedResourceId: '',
       adeIcs: ls?.getItem(DEV_KEYS.ADE_ICS) || '',
@@ -485,6 +487,9 @@ export const nativeBridge = {
         adeUrl: undefined,
         tomussRssUrl: undefined,
         hasAdeUrl: Boolean(loginRes.hasAdeUrl || loginRes.icsContent),
+        lastAdeDiagnostic: loginRes.hasAdeUrl && !loginRes.icsContent
+          ? 'Serveur ADE Lyon 1 temporairement injoignable. Glisse vers le bas pour réessayer.'
+          : '',
         hasTomussRssUrl: Boolean(loginRes.hasTomussRssUrl || loginRes.tomussHtml),
         studentGroup: loginRes.user?.group || '',
         studentFormation: loginRes.user?.formation || '',
@@ -594,7 +599,7 @@ export const nativeBridge = {
         });
         if (res?.ok && res.content && res.content.toUpperCase().includes('BEGIN:VCALENDAR')) {
           safeLsSet(DEV_KEYS.ADE_ICS, res.content);
-          writeWebSetup({ lastSyncAdeMs: Date.now() });
+          writeWebSetup({ lastSyncAdeMs: Date.now(), lastAdeDiagnostic: '' });
           return { ok: true, adeUpdated: true, bootstrap: this.getBootstrapState() };
         }
         return {

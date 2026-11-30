@@ -1322,7 +1322,7 @@ function getAcademicDateBounds() {
 
 export function buildAdeIcsUrl(resourceIds, projectId = '1') {
   const { firstDate, lastDate } = getAcademicDateBounds();
-  const resParam = Array.isArray(resourceIds) ? resourceIds.join(',') : String(resourceIds);
+  const resParam = (Array.isArray(resourceIds) ? resourceIds.join(',') : String(resourceIds)).replace(/[^0-9,]/g, '');
   return `https://edt.univ-lyon1.fr/jsp/custom/modules/plannings/anonymous_cal.jsp?resources=${encodeURIComponent(
     resParam
   ).replace(/%2C/gi, ',')}&projectId=${encodeURIComponent(projectId)}&calType=ical&firstDate=${firstDate}&lastDate=${lastDate}`;
@@ -1803,11 +1803,15 @@ export async function authenticateLyon1(username, password) {
 
     // Fast Path 3: Verified default fallback (Android parity)
     if (!icsContent) {
-      const hit = await tryFetchValidIcs(buildAdeIcsUrl('47168,12102', '1'));
+      const fallbackUrl = buildAdeIcsUrl('47168,12102', '1');
+      const hit = await tryFetchValidIcs(fallbackUrl);
       if (hit) {
         calendarUrl = hit.url;
         icsContent = hit.content;
         adeDiag.push('default_47168');
+      } else {
+        const group = detectedGroups.find((name) => knownGroups[name.toUpperCase().replace(/\s+/g, '')]);
+        calendarUrl = group ? buildAdeIcsUrl(knownGroups[group.toUpperCase().replace(/\s+/g, '')], '1') : fallbackUrl;
       }
     }
 
@@ -2013,9 +2017,15 @@ export async function fetchLyon1Feed(targetUrl, sessionData) {
   }
 
   const jar = new CookieJar(sessionData || []);
-  const res = await fetchWithRedirects(jar, safeUrl, {
-    headers: { Accept: 'text/calendar, application/rss+xml, application/xml, text/xml, text/plain, */*' }
-  });
+  let res;
+  try {
+    res = await fetchWithRedirects(jar, safeUrl, {
+      timeoutMs: 8500,
+      headers: { Accept: 'text/calendar, application/rss+xml, application/xml, text/xml, text/plain, */*' }
+    });
+  } catch {
+    return { ok: false, error: 'Le serveur Lyon 1 ne répond pas actuellement.' };
+  }
   const status = res.res.status;
   if ([401, 403, 404, 410].includes(status) || new URL(res.url).hostname === 'cas.univ-lyon1.fr') {
     return { ok: false, expired: true, error: 'Flux Lyon 1 expiré ou inaccessible.' };
