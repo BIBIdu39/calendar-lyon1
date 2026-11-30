@@ -1,8 +1,10 @@
 // @ts-nocheck
-// Stateless IMAP/SMTP bridge for Vercel (iPhone / Web users) strictly restricted to *.univ-lyon1.fr
+// IMAP/SMTP connector for the same-origin web client.
 import { ImapFlow } from 'imapflow';
 import nodemailer from 'nodemailer';
-import { isLyon1Host } from './lyon1-core.js';
+import { resolvePublic } from '../server/outbound.js';
+import { boundedText, prepareRequest, publicError, readJson, RequestError } from '../server/api-request.js';
+import { chargeRate, webSession } from '../server/web-session.js';
 
 const DEFAULT_IMAP_HOST = 'accesbv.univ-lyon1.fr';
 const DEFAULT_IMAP_PORT = 993;
@@ -102,9 +104,11 @@ function formatAddressList(list) {
     .join(', ');
 }
 
-function createImapClient(host, port, username, password) {
+async function createImapClient({ host, port, username, password }) {
+  const [destination] = await resolvePublic(host);
   return new ImapFlow({
-    host,
+    host: destination.address,
+    servername: host,
     port,
     secure: true,
     auth: { user: username, pass: password },
@@ -128,14 +132,14 @@ async function findSentMailboxPath(client) {
   return fuzzy ? fuzzy.path : null;
 }
 
-async function fetchRangeMessages(client, startSeq, endSeq, includeTo = false) {
+async function fetchRangeMessages(client, startSeq, endSeq, includeTo = false, maxSource = 24576) {
   const out = [];
   if (endSeq < startSeq || startSeq < 1) return out;
   for await (const msg of client.fetch(`${startSeq}:${endSeq}`, {
     uid: true,
     envelope: true,
     flags: true,
-    source: { start: 0, maxLength: 24576 }
+    source: { start: 0, maxLength: maxSource }
   })) {
     const env = msg.envelope || {};
     const fromFirst = Array.isArray(env.from) ? env.from[0] : null;
@@ -164,198 +168,150 @@ async function fetchRangeMessages(client, startSeq, endSeq, includeTo = false) {
   return out;
 }
 
-export default async function handler(req, res) {
-  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
-  res.setHeader('Pragma', 'no-cache');
-  res.setHeader('X-Content-Type-Options', 'nosniff');
-  res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
-
-  const origin = req.headers?.origin;
-  if (origin) {
-    res.setHeader('Access-Control-Allow-Origin', origin);
-    res.setHeader('Vary', 'Origin');
+function credentials(body) {
+  const host = boundedText(body.host, 128, DEFAULT_IMAP_HOST).trim().toLowerCase() || DEFAULT_IMAP_HOST;
+  const port = body.port ?? DEFAULT_IMAP_PORT;
+  const username = boundedText(body.username, 128).trim();
+  const password = boundedText(body.password, 256);
+  if (host !== DEFAULT_IMAP_HOST || port !== DEFAULT_IMAP_PORT || !username || !password) {
+    throw new RequestError(400, 'Identifiants ou serveur de messagerie invalides.');
   }
+  return { host, port, username, password };
+}
 
-  if (req.method === 'OPTIONS') return res.status(200).end();
-  if (req.method !== 'POST') return res.status(405).json({ ok: false, error: 'Méthode non autorisée' });
+async function sendMail(config, body) {
+  const to = boundedText(body.to, 2048).trim();
+  const subject = boundedText(body.subject, 998, '(Sans objet)').trim() || '(Sans objet)';
+  const text = boundedText(body.body, 100000);
+  const from = boundedText(body.fromAddress, 254).trim() ||
+    (config.username.includes('@') ? config.username : `${config.username}@etu.univ-lyon1.fr`);
+  if (!to || /[\r\n]/.test(to + subject) ||
+      !/^[^\s<>@,;]+@(?:[a-z0-9-]+\.)*univ-lyon1\.fr$/i.test(from)) {
+    throw new RequestError(400, 'Adresse ou objet invalide.');
+  }
+  const [destination] = await resolvePublic(DEFAULT_SMTP_HOST);
+  for (const [port, secure] of [[587, false], [465, true]]) {
+    const transporter = nodemailer.createTransport({
+      host: destination.address,
+      port,
+      secure,
+      requireTLS: !secure,
+      tls: { servername: DEFAULT_SMTP_HOST, rejectUnauthorized: true },
+      auth: { user: config.username, pass: config.password },
+      connectionTimeout: 8000,
+      greetingTimeout: 8000,
+      socketTimeout: 12000
+    });
+    try {
+      await transporter.sendMail({ from, to, subject, text });
+      return from;
+    } catch (error) {
+      // Retrying is safe only when no message data could have been sent.
+      if (port === 465 || !['CONN', 'EHLO', 'HELO', 'STARTTLS'].includes(error?.command)) throw error;
+    } finally {
+      transporter.close();
+    }
+  }
+}
 
-  let client = null;
+async function olderBoundary(client, oldestUid, total) {
+  if (!total || oldestUid <= 1) return 0;
+  const anchor = await client.fetchOne(String(oldestUid), { uid: true }, { uid: true });
+  if (anchor) return anchor.seq - 1;
+  let lower = 1;
+  let upper = total;
+  while (lower <= upper) {
+    const middle = Math.floor((lower + upper) / 2);
+    const message = await client.fetchOne(String(middle), { uid: true });
+    if (!message) return 0;
+    if (message.uid < oldestUid) lower = middle + 1;
+    else upper = middle - 1;
+  }
+  return upper;
+}
+
+export default async function handler(req, res) {
+  let client;
+  let deadline;
   try {
-    const body = typeof req.body === 'string' ? JSON.parse(req.body) : req.body || {};
-    const action = String(body.action || 'sync');
-    const host = String(body.host || DEFAULT_IMAP_HOST).trim();
-    const port = Number(body.port) > 0 && Number(body.port) <= 65535 ? Number(body.port) : DEFAULT_IMAP_PORT;
-    const username = String(body.username || '').trim();
-    const password = String(body.password || '');
-
-    if (!isLyon1Host(host)) {
-      return res.status(400).json({ ok: false, error: 'Seuls les serveurs *.univ-lyon1.fr sont autorisés.' });
-    }
-    if (!username || !password) {
-      return res.status(400).json({ ok: false, error: 'Identifiant et mot de passe requis.' });
-    }
-
-    if (action === 'send') {
-      const to = String(body.to || '').trim();
-      const subject = String(body.subject || '(Sans objet)').trim() || '(Sans objet)';
-      const text = String(body.body || '');
-      const fromAddr =
-        String(body.fromAddress || '').trim() ||
-        (username.includes('@') ? username : `${username}@etu.univ-lyon1.fr`);
-      if (!to) {
-        return res.status(400).json({ ok: false, error: 'Destinataire requis.' });
-      }
-      const smtpHost = String(body.smtpHost || DEFAULT_SMTP_HOST).trim();
-      if (!isLyon1Host(smtpHost)) {
-        return res.status(400).json({ ok: false, error: 'Serveur SMTP non autorisé.' });
-      }
-
-      const attempts = [
-        { port: 587, secure: false },
-        { port: 465, secure: true }
-      ];
-      let sent = false;
-      let lastErr = "Impossible d'envoyer le message.";
-      for (const cfg of attempts) {
-        try {
-          const transporter = nodemailer.createTransport({
-            host: smtpHost,
-            port: cfg.port,
-            secure: cfg.secure,
-            requireTLS: !cfg.secure,
-            auth: { user: username, pass: password },
-            connectionTimeout: 12000,
-            socketTimeout: 15000
-          });
-          await transporter.sendMail({ from: fromAddr, to, subject, text });
-          sent = true;
-          break;
-        } catch (err) {
-          lastErr = err?.message || lastErr;
-        }
-      }
-      if (!sent) {
-        return res.status(502).json({ ok: false, error: lastErr });
-      }
-      return res.status(200).json({ ok: true, fromAddress: fromAddr });
-    }
-
-    client = createImapClient(host, port, username, password);
-    await client.connect();
-
-    if (action === 'mark_read') {
-      const uids = Array.isArray(body.uids)
-        ? body.uids.map((n) => Number(n)).filter((n) => Number.isFinite(n) && n > 0)
-        : [];
-      if (uids.length > 0) {
-        const lock = await client.getMailboxLock('INBOX');
-        try {
-          await client.messageFlagsAdd(uids, ['\\Seen'], { uid: true });
-        } finally {
-          lock.release();
-        }
-      }
+    if (!prepareRequest(req, res)) return;
+    const body = readJson(req);
+    const action = body.action || 'sync';
+    const session = webSession(req, res);
+    if (action === 'disconnect') {
+      await session.clear('mail');
       return res.status(200).json({ ok: true });
     }
+    if (!['connect', 'import', 'sync', 'sent', 'older', 'mark_read', 'send'].includes(action)) {
+      throw new RequestError(400, 'Action inconnue.');
+    }
+    const stored = await session.read('mail');
+    if (action === 'import' && stored) return res.status(200).json({ ok: true });
+    const initializing = action === 'connect' || action === 'import';
+    const config = initializing ? credentials(body) : stored;
+    if (!config) throw new RequestError(401, 'Reconnecte ta messagerie Lyon 1.');
+    if (initializing || action === 'send') await chargeRate(req, 'mail-' + action, config.username, 12);
+    else await chargeRate(req, 'mail-read', config.username, 120);
+    if (action === 'send') {
+      const fromAddress = await sendMail(config, body);
+      return res.status(200).json({ ok: true, fromAddress });
+    }
+    const oldestUid = body.oldestUid;
+    if (action === 'older' && (!Number.isSafeInteger(oldestUid) || oldestUid < 1 || oldestUid > 0xffffffff)) {
+      throw new RequestError(400, 'Identifiant de message invalide.');
+    }
+    const uids = body.uids;
+    if (action === 'mark_read' && (!Array.isArray(uids) || uids.length > 200 ||
+        uids.some((uid) => !Number.isSafeInteger(uid) || uid < 1 || uid > 0xffffffff))) {
+      throw new RequestError(400, 'Identifiants de messages invalides.');
+    }
 
+    client = await createImapClient(config);
+    client.on('error', () => { /* The active command reports the error. */ });
+    deadline = setTimeout(() => client.close(), 24_000);
+    await client.connect();
+    if (action === 'import') {
+      await session.write('mail', config);
+      return res.status(200).json({ ok: true });
+    }
     if (action === 'sent') {
-      const sentPath = await findSentMailboxPath(client);
-      if (!sentPath) {
-        return res.status(200).json({ ok: true, messages: [] });
-      }
-      const lock = await client.getMailboxLock(sentPath);
+      const path = await findSentMailboxPath(client);
+      if (!path) return res.status(200).json({ ok: true, messages: [] });
+      const lock = await client.getMailboxLock(path, { readOnly: true });
       try {
         const total = client.mailbox?.exists || 0;
-        const start = Math.max(1, total - 25 + 1);
-        const messages = await fetchRangeMessages(client, start, total, true);
+        const messages = await fetchRangeMessages(client, Math.max(1, total - 24), total, true);
         return res.status(200).json({ ok: true, messages });
       } finally {
         lock.release();
       }
     }
 
-    if (action === 'older') {
-      const oldestUid = Number(body.oldestUid || 0);
-      const lock = await client.getMailboxLock('INBOX');
-      try {
-        const total = client.mailbox?.exists || 0;
-        if (total <= 0 || oldestUid <= 1) {
-          return res.status(200).json({ ok: true, messages: [], hasMore: false });
-        }
-        const uidRange = `1:${oldestUid - 1}`;
-        const uidList = [];
-        for await (const m of client.fetch(uidRange, { uid: true }, { uid: true })) {
-          uidList.push(Number(m.uid));
-        }
-        if (uidList.length === 0) {
-          return res.status(200).json({ ok: true, messages: [], hasMore: false });
-        }
-        uidList.sort((a, b) => a - b);
-        const batchUids = uidList.slice(-OLDER_BATCH_SIZE);
-        const out = [];
-        for await (const msg of client.fetch(
-          batchUids,
-          { uid: true, envelope: true, flags: true, source: { start: 0, maxLength: 65536 } },
-          { uid: true }
-        )) {
-          const env = msg.envelope || {};
-          const fromFirst = Array.isArray(env.from) ? env.from[0] : null;
-          const bodyText = extractReadableTextFromSource(msg.source);
-          out.push({
-            uid: Number(msg.uid),
-            subject: env.subject || '(Sans objet)',
-            from: (fromFirst?.name && fromFirst.name.trim()) || fromFirst?.address || 'Expéditeur inconnu',
-            fromEmail: fromFirst?.address || undefined,
-            dateIso: env.date ? new Date(env.date).toISOString() : new Date().toISOString(),
-            seen: msg.flags ? msg.flags.has('\\Seen') : true,
-            snippet: bodyText.replace(/\s+/g, ' ').trim().slice(0, 160),
-            body: bodyText
-          });
-        }
-        out.sort((a, b) => b.uid - a.uid);
-        return res.status(200).json({
-          ok: true,
-          messages: out,
-          hasMore: uidList.length > OLDER_BATCH_SIZE
-        });
-      } finally {
-        lock.release();
-      }
-    }
-
-    // Default: sync INBOX
-    const lock = await client.getMailboxLock('INBOX');
+    const lock = await client.getMailboxLock('INBOX', { readOnly: action !== 'mark_read' });
     try {
-      const total = client.mailbox?.exists || 0;
-      if (total <= 0) {
-        return res.status(200).json({ ok: true, messages: [], hasMore: false });
+      if (action === 'mark_read') {
+        if (uids.length) await client.messageFlagsAdd(uids, ['\\Seen'], { uid: true });
+        return res.status(200).json({ ok: true });
       }
-      const start = Math.max(1, total - MAX_INITIAL_FETCH + 1);
-      const messages = await fetchRangeMessages(client, start, total, false);
+      const total = client.mailbox?.exists || 0;
+      const end = action === 'older' ? await olderBoundary(client, oldestUid, total) : total;
+      const limit = action === 'older' ? OLDER_BATCH_SIZE : MAX_INITIAL_FETCH;
+      const start = Math.max(1, end - limit + 1);
+      const messages = await fetchRangeMessages(client, start, end, false, action === 'older' ? 65536 : 24576);
+      if (action === 'connect') await session.write('mail', config);
       return res.status(200).json({
-        ok: true,
-        messages,
-        hasMore: start > 1
+        ok: true, messages, hasMore: start > 1, uidValidity: String(client.mailbox?.uidValidity || '')
       });
     } finally {
       lock.release();
     }
-  } catch (err) {
-    const authFail = /auth|login|credentials|invalid/i.test(String(err?.message || ''));
-    return res.status(authFail ? 401 : 502).json({
-      ok: false,
-      error: authFail
-        ? 'Identifiant ou mot de passe messagerie refusé par Lyon 1.'
-        : err?.message || 'Impossible de joindre le serveur mail Lyon 1.'
-    });
-  } finally {
-    if (client) {
-      try {
-        await client.logout();
-      } catch {
-        // ignore
-      }
+  } catch (error) {
+    if (error?.authenticationFailed || error?.responseCode === 535 || error?.code === 'EAUTH') {
+      return publicError(res, new RequestError(401, 'Identifiant ou mot de passe messagerie refusé.'));
     }
+    return publicError(res, error);
+  } finally {
+    clearTimeout(deadline);
+    client?.close();
   }
 }

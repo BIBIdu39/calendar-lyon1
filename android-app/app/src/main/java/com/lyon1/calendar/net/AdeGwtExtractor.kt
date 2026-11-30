@@ -8,6 +8,7 @@ import okhttp3.FormBody
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody
@@ -327,7 +328,7 @@ object AdeGwtExtractor {
 
     fun buildAdeIcsUrl(resourceIds: String, projectId: String = "1"): String {
         val (firstDate, lastDate) = getAcademicDateBounds()
-        val encRes = URLEncoder.encode(resourceIds, "UTF-8")
+        val encRes = URLEncoder.encode(resourceIds, "UTF-8").replace("%2C", ",", ignoreCase = true)
         val encProj = URLEncoder.encode(projectId, "UTF-8")
         return "https://edt.univ-lyon1.fr/jsp/custom/modules/plannings/anonymous_cal.jsp" +
             "?resources=$encRes&projectId=$encProj&calType=ical&firstDate=$firstDate&lastDate=$lastDate"
@@ -726,6 +727,7 @@ object AdeGwtExtractor {
             }
             .connectTimeout(15, TimeUnit.SECONDS)
             .readTimeout(20, TimeUnit.SECONDS)
+            .dns(DomainPolicy.publicDns)
             .followRedirects(false)
             .followSslRedirects(false)
             .build()
@@ -3831,8 +3833,10 @@ object AdeGwtExtractor {
         val currentHeaders = extraHeaders.toMutableMap()
         val hops = mutableListOf<String>()
 
+        val postOrigin = startUrl.toHttpUrlOrNull()?.host
         for (hop in 0 until maxHops) {
             if (!DomainPolicy.isAllowedLyon1Url(currentUrl)) return null
+            if (currentMethod == "POST" && currentUrl.toHttpUrlOrNull()?.host != postOrigin) return null
             hops.add(currentUrl)
 
             val reqBuilder = Request.Builder()

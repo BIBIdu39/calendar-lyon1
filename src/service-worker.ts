@@ -5,10 +5,10 @@
 
 const sw = self as unknown as ServiceWorkerGlobalScope;
 
-import { build, files, version } from '$service-worker';
+import { assets, version } from 'virtual:douapp-precache';
 
-const CACHE = `cache-${version}`;
-const ASSETS = [...build, ...files];
+const CACHE = `douapp-cache-${version}`;
+const ASSETS: string[] = assets;
 
 sw.addEventListener('install', (event: ExtendableEvent) => {
 	async function addFilesToCache() {
@@ -29,7 +29,7 @@ sw.addEventListener('message', (event: ExtendableMessageEvent) => {
 sw.addEventListener('activate', (event: ExtendableEvent) => {
 	async function deleteOldCaches() {
 		for (const key of await caches.keys()) {
-			if (key !== CACHE) await caches.delete(key);
+			if (key.startsWith('douapp-cache-') && key !== CACHE) await caches.delete(key);
 		}
 		await sw.clients.claim();
 	}

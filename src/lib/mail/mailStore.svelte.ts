@@ -1,4 +1,4 @@
-import { nativeBridge, type NativeBootstrapState } from '$lib/native-bridge';
+import { nativeBridge, type NativeBootstrapState } from '#lib/native-bridge.ts';
 import type { MailMessage } from './types';
 
 const READ_UIDS_STORAGE_KEY = 'douapp_mail_read_uids';

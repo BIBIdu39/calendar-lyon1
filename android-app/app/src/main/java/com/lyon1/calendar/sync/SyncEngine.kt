@@ -6,11 +6,13 @@ import com.lyon1.calendar.mail.ImapMailClient
 import com.lyon1.calendar.net.FetchResult
 import com.lyon1.calendar.net.Lyon1HttpClient
 import com.lyon1.calendar.security.LocalCacheStore
-import com.lyon1.calendar.security.SafeLog
 import com.lyon1.calendar.security.SecureVault
+import com.lyon1.calendar.widget.NextCourseWidgetProvider
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.async
-import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.runInterruptible
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import org.json.JSONArray
 import org.json.JSONObject
 import org.xmlpull.v1.XmlPullParser
 import java.io.StringReader
@@ -27,7 +29,8 @@ data class SyncSummary(
     val adeExpired: Boolean = false,
     val tomussExpired: Boolean = false,
     val skippedQuietHours: Boolean = false,
-    val error: String? = null
+    val error: String? = null,
+    val retryable: Boolean = false
 ) {
     fun toJson(): String = JSONObject().apply {
         put("adeUpdated", adeUpdated)
@@ -63,327 +66,305 @@ object SyncEngine {
         return hour >= 22 || hour < 7
     }
 
-    fun syncAll(context: Context, isManual: Boolean, targetService: String? = null): SyncSummary {
-        val vault = SecureVault(context)
-        if (!isManual && vault.quietHoursEnabled && isInQuietHours()) {
-            SafeLog.d("Background sync skipped during user-enabled night quiet hours")
-            return SyncSummary(skippedQuietHours = true)
-        }
+    private val cycleMutex = Mutex()
 
-        val cache = LocalCacheStore(context)
-        var adeUpdated = false
-        var tomussUpdated = false
-        var mailUpdated = false
-        var firstError: String? = null
+    suspend fun <T> exclusive(block: suspend () -> T): T = cycleMutex.withLock { block() }
 
-        if (targetService == null) {
-            runBlocking(Dispatchers.IO) {
-                val adeDef = async { syncAde(context, vault, cache, isManual) }
-                val tomussDef = async { syncTomussRss(context, vault, cache, isManual) }
-                val mailDef = async { syncMail(context, vault, isManual) }
+    private data class ServiceResult(
+        val updated: Boolean = false,
+        val error: String? = null,
+        val retry: Boolean = false
+    )
 
-                val adeRes = adeDef.await()
-                val tomussRes = tomussDef.await()
-                val mailRes = mailDef.await()
-
-                adeUpdated = adeRes.first
-                tomussUpdated = tomussRes.first
-                mailUpdated = mailRes.first
-                firstError = adeRes.second ?: tomussRes.second ?: mailRes.second
-            }
-        } else {
-            when (targetService) {
-                "ade" -> {
-                    val adeRes = syncAde(context, vault, cache, isManual)
-                    adeUpdated = adeRes.first
-                    firstError = adeRes.second
+    suspend fun syncAll(context: Context, isManual: Boolean, targetService: String? = null): SyncSummary =
+        exclusive {
+            runInterruptible(Dispatchers.IO) {
+                val vault = SecureVault(context)
+                if (!isManual && vault.quietHoursEnabled && isInQuietHours()) {
+                    return@runInterruptible SyncSummary(skippedQuietHours = true)
                 }
-                "tomuss" -> {
-                    val tomussRes = syncTomussRss(context, vault, cache, isManual)
-                    tomussUpdated = tomussRes.first
-                    firstError = tomussRes.second
+                val cache = LocalCacheStore(context)
+                val journal = NotificationJournal(cache)
+                val ade = when (targetService) {
+                    null, "ade" -> tryService { syncAde(context, vault, cache, journal, isManual) }
+                    else -> ServiceResult()
                 }
-                "mail" -> {
-                    val mailRes = syncMail(context, vault, isManual)
-                    mailUpdated = mailRes.first
-                    firstError = mailRes.second
+                val tomuss = when (targetService) {
+                    null, "tomuss" -> tryService { syncTomuss(vault, cache, journal, isManual) }
+                    else -> ServiceResult()
                 }
+                val mail = when (targetService) {
+                    null, "mail" -> tryService { syncMail(context, vault, cache, journal, isManual) }
+                    else -> ServiceResult()
+                }
+                checkActive()
+                deliver(context, vault, journal)
+                SyncSummary(
+                    adeUpdated = ade.updated,
+                    tomussUpdated = tomuss.updated,
+                    mailUpdated = mail.updated,
+                    adeExpired = vault.adeExpiredError,
+                    tomussExpired = vault.tomussExpiredError,
+                    error = ade.error ?: tomuss.error ?: mail.error,
+                    retryable = ade.retry || tomuss.retry || mail.retry
+                )
             }
         }
 
-        return SyncSummary(
-            adeUpdated = adeUpdated,
-            tomussUpdated = tomussUpdated,
-            mailUpdated = mailUpdated,
-            adeExpired = vault.adeExpiredError,
-            tomussExpired = vault.tomussExpiredError,
-            error = firstError
-        )
+    suspend fun deliverPending(context: Context) = exclusive {
+        runInterruptible(Dispatchers.IO) {
+            val vault = SecureVault(context)
+            if (!vault.quietHoursEnabled || !isInQuietHours()) {
+                deliver(context, vault, NotificationJournal(LocalCacheStore(context)))
+            }
+        }
+    }
+
+    private fun deliver(context: Context, vault: SecureVault, journal: NotificationJournal) {
+        vault.adeIcalUrl?.let { journal.deliver(context, "ade", it) }
+        vault.tomussRssUrl?.let { journal.deliver(context, "tomuss", it) }
+        if (vault.mailEnabled) journal.deliver(context, "mail", mailSource(vault))
+    }
+
+    private fun checkActive() {
+        if (Thread.currentThread().isInterrupted) throw InterruptedException()
+    }
+
+    private inline fun tryService(block: () -> ServiceResult): ServiceResult = try {
+        checkActive()
+        block()
+    } catch (interrupted: InterruptedException) {
+        throw interrupted
+    } catch (_: Exception) {
+        ServiceResult(error = "Synchronisation temporairement indisponible.", retry = true)
+    }
+
+    private fun storageFailure() = ServiceResult(error = "Impossible d’enregistrer la synchronisation.", retry = true)
+
+    private fun delayUntil(now: Long, step: Int, earliest: Long = 0L): Long =
+        maxOf(earliest, now + (1L shl (step - 1)) * ONE_HOUR_MS)
+
+    fun isCalendar(text: String): Boolean {
+        val content = text.trim().trimStart('\uFEFF')
+        return content.lineSequence().firstOrNull().equals("BEGIN:VCALENDAR", ignoreCase = true) &&
+            content.lineSequence().lastOrNull().equals("END:VCALENDAR", ignoreCase = true)
     }
 
     private fun syncAde(
-        context: Context,
-        vault: SecureVault,
-        cache: LocalCacheStore,
-        isManual: Boolean
-    ): Pair<Boolean, String?> {
+        context: Context, vault: SecureVault, cache: LocalCacheStore, journal: NotificationJournal, manual: Boolean
+    ): ServiceResult {
         var url = vault.adeIcalUrl
-        if (!url.isNullOrBlank() &&
-            vault.authMode != "manual" &&
+        if (!url.isNullOrBlank() && vault.authMode != "manual" &&
             Regex("""[?&]resources=33528(?:&|$)""").containsMatchIn(url)
         ) {
-            val healedUrl = com.lyon1.calendar.net.AdeGwtExtractor.buildAdeIcsUrl(
-                com.lyon1.calendar.net.AdeGwtExtractor.DEFAULT_WORKING_RESOURCES,
-                "1"
-            )
-            vault.adeIcalUrl = healedUrl
-            vault.adeSelectedResourceId = com.lyon1.calendar.net.AdeGwtExtractor.DEFAULT_WORKING_RESOURCES
+            val resources = com.lyon1.calendar.net.AdeGwtExtractor.DEFAULT_WORKING_RESOURCES
+            url = com.lyon1.calendar.net.AdeGwtExtractor.buildAdeIcsUrl(resources, "1")
+            vault.adeIcalUrl = url
+            vault.adeSelectedResourceId = resources
             vault.studentGroup = "G1S1B"
             vault.adeEtag = null
             vault.adeLastModified = null
-            url = healedUrl
         }
         if (url.isNullOrBlank()) {
-            val msg = if (isManual) {
-                "Aucun flux ADE configuré. Appuie sur Reconfigurer (CAS ou lien iCal)."
-            } else {
-                null
-            }
-            return Pair(false, msg)
+            return ServiceResult(error = if (manual) "Aucun flux ADE configuré. Appuie sur Reconfigurer (CAS ou lien iCal)." else null)
         }
         val now = System.currentTimeMillis()
-        if (!isManual && now < vault.adeBackoffUntil) {
-            return Pair(false, null)
-        }
-
-        val hasCachedIcs = cache.hasAdeIcs()
-        val etag = if (hasCachedIcs) vault.adeEtag else null
-        val lastMod = if (hasCachedIcs) vault.adeLastModified else null
-
-        return when (val res = Lyon1HttpClient.fetchLyon1Feed(url, etag, lastMod)) {
+        if (!manual && (now < vault.adeBackoffUntil || vault.adeExpiredError)) return ServiceResult()
+        val previous = cache.readAdeIcs()
+        val hasBaseline = isCalendar(previous)
+        val result = Lyon1HttpClient.fetchLyon1Feed(
+            url, vault.adeEtag.takeIf { hasBaseline }, vault.adeLastModified.takeIf { hasBaseline }
+        )
+        checkActive()
+        val updated = when (result) {
             is FetchResult.Success -> {
-                if (!res.body.contains("BEGIN:VCALENDAR", ignoreCase = true)) {
-                    Pair(false, "Le flux ADE n'a pas renvoyé un fichier iCal valide.")
-                } else {
-                    val oldRawIcs = if (hasCachedIcs) cache.readAdeIcs() else ""
-                    vault.adeEtag = res.etag
-                    vault.adeLastModified = res.lastModified
-                    vault.adeBackoffStep = 0
-                    vault.adeBackoffUntil = 0L
-                    vault.adeExpiredError = false
-                    vault.lastSyncAdeMs = now
-
-                    if (res.body == oldRawIcs && oldRawIcs.isNotEmpty()) {
-                        return Pair(false, null)
-                    }
-
-                    cache.writeAdeIcs(res.body)
-                    val newEvents = parseIcsEvents(res.body)
-                    if (oldRawIcs.isNotEmpty()) {
-                        val oldEvents = parseIcsEvents(oldRawIcs)
-                        notifyAdeChanges(context, oldEvents, newEvents)
-                    }
-                    Pair(true, null)
+                if (!isCalendar(result.body)) return ServiceResult(error = "Le flux ADE n’a pas renvoyé un fichier iCal valide.", retry = true)
+                val changed = result.body != previous
+                val events = parseIcsEvents(result.body)
+                if (changed) {
+                    val rebasing = journal.cursor("ade", url)?.optBoolean("rebase") == true
+                    val alert = if (hasBaseline && !rebasing) {
+                        adeAlert(parseIcsEvents(previous), events, previous, result.body)
+                    } else null
+                    if (!journal.record("ade", url, JSONObject(), alert) || !cache.writeAdeIcs(result.body)) return storageFailure()
+                } else if (journal.cursor("ade", url)?.optBoolean("rebase") == true) {
+                    if (!journal.record("ade", url, JSONObject())) return storageFailure()
                 }
+                NextCourseWidgetProvider.publish(context, events)
+                vault.adeEtag = result.etag
+                vault.adeLastModified = result.lastModified
+                changed
             }
-            is FetchResult.NotModified -> {
-                vault.adeBackoffStep = 0
-                vault.adeBackoffUntil = 0L
-                vault.adeExpiredError = false
-                vault.lastSyncAdeMs = now
-                Pair(false, null)
+            FetchResult.NotModified -> {
+                NextCourseWidgetProvider.publish(context, parseIcsEvents(previous))
+                false
             }
             is FetchResult.AuthOrFeedExpired -> {
                 vault.adeExpiredError = true
-                Pair(false, "Lien ADE expiré (${res.statusCode}). Rafraîchis ta configuration en 1 clic.")
+                return ServiceResult(error = "Lien ADE expiré. Rafraîchis ta configuration en 1 clic.")
             }
             is FetchResult.RateLimitedOrServerError -> {
-                val nextStep = (vault.adeBackoffStep + 1).coerceAtMost(4)
-                val waitHours = 1L shl (nextStep - 1) // 1h, 2h, 4h, 8h
-                vault.adeBackoffStep = nextStep
-                vault.adeBackoffUntil = now + waitHours * ONE_HOUR_MS
-                Pair(false, "Serveur ADE indisponible (${res.statusCode}). Nouvel essai automatique différé.")
+                val step = (vault.adeBackoffStep + 1).coerceIn(1, 4)
+                vault.adeBackoffStep = step
+                vault.adeBackoffUntil = delayUntil(now, step, result.retryAtMs)
+                return ServiceResult(error = "Serveur ADE indisponible. Nouvel essai automatique différé.")
             }
-            is FetchResult.NetworkError -> Pair(false, res.message)
+            is FetchResult.NetworkError -> return ServiceResult(error = result.message, retry = true)
         }
+        vault.adeExpiredError = false
+        vault.adeBackoffStep = 0
+        vault.adeBackoffUntil = 0L
+        vault.lastSyncAdeMs = now
+        return ServiceResult(updated = updated)
     }
 
-    private fun syncTomussRss(
-        context: Context,
-        vault: SecureVault,
-        cache: LocalCacheStore,
-        isManual: Boolean
-    ): Pair<Boolean, String?> {
-        val url = vault.tomussRssUrl ?: return Pair(false, null)
+    private fun syncTomuss(
+        vault: SecureVault, cache: LocalCacheStore, journal: NotificationJournal, manual: Boolean
+    ): ServiceResult {
+        val url = vault.tomussRssUrl ?: return ServiceResult()
         val now = System.currentTimeMillis()
-        if (!isManual && now < vault.tomussBackoffUntil) {
-            return Pair(false, null)
-        }
-
-        val oldRss = cache.readTomussRss()
-        val hasCachedRss = oldRss.isNotBlank()
-        val etag = if (hasCachedRss) vault.tomussEtag else null
-        val lastMod = if (hasCachedRss) vault.tomussLastModified else null
-
-        return when (val res = Lyon1HttpClient.fetchLyon1Feed(url, etag, lastMod)) {
+        if (!manual && (now < vault.tomussBackoffUntil || vault.tomussExpiredError)) return ServiceResult()
+        val previous = cache.readTomussRss()
+        val baseline = parseRss(previous)
+        val result = Lyon1HttpClient.fetchLyon1Feed(
+            url, vault.tomussEtag.takeIf { baseline != null }, vault.tomussLastModified.takeIf { baseline != null }
+        )
+        checkActive()
+        val updated = when (result) {
             is FetchResult.Success -> {
-                vault.tomussEtag = res.etag
-                vault.tomussLastModified = res.lastModified
-                vault.tomussBackoffStep = 0
-                vault.tomussBackoffUntil = 0L
-                vault.tomussExpiredError = false
-                vault.lastSyncTomussMs = now
-
-                if (hasCachedRss && res.body == oldRss) {
-                    return Pair(false, null)
-                }
-
-                val oldIds = cache.readTomussRssKnownIds()
-                val items = extractRssItemsSafely(res.body)
-                val newIds = items.map { it.key }.toSet()
-
-                cache.writeTomussRss(res.body)
-                if (newIds.isNotEmpty()) {
-                    cache.writeTomussRssKnownIds(newIds)
-                }
-
-                if (oldIds.isNotEmpty()) {
-                    val added = items.filter { !oldIds.contains(it.key) }
-                    if (added.isNotEmpty()) {
-                        val (alertMode, detailMode) = readNotesNotifPreferences(cache)
-                        val channel = when (alertMode) {
-                            "silent" -> NotificationHelper.CHANNEL_NOTES_SILENT
-                            "normal" -> NotificationHelper.CHANNEL_NOTES_NORMAL
-                            else -> NotificationHelper.CHANNEL_NOTES_HIGH
-                        }
-                        val preview = if (detailMode == "discrete") {
-                            if (added.size == 1) {
-                                "Nouvelle note disponible sur Tomuss"
-                            } else {
-                                "${added.size} nouvelles notes disponibles sur Tomuss"
-                            }
-                        } else {
-                            if (added.size == 1) {
-                                added.first().title
-                            } else {
-                                "${added.size} nouvelles notes publiées sur Tomuss"
-                            }
-                        }
-                        NotificationHelper.notify(
-                            context,
-                            channel,
-                            2001,
-                            "Nouvelle note Tomuss",
-                            preview
-                        )
-                    }
-                }
-                Pair(true, null)
+                val items = parseRss(result.body)
+                    ?: return ServiceResult(error = "Tomuss n’a pas renvoyé un flux RSS valide.", retry = true)
+                val cursor = journal.cursor("tomuss", url)
+                val rebasing = cursor?.optBoolean("rebase") == true
+                val known = if (rebasing) emptySet() else cursor?.optJSONArray("known")?.let { ids ->
+                    (0 until ids.length()).map(ids::getString).toSet()
+                } ?: (cache.readTomussRssKnownIds() + baseline.orEmpty().map { it.key })
+                val additions = if (!rebasing && (cursor != null || baseline != null)) {
+                    items.filter { it.key !in known }
+                } else emptyList()
+                val observed = (known + items.map { it.key }).toList().takeLast(2000)
+                val alert = if (additions.isNotEmpty()) tomussAlert(cache, additions) else null
+                if (!journal.record("tomuss", url, JSONObject().put("known", JSONArray(observed)), alert) ||
+                    (result.body != previous && !cache.writeTomussRss(result.body))
+                ) return storageFailure()
+                vault.tomussEtag = result.etag
+                vault.tomussLastModified = result.lastModified
+                result.body != previous
             }
-            is FetchResult.NotModified -> {
-                vault.tomussBackoffStep = 0
-                vault.tomussBackoffUntil = 0L
-                vault.tomussExpiredError = false
-                vault.lastSyncTomussMs = now
-                Pair(false, null)
-            }
+            FetchResult.NotModified -> false
             is FetchResult.AuthOrFeedExpired -> {
                 vault.tomussExpiredError = true
-                Pair(false, "Lien RSS Tomuss expiré (${res.statusCode}). Rafraîchis ta configuration en 1 clic.")
+                return ServiceResult(error = "Lien RSS Tomuss expiré. Rafraîchis ta configuration en 1 clic.")
             }
             is FetchResult.RateLimitedOrServerError -> {
-                val nextStep = (vault.tomussBackoffStep + 1).coerceAtMost(4)
-                val waitHours = 1L shl (nextStep - 1)
-                vault.tomussBackoffStep = nextStep
-                vault.tomussBackoffUntil = now + waitHours * ONE_HOUR_MS
-                Pair(false, "Serveur Tomuss indisponible (${res.statusCode}).")
+                val step = (vault.tomussBackoffStep + 1).coerceIn(1, 4)
+                vault.tomussBackoffStep = step
+                vault.tomussBackoffUntil = delayUntil(now, step, result.retryAtMs)
+                return ServiceResult(error = "Serveur Tomuss indisponible.")
             }
-            is FetchResult.NetworkError -> Pair(false, res.message)
+            is FetchResult.NetworkError -> return ServiceResult(error = result.message, retry = true)
         }
+        vault.tomussExpiredError = false
+        vault.tomussBackoffStep = 0
+        vault.tomussBackoffUntil = 0L
+        vault.lastSyncTomussMs = now
+        return ServiceResult(updated = updated)
     }
+
+    private fun tomussAlert(cache: LocalCacheStore, additions: List<RssItemBrief>): NotificationJournal.Alert {
+        val (mode, detail) = readNotesNotifPreferences(cache)
+        val channel = when (mode) {
+            "silent" -> NotificationHelper.CHANNEL_NOTES_SILENT
+            "normal" -> NotificationHelper.CHANNEL_NOTES_NORMAL
+            else -> NotificationHelper.CHANNEL_NOTES_HIGH
+        }
+        val text = when {
+            additions.size == 1 && detail == "discrete" -> "Nouvelle note disponible sur Tomuss"
+            additions.size == 1 -> additions.first().title
+            detail == "discrete" -> "${additions.size} nouvelles notes disponibles sur Tomuss"
+            else -> "${additions.size} nouvelles notes publiées sur Tomuss"
+        }
+        return NotificationJournal.Alert(
+            "tomuss:" + additions.map { it.key }.sorted().joinToString("\n"), channel, "Nouvelle note Tomuss", text
+        )
+    }
+
+    private fun mailSource(vault: SecureVault): String = "${vault.mailHost}:${vault.mailPort}:${vault.mailUsername}"
 
     private fun syncMail(
-        context: Context,
-        vault: SecureVault,
-        isManual: Boolean
-    ): Pair<Boolean, String?> {
-        if (!vault.mailEnabled) return Pair(false, null)
+        context: Context, vault: SecureVault, cache: LocalCacheStore, journal: NotificationJournal, manual: Boolean
+    ): ServiceResult {
+        if (!vault.mailEnabled) return ServiceResult()
         val now = System.currentTimeMillis()
-        if (!isManual && now < vault.mailBackoffUntil) {
-            return Pair(false, null)
-        }
-
-        val outcome = ImapMailClient.fetchInboxAndDiff(context)
-        if (outcome.ok) {
-            if (outcome.newMessages.isNotEmpty()) {
-                val latest = outcome.newMessages.first()
-                val title = if (outcome.newMessages.size == 1) {
-                    "Nouveau mail · ${latest.from}"
-                } else {
-                    "${outcome.newMessages.size} nouveaux mails Lyon 1"
-                }
-                NotificationHelper.notify(
-                    context,
-                    NotificationHelper.CHANNEL_MAIL,
-                    3001,
-                    title,
-                    latest.subject
-                )
+        if (!manual && now < vault.mailBackoffUntil) return ServiceResult()
+        val source = mailSource(vault)
+        val cursor = journal.cursor("mail", source)
+        val validity = cursor?.optLong("validity") ?: 0L
+        val outcome = ImapMailClient.fetchInboxAndDiff(context, validity)
+        checkActive()
+        if (!outcome.ok) {
+            if (outcome.isAuthError || outcome.isServerOrRateError) {
+                val step = (vault.mailBackoffStep + 1).coerceIn(1, 4)
+                vault.mailBackoffStep = step
+                vault.mailBackoffUntil = delayUntil(now, step)
             }
-            return Pair(true, null)
+            return ServiceResult(error = outcome.error)
         }
 
-        if (outcome.isServerOrRateError) {
-            val nextStep = (vault.mailBackoffStep + 1).coerceAtMost(4)
-            val waitHours = 1L shl (nextStep - 1)
-            vault.mailBackoffStep = nextStep
-            vault.mailBackoffUntil = now + waitHours * ONE_HOUR_MS
+        val sameMailbox = validity > 0L && validity == outcome.uidValidity
+        val migrating = cursor == null && vault.lastSyncMailMs > 0L
+        val lastUid = when {
+            sameMailbox -> cursor?.optLong("uid") ?: 0L
+            migrating -> outcome.cachedHighestUid
+            else -> 0L
         }
-        return Pair(false, outcome.error)
-    }
-
-    private fun notifyAdeChanges(
-        context: Context,
-        oldEvents: List<SimpleIcsEvent>,
-        newEvents: List<SimpleIcsEvent>
-    ) {
-        if (oldEvents.isEmpty() || newEvents.isEmpty()) return
-        val now = System.currentTimeMillis()
-        val horizon = now + 7L * 24L * ONE_HOUR_MS
-
-        val oldFuture = oldEvents.filter { it.endMs >= now && it.startMs <= horizon }.associateBy { it.uid }
-        val newFuture = newEvents.filter { it.endMs >= now && it.startMs <= horizon }.associateBy { it.uid }
-
-        val changes = mutableListOf<String>()
-        for ((uid, newEv) in newFuture) {
-            val oldEv = oldFuture[uid] ?: continue
-            if (oldEv.location != newEv.location && newEv.location.isNotBlank()) {
-                changes.add("${newEv.summary} : salle ${newEv.location}")
-            } else if (oldEv.startMs != newEv.startMs) {
-                val tf = SimpleDateFormat("dd/MM HH:mm", Locale.FRANCE)
-                changes.add("${newEv.summary} déplacé à ${tf.format(Date(newEv.startMs))}")
-            }
-        }
-        for ((uid, oldEv) in oldFuture) {
-            if (!newFuture.containsKey(uid)) {
-                changes.add("Cours annulé/retiré : ${oldEv.summary}")
-            }
-        }
-
-        if (changes.isNotEmpty()) {
-            val body = if (changes.size == 1) {
-                changes.first()
-            } else {
-                "${changes.size} changements détectés : ${changes.first()}"
-            }
-            NotificationHelper.notify(
-                context,
-                NotificationHelper.CHANNEL_AGENDA,
-                1001,
-                "Modification d'emploi du temps",
-                body
+        val unread = if (outcome.uidValidity > 0L && (sameMailbox || migrating)) {
+            outcome.newMessages.filter { it.uid > lastUid }
+        } else emptyList()
+        val alert = unread.firstOrNull()?.let { latest ->
+            val title = if (unread.size == 1) "Nouveau mail · ${latest.from}" else "${unread.size} nouveaux mails Lyon 1"
+            NotificationJournal.Alert(
+                "mail:$source:${outcome.uidValidity}:${unread.map { it.uid }.sorted().joinToString(",")}",
+                NotificationHelper.CHANNEL_MAIL, title, latest.subject
             )
         }
+        val next = JSONObject().put("validity", outcome.uidValidity).put("uid", maxOf(lastUid, outcome.highestUid))
+        if (!journal.record("mail", source, next, alert) || !cache.writeMailsJson(outcome.messagesJson)) return storageFailure()
+        if (vault.mailFromAddress.isNullOrBlank() && !outcome.detectedFromAddress.isNullOrBlank()) {
+            vault.mailFromAddress = outcome.detectedFromAddress
+        }
+        vault.lastSyncMailMs = now
+        vault.mailBackoffStep = 0
+        vault.mailBackoffUntil = 0L
+        return ServiceResult(updated = true)
+    }
+
+    private fun adeAlert(
+        oldEvents: List<SimpleIcsEvent>, newEvents: List<SimpleIcsEvent>, oldIcs: String, newIcs: String
+    ): NotificationJournal.Alert? {
+        val now = System.currentTimeMillis()
+        val horizon = now + 7L * 24L * ONE_HOUR_MS
+        val oldFuture = oldEvents.filter { it.endMs >= now && it.startMs <= horizon }.associateBy { it.uid }
+        val newFuture = newEvents.filter { it.endMs >= now && it.startMs <= horizon }.associateBy { it.uid }
+        val changes = mutableListOf<String>()
+        for ((uid, new) in newFuture) {
+            val old = oldFuture[uid] ?: continue
+            if (old.location != new.location && new.location.isNotBlank()) {
+                changes.add("${new.summary} : salle ${new.location}")
+            } else if (old.startMs != new.startMs) {
+                val formatter = SimpleDateFormat("dd/MM HH:mm", Locale.FRANCE)
+                changes.add("${new.summary} déplacé à ${formatter.format(Date(new.startMs))}")
+            }
+        }
+        for ((uid, old) in oldFuture) {
+            if (!newFuture.containsKey(uid)) changes.add("Cours annulé/retiré : ${old.summary}")
+        }
+        if (changes.isEmpty()) return null
+        val body = if (changes.size == 1) changes.first() else "${changes.size} changements détectés : ${changes.first()}"
+        return NotificationJournal.Alert(
+            "ade:" + NotificationJournal.fingerprint(oldIcs) + ":" + NotificationJournal.fingerprint(newIcs),
+            NotificationHelper.CHANNEL_AGENDA, "Modification d'emploi du temps", body
+        )
     }
 
     fun parseIcsEvents(rawIcs: String): List<SimpleIcsEvent> {
@@ -522,11 +503,16 @@ object SyncEngine {
         }
     }
 
-    fun extractRssItemsSafely(xml: String): List<RssItemBrief> {
-        if (xml.isBlank()) return emptyList()
+    fun extractRssItemsSafely(xml: String): List<RssItemBrief> = parseRss(xml).orEmpty()
+
+    fun isRss(xml: String): Boolean = parseRss(xml) != null
+
+    private fun parseRss(xml: String): List<RssItemBrief>? {
+        if (xml.isBlank() || xml.contains("<!DOCTYPE", ignoreCase = true)) return null
         return try {
             val parser = Xml.newPullParser()
             parser.setFeature(XmlPullParser.FEATURE_PROCESS_NAMESPACES, false)
+            parser.setFeature(XmlPullParser.FEATURE_PROCESS_DOCDECL, false)
             parser.setInput(StringReader(xml))
 
             val list = mutableListOf<RssItemBrief>()
@@ -541,6 +527,7 @@ object SyncEngine {
                 when (eventType) {
                     XmlPullParser.START_TAG -> {
                         val name = parser.name?.lowercase(Locale.US) ?: ""
+                        if (parser.depth == 1 && name !in setOf("rss", "feed", "rdf:rdf")) return null
                         if (name == "item" || name == "entry") {
                             insideItem = true
                             title = ""
@@ -575,9 +562,9 @@ object SyncEngine {
                 }
                 eventType = parser.next()
             }
-            list
+            list.distinctBy { it.key }
         } catch (_: Exception) {
-            emptyList()
+            null
         }
     }
 }

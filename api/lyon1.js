@@ -1,73 +1,109 @@
-// @ts-nocheck
 import {
-  authenticateLyon1,
-  fetchTeacherSchedule,
-  fetchAuthenticatedIcs,
-  fetchLyon1Feed
-} from './lyon1-core.js';
+  authenticateLyon1, fetchTeacherSchedule, fetchAuthenticatedIcs, fetchLyon1Feed,
+  sanitizeLyon1Cookies, validateExternalCalendarUrl
+} from '../server/lyon1-core.js';
+import { boundedText, prepareRequest, publicError, readJson, RequestError } from '../server/api-request.js';
+import { chargeRate, webSession } from '../server/web-session.js';
+
+function feedUrl(value) {
+  const url = boundedText(value, 4096).trim();
+  if (!url) return '';
+  try {
+    return validateExternalCalendarUrl(url, true);
+  } catch {
+    throw new RequestError(400, 'Lien Lyon 1 invalide.');
+  }
+}
+
+function publicLogin(result, stored) {
+  const { session, calendarUrl, tomussRssUrl, adeDiagnostic, ...response } = result;
+  return { ...response, hasAdeUrl: Boolean(stored.ade), hasTomussRssUrl: Boolean(stored.tomuss) };
+}
 
 export default async function handler(req, res) {
-  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
-  res.setHeader('Pragma', 'no-cache');
-  res.setHeader('X-Content-Type-Options', 'nosniff');
-  res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
-
-  const origin = req.headers?.origin;
-  if (origin) {
-    res.setHeader('Access-Control-Allow-Origin', origin);
-    res.setHeader('Vary', 'Origin');
-  }
-
-  if (req.method === 'OPTIONS') {
-    return res.status(200).end();
-  }
-
-  if (req.method !== 'POST') {
-    return res.status(405).json({ ok: false, error: 'Méthode non autorisée' });
-  }
-
   try {
-    const body = typeof req.body === 'string' ? JSON.parse(req.body) : req.body || {};
-    const { action } = body;
+    if (!prepareRequest(req, res)) return;
+    const body = readJson(req);
+    const session = webSession(req, res);
+    if (body.action === 'logout') {
+      await session.logout();
+      return res.status(200).json({ ok: true });
+    }
 
-    if (action === 'login') {
-      const username = String(body.username || '').trim();
-      const password = String(body.password || '');
-      if (username.length > 128 || password.length > 256) {
-        return res.status(400).json({ ok: false, error: 'Identifiants trop longs.' });
-      }
+    if (body.action === 'login') {
+      const username = boundedText(body.username, 128).trim();
+      const password = boundedText(body.password, 256);
+      if (!username || !password) throw new RequestError(400, 'Identifiant et mot de passe requis.');
+      await chargeRate(req, 'cas-login', username, 12);
       const result = await authenticateLyon1(username, password);
-      return res.status(result.status || 200).json(result);
+      if (!result.ok) return res.status(result.status || 401).json({ ok: false, error: result.error });
+      const stored = {
+        ade: feedUrl(result.calendarUrl), tomuss: feedUrl(result.tomussRssUrl),
+        cookies: sanitizeLyon1Cookies(result.session)
+      };
+      await session.write('lyon1', stored);
+      return res.status(200).json(publicLogin(result, stored));
     }
 
-    if (action === 'teacher_schedule') {
+    const stored = await session.read('lyon1');
+    const jar = stored?.cookies || [];
+    if (body.action === 'import') {
+      if (!stored) {
+        await session.write('lyon1', {
+          ade: feedUrl(body.ade), tomuss: feedUrl(body.tomuss),
+          cookies: sanitizeLyon1Cookies(body.session)
+        });
+      }
+      return res.status(200).json({ ok: true });
+    }
+
+    if (body.action === 'configure') {
+      await chargeRate(req, 'ade-configure', null, 30);
+      const ade = feedUrl(body.ade);
+      const tomuss = feedUrl(body.tomuss);
+      const download = (url) => url ? fetchLyon1Feed(url, jar).catch(() => ({
+        ok: false, error: 'Le flux Lyon 1 est momentanément indisponible.'
+      })) : null;
+      const [adeResult, tomussResult] = await Promise.all([download(ade), download(tomuss)]);
+      await session.write('lyon1', { ade, tomuss, cookies: jar });
+      return res.status(200).json({ ok: true, adeResult, tomussResult });
+    }
+
+    if (body.action === 'teacher_schedule') {
+      const teacher = boundedText(body.teacherName, 200);
+      const projectId = boundedText(body.projectId, 20, '1');
+      const resourceId = boundedText(body.resourceId, 120);
+      if (!/^\d+$/.test(projectId) || (resourceId && !/^\d+(?:,\d+)*$/.test(resourceId))) {
+        throw new RequestError(400, 'Projet ou ressource ADE invalide.');
+      }
+      const mail = await session.read('mail');
+      await chargeRate(req, 'ade-teacher', mail?.username, 30);
       const result = await fetchTeacherSchedule(
-        body.teacherName,
-        body.session,
-        body.projectId || '1',
-        body.resourceId || null,
-        body.username || null,
-        body.password || null
+        teacher, jar, projectId, resourceId || null, mail?.username, mail?.password
       );
-      return res.status(200).json(result);
+      const { session: updated, ...response } = result;
+      if (updated && stored) {
+        await session.update('lyon1', { ...stored, cookies: sanitizeLyon1Cookies(updated) });
+      }
+      return res.status(200).json(response);
     }
 
-    if (action === 'fetch_ics') {
-      const result = await fetchAuthenticatedIcs(body.url, body.session);
+    if (body.action === 'fetch_ics') {
+      const result = await fetchAuthenticatedIcs(boundedText(body.url, 4096), jar);
       return res.status(result.ok ? 200 : 502).json(result);
     }
 
-    if (action === 'fetch_feed') {
-      const result = await fetchLyon1Feed(body.url, body.session);
-      return res.status(result.ok ? 200 : 502).json(result);
+    if (body.action === 'fetch_feed' && ['ade', 'tomuss'].includes(body.service)) {
+      if (!stored) throw new RequestError(401, 'Reconnecte-toi pour réactiver ce flux.');
+      const url = stored[body.service];
+      if (!url) return res.status(200).json({ ok: true, content: '' });
+      await chargeRate(req, 'lyon1-feed', null, 120);
+      const result = await fetchLyon1Feed(url, jar);
+      return res.status(result.ok ? 200 : result.expired ? 401 : 502).json(result);
     }
 
-    return res.status(400).json({ ok: false, error: 'Action inconnue' });
-  } catch (err) {
-    return res.status(500).json({
-      ok: false,
-      error: err?.message || 'Erreur interne lors de la communication avec Lyon 1'
-    });
+    throw new RequestError(400, 'Action inconnue.');
+  } catch (error) {
+    return publicError(res, error);
   }
 }

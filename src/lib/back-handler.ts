@@ -1,5 +1,5 @@
-import { nativeBridge } from '$lib/native-bridge';
-import { notesStore } from '$lib/notes/notesStore.svelte';
+import { nativeBridge } from '#lib/native-bridge.ts';
+import { notesStore } from '#lib/notes/notesStore.svelte.ts';
 
 export type BackHandlerFn = () => boolean;
 

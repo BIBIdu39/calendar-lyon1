@@ -23,6 +23,8 @@ import com.lyon1.calendar.security.SecureVault
 import com.lyon1.calendar.sync.LaDouappSyncWorker
 import com.lyon1.calendar.sync.NotificationHelper
 import com.lyon1.calendar.sync.SyncEngine
+import com.lyon1.calendar.sync.NotificationJournal
+import com.lyon1.calendar.widget.NextCourseWidgetProvider
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -49,6 +51,50 @@ class LaDouappBridge(
 
     @JavascriptInterface
     fun getBootstrapState(): String = buildBootstrapJson(targetService = null).toString()
+
+    fun onWebMessage(raw: String) {
+        if (raw.length > 12 * 1024 * 1024) return
+        val message = runCatching { JSONObject(raw) }.getOrNull() ?: return
+        val args = message.optJSONArray("args") ?: return
+        val reqId = args.optString(0)
+        fun text(i: Int, max: Int): String =
+            (args.opt(i) as? String)?.takeIf { it.length <= max } ?: throw IllegalArgumentException()
+        try {
+            when (message.optString("method")) {
+                "requestBootstrapState" -> {
+                    val id = text(0, 100)
+                    scope.launch { resolveCallback(id, getBootstrapState()) }
+                }
+                "startCasSetup" -> startCasSetup(text(0, 100), args.getBoolean(1))
+                "saveManualConfig" -> saveManualConfig(text(0, 100), text(1, 4096), text(2, 4096))
+                "syncAll" -> syncAll(text(0, 100), args.getBoolean(1))
+                "syncService" -> syncService(text(0, 100), text(1, 10))
+                "selectAdeCandidate" -> selectAdeCandidate(text(0, 100), text(1, 120), text(2, 6), text(3, 200))
+                "configureMail" -> configureMail(text(0, 100), text(1, 253), args.getInt(2), text(3, 128), text(4, 256))
+                "disconnectMail" -> disconnectMail(text(0, 100))
+                "sendMail" -> sendMail(text(0, 100), text(1, 2048), text(2, 998), text(3, 100_000), text(4, 254))
+                "fetchSentMails" -> fetchSentMails(text(0, 100))
+                "fetchOlderMails" -> fetchOlderMails(text(0, 100), args.getLong(1))
+                "markMailsAsRead" -> markMailsAsRead(text(0, 8192))
+                "fetchTeacherSchedule" -> fetchTeacherSchedule(text(0, 100), text(1, 200), text(2, 120))
+                "triggerHaptic" -> triggerHaptic(text(0, 40))
+                "updateSyncSettings" -> updateSyncSettings(args.getInt(0), args.getBoolean(1))
+                "sendTestNotification" -> sendTestNotification(text(0, 100))
+                "logoutAll" -> logoutAll(text(0, 100))
+                "saveUiPrefs" -> saveUiPrefs(text(0, 512 * 1024))
+                "saveNotesState" -> saveNotesState(text(0, 4 * 1024 * 1024))
+                "saveLocalAdeIcs" -> saveLocalAdeIcs(text(0, 10 * 1024 * 1024))
+                "requestNotificationPermission" -> requestNotificationPermission()
+                "checkGithubUpdate" -> checkGithubUpdate(text(0, 100), args.getBoolean(1))
+                "openExternalReleaseUrl" -> openExternalReleaseUrl(text(0, 2048))
+                "downloadAndInstallApk" -> downloadAndInstallApk(text(0, 100), text(1, 2048))
+            }
+        } catch (_: Exception) {
+            if (reqId.matches(Regex("req_[A-Za-z0-9_]{1,90}"))) {
+                resolveCallback(reqId, errorJson("Requête Android invalide."))
+            }
+        }
+    }
 
     private fun buildBootstrapJson(targetService: String?): JSONObject {
         val includeAde = targetService == null || targetService == "ade"
@@ -155,20 +201,28 @@ class LaDouappBridge(
                 return@launch
             }
 
-            vault.authMode = "manual"
-            if (adeUrl.isNotBlank()) {
-                vault.adeIcalUrl = adeUrl
-                vault.adeExpiredError = false
-                vault.adeEtag = null
-                vault.adeLastModified = null
-                vault.lastAdeDiagnostic = ""
+            SyncEngine.exclusive {
+                vault.authMode = "manual"
+                val journal = NotificationJournal(cache)
+                if (adeUrl.isNotBlank()) {
+                    if (vault.adeIcalUrl != adeUrl) journal.rebase(activity, "ade", adeUrl)
+                    vault.adeIcalUrl = adeUrl
+                    vault.adeExpiredError = false
+                    vault.adeEtag = null
+                    vault.adeLastModified = null
+                    vault.adeBackoffUntil = 0L
+                    vault.lastAdeDiagnostic = ""
+                }
+                if (tomussUrl.isNotBlank()) {
+                    if (vault.tomussRssUrl != tomussUrl) journal.rebase(activity, "tomuss", tomussUrl)
+                    vault.tomussRssUrl = tomussUrl
+                    vault.tomussExpiredError = false
+                    vault.tomussEtag = null
+                    vault.tomussLastModified = null
+                    vault.tomussBackoffUntil = 0L
+                }
             }
-            if (tomussUrl.isNotBlank()) {
-                vault.tomussRssUrl = tomussUrl
-                vault.tomussExpiredError = false
-                vault.tomussEtag = null
-                vault.tomussLastModified = null
-            }
+            LaDouappSyncWorker.schedule(activity)
 
             val summary = SyncEngine.syncAll(activity, isManual = true)
             val payload = JSONObject(summary.toJson()).apply {
@@ -221,32 +275,40 @@ class LaDouappBridge(
             }
 
             val url = AdeGwtExtractor.buildAdeIcsUrl(cleanRes, cleanProj)
-            when (val res = Lyon1HttpClient.fetchLyon1Feed(url)) {
-                is FetchResult.Success -> {
-                    if (!res.body.contains("BEGIN:VCALENDAR", ignoreCase = true)) {
-                        resolveCallback(reqId, errorJson("Ce groupe ADE n'a pas renvoyé un calendrier valide."))
-                        return@launch
-                    }
-                    cache.writeAdeIcs(res.body)
-                    vault.adeIcalUrl = url
-                    vault.adeSelectedResourceId = cleanRes
-                    if (cleanName.isNotEmpty()) {
-                        vault.studentGroup = cleanName
-                    }
-                    vault.adeEtag = res.etag
-                    vault.adeLastModified = res.lastModified
-                    vault.adeExpiredError = false
-                    vault.lastSyncAdeMs = System.currentTimeMillis()
-                    vault.lastAdeDiagnostic = ""
+            SyncEngine.exclusive {
+                when (val res = Lyon1HttpClient.fetchLyon1Feed(url)) {
+                    is FetchResult.Success -> {
+                        if (!SyncEngine.isCalendar(res.body)) {
+                            resolveCallback(reqId, errorJson("Ce groupe ADE n'a pas renvoyé un calendrier valide."))
+                            return@exclusive
+                        }
+                        if (!cache.writeAdeIcs(res.body)) {
+                            resolveCallback(reqId, errorJson("Impossible d’enregistrer le calendrier ADE."))
+                            return@exclusive
+                        }
+                        if (vault.adeIcalUrl != url) NotificationJournal(cache).clear(activity, "ade")
+                        NextCourseWidgetProvider.publish(activity, SyncEngine.parseIcsEvents(res.body))
+                        vault.adeBackoffUntil = 0L
+                        vault.adeIcalUrl = url
+                        vault.adeSelectedResourceId = cleanRes
+                        if (cleanName.isNotEmpty()) {
+                            vault.studentGroup = cleanName
+                        }
+                        vault.adeEtag = res.etag
+                        vault.adeLastModified = res.lastModified
+                        vault.adeExpiredError = false
+                        vault.lastSyncAdeMs = System.currentTimeMillis()
+                        vault.lastAdeDiagnostic = ""
 
-                    val payload = JSONObject().apply {
-                        put("ok", true)
-                        put("bootstrap", buildBootstrapJson("ade"))
+                        val payload = JSONObject().apply {
+                            put("ok", true)
+                            put("bootstrap", buildBootstrapJson("ade"))
+                        }
+                        resolveCallback(reqId, payload.toString())
                     }
-                    resolveCallback(reqId, payload.toString())
+                    is FetchResult.NetworkError -> resolveCallback(reqId, errorJson(res.message))
+                    else -> resolveCallback(reqId, errorJson("Impossible de charger l'emploi du temps de ce groupe."))
                 }
-                is FetchResult.NetworkError -> resolveCallback(reqId, errorJson(res.message))
-                else -> resolveCallback(reqId, errorJson("Impossible de charger l'emploi du temps de ce groupe."))
             }
         }
     }
@@ -254,13 +316,9 @@ class LaDouappBridge(
     @JavascriptInterface
     fun configureMail(reqId: String, host: String, port: Int, username: String, password: String) {
         scope.launch {
-            val outcome = ImapMailClient.testAndSaveCredentials(
-                context = activity,
-                rawHost = host,
-                port = port,
-                username = username,
-                password = password
-            )
+            val outcome = SyncEngine.exclusive {
+                ImapMailClient.testAndSaveCredentials(activity, host, port, username, password)
+            }
             val payload = JSONObject().apply {
                 put("ok", outcome.ok)
                 if (outcome.error != null) put("error", outcome.error)
@@ -275,7 +333,10 @@ class LaDouappBridge(
     @JavascriptInterface
     fun disconnectMail(reqId: String) {
         scope.launch {
-            vault.clearMailOnly()
+            SyncEngine.exclusive {
+                NotificationJournal(cache).clear(activity, "mail")
+                vault.clearMailOnly()
+            }
             val payload = JSONObject().apply {
                 put("ok", true)
                 put("bootstrap", buildBootstrapJson("mail"))
@@ -344,7 +405,7 @@ class LaDouappBridge(
             } catch (_: Exception) {
             }
             if (uids.isNotEmpty()) {
-                ImapMailClient.markMessagesAsRead(activity, uids)
+                SyncEngine.exclusive { ImapMailClient.markMessagesAsRead(activity, uids.take(200)) }
             }
         }
     }
@@ -437,7 +498,7 @@ class LaDouappBridge(
         scope.launch {
             if (!NotificationHelper.hasNotificationPermission(activity)) {
                 activity.runOnUiThread {
-                    activity.requestPostNotificationsIfNeeded()
+                    activity.requestPostNotificationsIfNeeded(userInitiated = true)
                 }
                 resolveCallback(
                     reqId,
@@ -462,7 +523,12 @@ class LaDouappBridge(
     @JavascriptInterface
     fun logoutAll(reqId: String) {
         scope.launch {
-            vault.clearAll()
+            SyncEngine.exclusive {
+                val journal = NotificationJournal(cache)
+                listOf("ade", "tomuss", "mail").forEach { journal.clear(activity, it) }
+                vault.clearAll()
+                NextCourseWidgetProvider.publish(activity, emptyList())
+            }
             val payload = JSONObject().apply {
                 put("ok", true)
                 put("bootstrap", JSONObject(getBootstrapState()))
@@ -473,25 +539,32 @@ class LaDouappBridge(
 
     @JavascriptInterface
     fun saveUiPrefs(json: String) {
-        cache.writeUiPrefsJson(json)
+        scope.launch { cache.writeUiPrefsJson(json) }
     }
 
     @JavascriptInterface
     fun saveNotesState(json: String) {
-        cache.writeNotesStateJson(json)
+        scope.launch { cache.writeNotesStateJson(json) }
     }
 
     @JavascriptInterface
     fun saveLocalAdeIcs(rawIcs: String) {
-        if (rawIcs.contains("BEGIN:VCALENDAR", ignoreCase = true)) {
-            cache.writeAdeIcs(rawIcs)
+        if (!SyncEngine.isCalendar(rawIcs)) return
+        scope.launch {
+            SyncEngine.exclusive {
+                if (cache.writeAdeIcs(rawIcs)) {
+                    vault.adeEtag = null
+                    vault.adeLastModified = null
+                    NextCourseWidgetProvider.publish(activity, SyncEngine.parseIcsEvents(rawIcs))
+                }
+            }
         }
     }
 
     @JavascriptInterface
     fun requestNotificationPermission() {
         activity.runOnUiThread {
-            activity.requestPostNotificationsIfNeeded()
+            activity.requestPostNotificationsIfNeeded(userInitiated = true)
         }
     }
 
@@ -674,6 +747,8 @@ class LaDouappBridge(
                 if (!alreadyReady) {
                     emitUpdateProgress(2)
                     val dlClient = OkHttpClient.Builder()
+                        .dns(DomainPolicy.publicDns)
+                        .callTimeout(90, TimeUnit.SECONDS)
                         .connectTimeout(15, TimeUnit.SECONDS)
                         .readTimeout(60, TimeUnit.SECONDS)
                         .followRedirects(false)
@@ -704,6 +779,7 @@ class LaDouappBridge(
                             } else if (resp.isSuccessful) {
                                 val body = resp.body ?: throw IllegalStateException("Fichier APK vide.")
                                 val totalBytes = body.contentLength()
+                                if (totalBytes > MAX_UPDATE_BYTES) throw IllegalStateException("APK trop volumineux.")
                                 val tmpFile = File(updatesDir, "LaDouapp-update.apk.part")
                                 body.byteStream().use { input ->
                                     FileOutputStream(tmpFile).use { out ->
@@ -713,8 +789,9 @@ class LaDouappBridge(
                                         while (true) {
                                             val n = input.read(buf)
                                             if (n <= 0) break
-                                            out.write(buf, 0, n)
                                             written += n
+                                            if (written > MAX_UPDATE_BYTES) throw IllegalStateException("APK trop volumineux.")
+                                            out.write(buf, 0, n)
                                             if (totalBytes > 0L) {
                                                 val pct = ((written * 96L) / totalBytes).toInt().coerceIn(3, 98)
                                                 if (pct >= lastPct + 2) {
@@ -761,6 +838,13 @@ class LaDouappBridge(
                     }
                 } else {
                     emitUpdateProgress(100)
+                }
+
+                if (!isTrustedUpdate(apkFile)) {
+                    apkFile.delete()
+                    lastDownloadedApkUrl = null
+                    resolveCallback(reqId, errorJson("La signature ou la version de cet APK ne correspond pas à Douapp."))
+                    return@launch
                 }
 
                 // On Android 8+, check "Install unknown apps" permission for LaDouapp
@@ -820,9 +904,38 @@ class LaDouappBridge(
         }
     }
 
+    @Suppress("DEPRECATION")
+    private fun isTrustedUpdate(file: File): Boolean {
+        val pm = activity.packageManager
+        val modern = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
+        val flags = if (modern) android.content.pm.PackageManager.GET_SIGNING_CERTIFICATES
+            else android.content.pm.PackageManager.GET_SIGNATURES
+        val candidate = pm.getPackageArchiveInfo(file.absolutePath, flags) ?: return false
+        if (candidate.packageName != activity.packageName) return false
+        val current = pm.getPackageInfo(activity.packageName, flags)
+        if (!modern) {
+            val currentSigners = current.signatures?.toSet().orEmpty()
+            return candidate.versionCode > current.versionCode && currentSigners.isNotEmpty() &&
+                candidate.signatures?.toSet() == currentSigners
+        }
+        if (candidate.longVersionCode <= current.longVersionCode) return false
+        val existing = current.signingInfo ?: return false
+        val incoming = candidate.signingInfo ?: return false
+        val currentSigners = existing.apkContentsSigners.toSet()
+        if (currentSigners.isEmpty()) return false
+        if (currentSigners == incoming.apkContentsSigners.toSet()) return true
+        return !existing.hasMultipleSigners() && !incoming.hasMultipleSigners() &&
+            currentSigners.all { it in incoming.signingCertificateHistory.orEmpty() }
+    }
+
+    private companion object {
+        const val MAX_UPDATE_BYTES = 64L * 1024L * 1024L
+    }
+
     private fun emitUpdateProgress(percent: Int) {
         val clamped = percent.coerceIn(0, 100)
         activity.runOnUiThread {
+            if (!DomainPolicy.isAllowedAssetUrl(webView.url)) return@runOnUiThread
             webView.evaluateJavascript(
                 "window.__ladouappUpdateProgress && window.__ladouappUpdateProgress($clamped);",
                 null
@@ -834,6 +947,7 @@ class LaDouappBridge(
         val safeReqId = JSONObject.quote(reqId)
         val safePayload = JSONObject.quote(jsonPayload)
         activity.runOnUiThread {
+            if (!DomainPolicy.isAllowedAssetUrl(webView.url)) return@runOnUiThread
             webView.evaluateJavascript(
                 "window.__ladouappResolve && window.__ladouappResolve($safeReqId, $safePayload);",
                 null

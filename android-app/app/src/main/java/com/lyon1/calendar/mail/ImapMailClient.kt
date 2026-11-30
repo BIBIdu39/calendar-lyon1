@@ -1,10 +1,10 @@
 package com.lyon1.calendar.mail
 
 import android.content.Context
-import com.lyon1.calendar.security.DomainPolicy
 import com.lyon1.calendar.security.LocalCacheStore
 import com.lyon1.calendar.security.SafeLog
 import com.lyon1.calendar.security.SecureVault
+import com.lyon1.calendar.sync.NotificationJournal
 import jakarta.mail.FetchProfile
 import jakarta.mail.Flags
 import jakarta.mail.Folder
@@ -29,6 +29,10 @@ data class MailSyncOutcome(
     val ok: Boolean,
     val messagesJson: String = "[]",
     val newMessages: List<MailSummary> = emptyList(),
+    val uidValidity: Long = 0L,
+    val highestUid: Long = 0L,
+    val cachedHighestUid: Long = 0L,
+    val isAuthError: Boolean = false,
     val detectedFromAddress: String? = null,
     val hasMore: Boolean = false,
     val error: String? = null,
@@ -53,6 +57,9 @@ data class MailSummary(
  */
 object ImapMailClient {
 
+    private fun isImapEndpoint(host: String, port: Int): Boolean =
+        host.equals(SecureVault.DEFAULT_MAIL_HOST, ignoreCase = true) && port == SecureVault.DEFAULT_MAIL_PORT
+
     private const val MAX_MESSAGES = 100
     private const val OLDER_BATCH_SIZE = 100
     private const val MAX_BODY_CHARS = 12000
@@ -64,25 +71,34 @@ object ImapMailClient {
         username: String,
         password: String
     ): MailSyncOutcome {
-        val host = rawHost.trim().ifBlank { SecureVault.DEFAULT_MAIL_HOST }
-        if (!DomainPolicy.isAllowedLyon1Host(host)) {
+        val host = rawHost.trim().lowercase(Locale.ROOT).ifBlank { SecureVault.DEFAULT_MAIL_HOST }
+        if (!isImapEndpoint(host, port)) {
             return MailSyncOutcome(
                 ok = false,
-                error = "Seuls les serveurs officiels *.univ-lyon1.fr sont autorisés."
+                error = "Serveur IMAP Lyon 1 non autorisé."
             )
         }
         val cleanUser = username.trim()
         if (cleanUser.isBlank() || password.isEmpty()) {
             return MailSyncOutcome(ok = false, error = "Identifiant et mot de passe requis.")
         }
-        val safePort = if (port in 1..65535) port else SecureVault.DEFAULT_MAIL_PORT
+        val safePort = SecureVault.DEFAULT_MAIL_PORT
 
-        val result = fetchInboxInternal(host, safePort, cleanUser, password, cachedByUid = emptyMap())
+        val result = fetchInboxInternal(host, safePort, cleanUser, password, previousCache = emptyMap())
         if (!result.ok) {
             return result
         }
 
         val vault = SecureVault(context)
+        val cache = LocalCacheStore(context)
+        if (vault.mailUsername != cleanUser || vault.mailHost != host || vault.mailPort != safePort) {
+            NotificationJournal(cache).clear(context, "mail")
+            cache.clearMails()
+            vault.mailFromAddress = null
+        }
+        if (!cache.writeMailsJson(result.messagesJson)) {
+            return MailSyncOutcome(ok = false, error = "Impossible d’enregistrer la messagerie.")
+        }
         vault.mailHost = host
         vault.mailPort = safePort
         vault.mailUsername = cleanUser
@@ -97,11 +113,10 @@ object ImapMailClient {
         vault.mailBackoffUntil = 0L
         vault.lastSyncMailMs = System.currentTimeMillis()
 
-        LocalCacheStore(context).writeMailsJson(result.messagesJson)
         return result
     }
 
-    fun fetchInboxAndDiff(context: Context): MailSyncOutcome {
+    fun fetchInboxAndDiff(context: Context, knownValidity: Long): MailSyncOutcome {
         val vault = SecureVault(context)
         if (!vault.mailEnabled) {
             return MailSyncOutcome(ok = false, error = "Messagerie non configurée.")
@@ -110,23 +125,14 @@ object ImapMailClient {
         val port = vault.mailPort
         val user = vault.mailUsername
         val pass = vault.mailPassword
-        if (user.isNullOrBlank() || pass.isNullOrBlank() || !DomainPolicy.isAllowedLyon1Host(host)) {
+        if (user.isNullOrBlank() || pass.isNullOrBlank() || !isImapEndpoint(host, port)) {
             return MailSyncOutcome(ok = false, error = "Identifiants mail manquants ou hôte invalide.")
         }
 
         val cache = LocalCacheStore(context)
         val cachedByUid = parseCachedMessagesByUid(cache.readMailsJson())
-        val outcome = fetchInboxInternal(host, port, user, pass, cachedByUid)
-        if (outcome.ok) {
-            cache.writeMailsJson(outcome.messagesJson)
-            if (vault.mailFromAddress.isNullOrBlank() && !outcome.detectedFromAddress.isNullOrBlank()) {
-                vault.mailFromAddress = outcome.detectedFromAddress
-            }
-            vault.lastSyncMailMs = System.currentTimeMillis()
-            vault.mailBackoffStep = 0
-            vault.mailBackoffUntil = 0L
-        }
-        return outcome
+        return fetchInboxInternal(host, port, user, pass, cachedByUid, knownValidity)
+            .copy(cachedHighestUid = cachedByUid.keys.maxOrNull() ?: 0L)
     }
 
     fun sendMail(
@@ -146,6 +152,9 @@ object ImapMailClient {
             return MailSendOutcome(ok = false, error = "Identifiants mail manquants.")
         }
 
+        if (toRaw.length > 2048 || subject.length > 998 || body.length > 100_000 ||
+            (toRaw + subject).any { it == '\r' || it == '\n' }
+        ) return MailSendOutcome(ok = false, error = "Le message ou le destinataire est invalide.")
         val cleanTo = toRaw.trim().replace(';', ',')
         if (cleanTo.isBlank()) {
             return MailSendOutcome(ok = false, error = "Indique au moins un destinataire.")
@@ -173,19 +182,19 @@ object ImapMailClient {
         }
 
         val smtpHost = vault.smtpHost.trim().ifBlank { SecureVault.DEFAULT_SMTP_HOST }
-        if (!DomainPolicy.isAllowedLyon1Host(smtpHost)) {
-            return MailSendOutcome(ok = false, error = "Serveur SMTP non autorisé ($smtpHost).")
+        if (!smtpHost.equals(SecureVault.DEFAULT_SMTP_HOST, ignoreCase = true)) {
+            return MailSendOutcome(ok = false, error = "Serveur SMTP Lyon 1 non autorisé.")
         }
 
         // Try STARTTLS on port 587 first (official Lyon 1 smtpbv.univ-lyon1.fr), then SMTPS 465 fallback
         val attempts = listOf(
-            Triple(smtpHost, vault.smtpPort.takeIf { it in 1..65535 } ?: SecureVault.DEFAULT_SMTP_PORT, false),
+            Triple(smtpHost, SecureVault.DEFAULT_SMTP_PORT, false),
             Triple(smtpHost, 465, true)
         ).distinct()
 
-        var lastError = "Impossible d'envoyer le message via $smtpHost."
         for ((host, port, useSsl) in attempts) {
             var transport: Transport? = null
+            var sendStarted = false
             try {
                 val props = Properties().apply {
                     if (useSsl) {
@@ -222,6 +231,7 @@ object ImapMailClient {
 
                 transport = session.getTransport(if (useSsl) "smtps" else "smtp")
                 transport.connect(host, port, user, pass)
+                sendStarted = true
                 transport.sendMessage(message, message.allRecipients)
 
                 if (customFrom != null && customFrom.trim().contains("@")) {
@@ -244,11 +254,8 @@ object ImapMailClient {
                 )
             } catch (e: Exception) {
                 SafeLog.w("SMTP send attempt failed on port $port: ${e.javaClass.simpleName}")
-                val detail = e.message?.take(120)?.trim()
-                lastError = if (!detail.isNullOrBlank()) {
-                    "Envoi impossible : $detail"
-                } else {
-                    "Impossible d'envoyer le message via $host."
+                if (sendStarted) {
+                    return MailSendOutcome(ok = false, error = "Le serveur n’a pas confirmé l’envoi. Vérifie les messages envoyés.")
                 }
             } finally {
                 try {
@@ -257,7 +264,7 @@ object ImapMailClient {
                 }
             }
         }
-        return MailSendOutcome(ok = false, error = lastError)
+        return MailSendOutcome(ok = false, error = "Impossible d’envoyer le message via Lyon 1.")
     }
 
     private fun fetchInboxInternal(
@@ -265,7 +272,8 @@ object ImapMailClient {
         port: Int,
         username: String,
         password: String,
-        cachedByUid: Map<Long, JSONObject>
+        previousCache: Map<Long, JSONObject>,
+        knownValidity: Long = 0L
     ): MailSyncOutcome {
         val props = Properties().apply {
             put("mail.store.protocol", "imaps")
@@ -291,14 +299,16 @@ object ImapMailClient {
             inbox = store.getFolder("INBOX")
             inbox.open(Folder.READ_ONLY)
 
+            val uidFolder = inbox as? UIDFolder
+            val uidValidity = uidFolder?.uidValidity ?: 0L
+            val cachedByUid = if (knownValidity > 0L && knownValidity != uidValidity) emptyMap() else previousCache
             val total = inbox.messageCount
             if (total <= 0) {
-                return MailSyncOutcome(ok = true, messagesJson = "[]")
+                return MailSyncOutcome(ok = true, messagesJson = "[]", uidValidity = uidValidity)
             }
 
             val start = maxOf(1, total - MAX_MESSAGES + 1)
             val messages = inbox.getMessages(start, total)
-            val uidFolder = inbox as? UIDFolder
 
             // Batch-fetch UID, ENVELOPE and FLAGS for all messages in ONE IMAP round-trip
             val headerProfile = FetchProfile().apply {
@@ -316,10 +326,13 @@ object ImapMailClient {
 
             // Identify only uncached messages so we NEVER re-download already-cached bodies
             val uidByMsgNum = HashMap<Int, Long>(messages.size)
+            val stableUids = HashSet<Long>()
             val uncachedMessages = ArrayList<Message>()
             for (msg in messages) {
                 val uid = try {
-                    uidFolder?.getUID(msg) ?: msg.messageNumber.toLong()
+                    val stableUid = uidFolder?.getUID(msg)?.takeIf { it > 0 }
+                    if (stableUid != null) stableUids.add(stableUid)
+                    stableUid ?: msg.messageNumber.toLong()
                 } catch (_: Exception) {
                     msg.messageNumber.toLong()
                 }
@@ -353,6 +366,7 @@ object ImapMailClient {
             }
 
             for (msg in messages.reversed()) {
+                if (Thread.currentThread().isInterrupted) throw InterruptedException()
                 try {
                     val uid = uidByMsgNum[msg.messageNumber] ?: msg.messageNumber.toLong()
                     val cached = cachedByUid[uid]
@@ -396,7 +410,7 @@ object ImapMailClient {
                     }
                     jsonArray.put(obj)
 
-                    if (cachedByUid.isNotEmpty() && !cachedByUid.containsKey(uid) && !seen) {
+                    if (uid in stableUids && !seen) {
                         newMails.add(MailSummary(uid = uid, subject = subject, from = from))
                     }
                 } catch (_: Exception) {
@@ -419,6 +433,8 @@ object ImapMailClient {
                 ok = true,
                 messagesJson = jsonArray.toString(),
                 newMessages = newMails,
+                uidValidity = uidValidity,
+                highestUid = stableUids.maxOrNull() ?: 0L,
                 detectedFromAddress = detectedOwnAddress,
                 hasMore = start > 1
             )
@@ -427,7 +443,8 @@ object ImapMailClient {
             MailSyncOutcome(
                 ok = false,
                 error = "Identifiant ou mot de passe messagerie refusé par le serveur Lyon 1.",
-                isServerOrRateError = false
+                isServerOrRateError = false,
+                isAuthError = true
             )
         } catch (e: Exception) {
             SafeLog.w("IMAP connection error: ${e.javaClass.simpleName}")
@@ -460,7 +477,7 @@ object ImapMailClient {
         val port = vault.mailPort
         val user = vault.mailUsername
         val pass = vault.mailPassword
-        if (user.isNullOrBlank() || pass.isNullOrBlank() || !DomainPolicy.isAllowedLyon1Host(host)) {
+        if (user.isNullOrBlank() || pass.isNullOrBlank() || !isImapEndpoint(host, port)) {
             return MailSyncOutcome(ok = false, error = "Identifiants mail manquants ou hôte invalide.")
         }
 
@@ -646,7 +663,7 @@ object ImapMailClient {
         val port = vault.mailPort
         val user = vault.mailUsername
         val pass = vault.mailPassword
-        if (user.isNullOrBlank() || pass.isNullOrBlank() || !DomainPolicy.isAllowedLyon1Host(host)) return
+        if (user.isNullOrBlank() || pass.isNullOrBlank() || !isImapEndpoint(host, port)) return
 
         var store: jakarta.mail.Store? = null
         var inbox: Folder? = null
@@ -695,7 +712,7 @@ object ImapMailClient {
         val port = vault.mailPort
         val user = vault.mailUsername
         val pass = vault.mailPassword
-        if (user.isNullOrBlank() || pass.isNullOrBlank() || !DomainPolicy.isAllowedLyon1Host(host)) {
+        if (user.isNullOrBlank() || pass.isNullOrBlank() || !isImapEndpoint(host, port)) {
             return MailSyncOutcome(ok = false, error = "Identifiants mail manquants ou hôte invalide.")
         }
 
@@ -895,7 +912,7 @@ object ImapMailClient {
         val port = vault.mailPort
         val user = vault.mailUsername
         val pass = vault.mailPassword
-        if (user.isNullOrBlank() || pass.isNullOrBlank() || !DomainPolicy.isAllowedLyon1Host(host)) return
+        if (user.isNullOrBlank() || pass.isNullOrBlank() || !isImapEndpoint(host, port)) return
 
         var store: jakarta.mail.Store? = null
         var sentFolder: Folder? = null

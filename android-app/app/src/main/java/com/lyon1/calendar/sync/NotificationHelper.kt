@@ -70,16 +70,27 @@ object NotificationHelper {
     }
 
     fun hasNotificationPermission(context: Context): Boolean {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return true
-        return ContextCompat.checkSelfPermission(
-            context,
-            Manifest.permission.POST_NOTIFICATIONS
-        ) == PackageManager.PERMISSION_GRANTED
+        val runtimeAllowed = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) ==
+            PackageManager.PERMISSION_GRANTED
+        return runtimeAllowed && NotificationManagerCompat.from(context).areNotificationsEnabled()
     }
 
-    fun notify(context: Context, channelId: String, notificationId: Int, title: String, body: String) {
-        if (!hasNotificationPermission(context)) return
+    fun notify(
+        context: Context,
+        channelId: String,
+        notificationId: Int,
+        title: String,
+        body: String,
+        onlyAlertOnce: Boolean = false
+    ): Boolean {
+        if (!hasNotificationPermission(context)) return false
         ensureChannels(context)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val manager = context.getSystemService(NotificationManager::class.java)
+            val channel = manager?.getNotificationChannel(channelId) ?: return false
+            if (channel.importance == NotificationManager.IMPORTANCE_NONE) return false
+        }
 
         val launchIntent = Intent(context, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
@@ -97,6 +108,7 @@ object NotificationHelper {
             .setContentText(body)
             .setStyle(NotificationCompat.BigTextStyle().bigText(body))
             .setAutoCancel(true)
+            .setOnlyAlertOnce(onlyAlertOnce)
             .setContentIntent(pending)
 
         if (channelId == CHANNEL_NOTES_SILENT) {
@@ -106,21 +118,24 @@ object NotificationHelper {
                 .setDefaults(NotificationCompat.DEFAULT_ALL)
         }
 
-        try {
+        return try {
             NotificationManagerCompat.from(context).notify(notificationId, builder.build())
+            true
         } catch (_: SecurityException) {
+            false
         }
     }
 
     fun sendTestNotification(context: Context): Boolean {
         if (!hasNotificationPermission(context)) return false
-        notify(
+        return notify(
             context,
             CHANNEL_MAIL,
             9001,
             "Notifications Douapp actives",
             "Tu recevras bien tes alertes d'emploi du temps, de nouvelles notes et de mails."
         )
-        return true
     }
+
+    fun cancel(context: Context, id: Int) = NotificationManagerCompat.from(context).cancel(id)
 }

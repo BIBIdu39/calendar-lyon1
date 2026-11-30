@@ -20,12 +20,19 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.webkit.WebViewAssetLoader
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
+import androidx.webkit.WebMessageCompat
+import androidx.lifecycle.lifecycleScope
 import com.lyon1.calendar.security.DomainPolicy
 import com.lyon1.calendar.security.SafeLog
 import com.lyon1.calendar.security.SecureVault
 import com.lyon1.calendar.sync.LaDouappSyncWorker
 import com.lyon1.calendar.sync.NotificationHelper
+import com.lyon1.calendar.sync.SyncEngine
+import kotlinx.coroutines.launch
 import org.json.JSONObject
+import java.io.ByteArrayInputStream
 
 class MainActivity : AppCompatActivity() {
 
@@ -47,6 +54,7 @@ class MainActivity : AppCompatActivity() {
                 JSONObject().put("ok", false)
             }
             if (result.resultCode == Activity.RESULT_OK && parsed.optBoolean("ok", false)) {
+                LaDouappSyncWorker.schedule(this)
                 requestPostNotificationsIfNeeded()
             }
             parsed.put("bootstrap", JSONObject(bridge.getBootstrapState()))
@@ -56,7 +64,10 @@ class MainActivity : AppCompatActivity() {
 
     private val notifPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
-    ) { _ -> }
+    ) { granted ->
+        if (granted) deliverPendingNotifications()
+        refreshNativeState()
+    }
 
     private lateinit var bridge: LaDouappBridge
 
@@ -66,8 +77,8 @@ class MainActivity : AppCompatActivity() {
         WindowCompat.getInsetsController(window, window.decorView).isAppearanceLightStatusBars = true
 
         NotificationHelper.ensureChannels(this)
-        LaDouappSyncWorker.schedule(this, forceUpdate = true)
-        if (SecureVault(this).isSetupComplete()) {
+        LaDouappSyncWorker.schedule(this)
+        if (runCatching { SecureVault(this).isSetupComplete() }.getOrDefault(false)) {
             requestPostNotificationsIfNeeded()
         }
 
@@ -119,7 +130,20 @@ class MainActivity : AppCompatActivity() {
             .build()
 
         bridge = LaDouappBridge(this, webView)
-        webView.addJavascriptInterface(bridge, "LaDouappNative")
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
+            WebViewCompat.addWebMessageListener(
+                webView, "LaDouappMessages", setOf(DomainPolicy.LOCAL_ASSET_ORIGIN)
+            ) { _, message, origin, isMainFrame, _ ->
+                if (isMainFrame && origin.toString() == DomainPolicy.LOCAL_ASSET_ORIGIN &&
+                    message.type == WebMessageCompat.TYPE_STRING
+                ) {
+                    message.data?.let(bridge::onWebMessage)
+                }
+            }
+        } else {
+            // Older WebViews load only packaged content, with frames blocked by its CSP.
+            webView.addJavascriptInterface(bridge, "LaDouappNative")
+        }
         webView.webChromeClient = WebChromeClient()
 
         webView.webViewClient = object : WebViewClient() {
@@ -127,8 +151,12 @@ class MainActivity : AppCompatActivity() {
                 view: WebView?,
                 request: WebResourceRequest?
             ): WebResourceResponse? {
-                val url = request?.url ?: return null
-                return assetLoader.shouldInterceptRequest(url)
+                val url = request?.url
+                if (url != null && DomainPolicy.isAllowedAssetUrl(url.toString())) {
+                    assetLoader.shouldInterceptRequest(url)?.let { return it }
+                }
+                return WebResourceResponse("text/plain", "UTF-8", 403, "Forbidden", emptyMap(),
+                    ByteArrayInputStream(byteArrayOf()))
             }
 
             override fun shouldOverrideUrlLoading(
@@ -136,6 +164,7 @@ class MainActivity : AppCompatActivity() {
                 request: WebResourceRequest?
             ): Boolean {
                 val url = request?.url?.toString() ?: return true
+                if (!request.isForMainFrame) return true
                 if (DomainPolicy.isAllowedAssetUrl(url)) {
                     return false
                 }
@@ -208,12 +237,37 @@ class MainActivity : AppCompatActivity() {
         casLauncher.launch(intent)
     }
 
-    fun requestPostNotificationsIfNeeded() {
+    fun requestPostNotificationsIfNeeded(userInitiated: Boolean = false) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) !=
-            PackageManager.PERMISSION_GRANTED
-        ) {
-            notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) ==
+            PackageManager.PERMISSION_GRANTED) return
+        val preferences = getPreferences(MODE_PRIVATE)
+        if (!userInitiated && preferences.getBoolean("notifications_prompted", false)) return
+        preferences.edit().putBoolean("notifications_prompted", true).apply()
+        notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        refreshNativeState()
+        if (NotificationHelper.hasNotificationPermission(this)) deliverPendingNotifications()
+    }
+
+    private fun deliverPendingNotifications() {
+        lifecycleScope.launch {
+            try {
+                SyncEngine.deliverPending(applicationContext)
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                SafeLog.w("Notifications différées temporairement indisponibles")
+            }
+        }
+    }
+
+    private fun refreshNativeState() {
+        if (this::webView.isInitialized && DomainPolicy.isAllowedAssetUrl(webView.url)) {
+            webView.evaluateJavascript("window.dispatchEvent(new Event('douapp-native-resume'))", null)
         }
     }
 

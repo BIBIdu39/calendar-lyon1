@@ -1,6 +1,6 @@
 <script lang="ts">
   import '../app.css';
-  import { calendarStore } from '$lib/store.svelte';
+  import { calendarStore } from '#lib/store.svelte.ts';
   import { onMount } from 'svelte';
 
   let { children } = $props();
@@ -29,6 +29,8 @@
   onMount(() => {
     checkMobile();
     window.addEventListener('resize', checkMobile);
+    const refreshNativeCache = () => { void calendarStore.loadPreferences().catch(() => {}); };
+    window.addEventListener('douapp-native-resume', refreshNativeCache);
 
     calendarStore.loadPreferences().then(() => {
       if (calendarStore.preferences.lyon1?.connected) {
@@ -40,6 +42,7 @@
 
     return () => {
       window.removeEventListener('resize', checkMobile);
+      window.removeEventListener('douapp-native-resume', refreshNativeCache);
     };
   });
 

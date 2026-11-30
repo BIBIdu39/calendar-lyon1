@@ -3,42 +3,70 @@ package com.lyon1.calendar.widget
 import android.app.PendingIntent
 import android.appwidget.AppWidgetManager
 import android.appwidget.AppWidgetProvider
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.widget.RemoteViews
+import com.lyon1.calendar.MainActivity
+import com.lyon1.calendar.R
+import com.lyon1.calendar.security.LocalCacheStore
+import com.lyon1.calendar.sync.SimpleIcsEvent
+import com.lyon1.calendar.sync.SyncEngine
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 class NextCourseWidgetProvider : AppWidgetProvider() {
-    override fun onUpdate(
-        context: Context,
-        appWidgetManager: AppWidgetManager,
-        appWidgetIds: IntArray
-    ) {
-        val prefs = context.getSharedPreferences("calendar_widget", Context.MODE_PRIVATE)
-        val status = prefs.getString("status", "PROCHAIN COURS · LYON 1") ?: "PROCHAIN COURS · LYON 1"
-        val title = prefs.getString("title", "Ouvre Calendar pour synchroniser") ?: "Ouvre Calendar"
-        val meta = prefs.getString("meta", "Appuie pour ouvrir ton emploi du temps") ?: ""
-
-        for (appWidgetId in appWidgetIds) {
-            val views = RemoteViews(context.packageName, context.resources.getIdentifier("widget_next_course", "layout", context.packageName))
-            val statusId = context.resources.getIdentifier("widget_status", "id", context.packageName)
-            val titleId = context.resources.getIdentifier("widget_title", "id", context.packageName)
-            val metaId = context.resources.getIdentifier("widget_meta", "id", context.packageName)
-            val rootId = context.resources.getIdentifier("widget_root", "id", context.packageName)
-
-            views.setTextViewText(statusId, status)
-            views.setTextViewText(titleId, title)
-            views.setTextViewText(metaId, meta)
-
-            val launchIntent = context.packageManager.getLaunchIntentForPackage(context.packageName)
-            if (launchIntent != null) {
-                val pending = PendingIntent.getActivity(
-                    context, 0, launchIntent,
-                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-                )
-                views.setOnClickPendingIntent(rootId, pending)
+    override fun onUpdate(context: Context, manager: AppWidgetManager, ids: IntArray) {
+        val result = goAsync()
+        widgetExecutor.execute {
+            try {
+                synchronized(widgetLock) {
+                    val cache = LocalCacheStore(context.applicationContext)
+                    render(context, manager, ids, SyncEngine.parseIcsEvents(cache.readAdeIcs()))
+                }
+            } finally {
+                result.finish()
             }
+        }
+    }
 
-            appWidgetManager.updateAppWidget(appWidgetId, views)
+    companion object {
+        private val widgetExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
+        private val widgetLock = Any()
+
+        fun publish(context: Context, events: List<SimpleIcsEvent>) {
+            val manager = AppWidgetManager.getInstance(context)
+            val ids = manager.getAppWidgetIds(ComponentName(context, NextCourseWidgetProvider::class.java))
+            synchronized(widgetLock) {
+                render(context, manager, ids, events)
+            }
+        }
+
+        private fun render(
+            context: Context, manager: AppWidgetManager, ids: IntArray, events: List<SimpleIcsEvent>
+        ) {
+            if (ids.isEmpty()) return
+            val now = System.currentTimeMillis()
+            val course = events.filter { it.startMs >= now }.minByOrNull { it.startMs }
+            val title = course?.summary ?: "Ouvre Calendar pour synchroniser"
+            val meta = if (course == null) {
+                "Appuie pour ouvrir ton emploi du temps"
+            } else {
+                val whenText = SimpleDateFormat("EEE d MMM · HH:mm", Locale.FRANCE).format(Date(course.startMs))
+                listOf(whenText, course.location).filter { it.isNotBlank() }.joinToString(" · ")
+            }
+            val launch = PendingIntent.getActivity(
+                context, 0, Intent(context, MainActivity::class.java),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            val views = RemoteViews(context.packageName, R.layout.widget_next_course).apply {
+                setTextViewText(R.id.widget_status, "PROCHAIN COURS · LYON 1")
+                setTextViewText(R.id.widget_title, title)
+                setTextViewText(R.id.widget_meta, meta)
+                setOnClickPendingIntent(R.id.widget_root, launch)
+            }
+            manager.updateAppWidget(ids, views)
         }
     }
 }
