@@ -47,7 +47,9 @@ jobs:
           java-version: '17'
 
       - name: Install Android SDK packages
-        run: sdkmanager "platforms;android-34" "build-tools;34.0.0"
+        uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # v3
+        with:
+          packages: platforms;android-34 build-tools;34.0.0
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4
@@ -117,7 +119,9 @@ jobs:
           name: Douapp-unsigned
 
       - name: Install Android signing tools
-        run: sdkmanager "build-tools;34.0.0"
+        uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # v3
+        with:
+          packages: build-tools;34.0.0
 
       - name: Sign and validate release
         env:
