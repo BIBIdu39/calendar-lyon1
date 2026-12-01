@@ -137,6 +137,10 @@ export function createMailStore() {
     error = null;
     try {
       const res = await nativeBridge.disconnectMail();
+      if (!res.ok) {
+        error = res.error || 'Impossible de déconnecter la messagerie.';
+        return;
+      }
       if (res.bootstrap) {
         hydrateFromBootstrap(res.bootstrap);
       } else {

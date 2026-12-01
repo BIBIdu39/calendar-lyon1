@@ -36,6 +36,7 @@ import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Typed bridge exposed as window.LaDouappNative to the local embedded SvelteKit UI.
@@ -48,6 +49,7 @@ class LaDouappBridge(
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private val vault = SecureVault(activity)
     private val cache = LocalCacheStore(activity)
+    private val mailDisconnectGeneration = AtomicLong()
 
     @JavascriptInterface
     fun getBootstrapState(): String = buildBootstrapJson(targetService = null).toString()
@@ -315,9 +317,15 @@ class LaDouappBridge(
 
     @JavascriptInterface
     fun configureMail(reqId: String, host: String, port: Int, username: String, password: String) {
+        val generation = mailDisconnectGeneration.get()
         scope.launch {
             val outcome = SyncEngine.exclusive {
+                if (generation != mailDisconnectGeneration.get()) return@exclusive null
                 ImapMailClient.testAndSaveCredentials(activity, host, port, username, password)
+            }
+            if (outcome == null) {
+                resolveCallback(reqId, errorJson("Configuration de la messagerie annulée."))
+                return@launch
             }
             val payload = JSONObject().apply {
                 put("ok", outcome.ok)
@@ -332,10 +340,15 @@ class LaDouappBridge(
 
     @JavascriptInterface
     fun disconnectMail(reqId: String) {
+        mailDisconnectGeneration.incrementAndGet()
         scope.launch {
-            SyncEngine.exclusive {
+            val removed = SyncEngine.exclusive {
                 NotificationJournal(cache).clear(activity, "mail")
                 vault.clearMailOnly()
+            }
+            if (!removed) {
+                resolveCallback(reqId, errorJson("Impossible de confirmer la suppression des identifiants mail. Réessaie."))
+                return@launch
             }
             val payload = JSONObject().apply {
                 put("ok", true)
@@ -348,13 +361,15 @@ class LaDouappBridge(
     @JavascriptInterface
     fun sendMail(reqId: String, to: String, subject: String, body: String, fromAddress: String) {
         scope.launch {
-            val outcome = ImapMailClient.sendMail(
-                context = activity,
-                toRaw = to,
-                subject = subject,
-                body = body,
-                customFrom = fromAddress.takeIf { it.isNotBlank() }
-            )
+            val outcome = SyncEngine.exclusive {
+                ImapMailClient.sendMail(
+                    context = activity,
+                    toRaw = to,
+                    subject = subject,
+                    body = body,
+                    customFrom = fromAddress.takeIf { it.isNotBlank() }
+                )
+            }
             val payload = JSONObject().apply {
                 put("ok", outcome.ok)
                 if (outcome.error != null) put("error", outcome.error)
@@ -368,7 +383,7 @@ class LaDouappBridge(
     @JavascriptInterface
     fun fetchSentMails(reqId: String) {
         scope.launch {
-            val outcome = ImapMailClient.fetchSentFolder(activity)
+            val outcome = SyncEngine.exclusive { ImapMailClient.fetchSentFolder(activity) }
             val payload = JSONObject().apply {
                 put("ok", outcome.ok)
                 put("sentMailsJson", outcome.messagesJson)
@@ -381,7 +396,7 @@ class LaDouappBridge(
     @JavascriptInterface
     fun fetchOlderMails(reqId: String, oldestUid: Long) {
         scope.launch {
-            val outcome = ImapMailClient.fetchOlderInboxMessages(activity, oldestUid)
+            val outcome = SyncEngine.exclusive { ImapMailClient.fetchOlderInboxMessages(activity, oldestUid) }
             val payload = JSONObject().apply {
                 put("ok", outcome.ok)
                 put("mailsJson", outcome.messagesJson)
@@ -415,8 +430,7 @@ class LaDouappBridge(
         scope.launch {
             val outcome = AdeGwtExtractor.discoverTeacherSchedule(
                 teacherName = teacherName,
-                username = vault.mailUsername,
-                password = vault.mailPassword,
+                readCredentials = vault::readMailCredentials,
                 directResourceId = explicitResourceId.takeIf { it.isNotBlank() },
                 projectId = "1"
             )
@@ -522,12 +536,18 @@ class LaDouappBridge(
 
     @JavascriptInterface
     fun logoutAll(reqId: String) {
+        mailDisconnectGeneration.incrementAndGet()
         scope.launch {
-            SyncEngine.exclusive {
+            val removed = SyncEngine.exclusive {
                 val journal = NotificationJournal(cache)
                 listOf("ade", "tomuss", "mail").forEach { journal.clear(activity, it) }
-                vault.clearAll()
+                val cleared = vault.clearAll()
                 NextCourseWidgetProvider.publish(activity, emptyList())
+                cleared
+            }
+            if (!removed) {
+                resolveCallback(reqId, errorJson("Impossible de confirmer la suppression des données locales. Réessaie."))
+                return@launch
             }
             val payload = JSONObject().apply {
                 put("ok", true)

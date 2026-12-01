@@ -115,27 +115,26 @@ class SecureVault(private val context: Context) {
         get() = prefs.getBoolean(KEY_TOMUSS_EXPIRED, false)
         set(value) = edit { putBoolean(KEY_TOMUSS_EXPIRED, value) }
 
-    var mailEnabled: Boolean
+    val mailEnabled: Boolean
         get() = prefs.getBoolean(KEY_MAIL_ENABLED, false)
-        set(value) = edit { putBoolean(KEY_MAIL_ENABLED, value) }
 
-    var mailHost: String
+    val mailHost: String
         get() = prefs.getString(KEY_MAIL_HOST, DEFAULT_MAIL_HOST) ?: DEFAULT_MAIL_HOST
-        set(value) = edit { putString(KEY_MAIL_HOST, value) }
 
-    var mailPort: Int
+    val mailPort: Int
         get() = prefs.getInt(KEY_MAIL_PORT, DEFAULT_MAIL_PORT)
-        set(value) = edit { putInt(KEY_MAIL_PORT, value) }
 
-    var mailUsername: String?
+    val mailUsername: String?
         get() = prefs.getString(KEY_MAIL_USERNAME, null)
-        set(value) = edit { putStringOrRemove(KEY_MAIL_USERNAME, value) }
 
-    var mailPassword: String?
-        get() = prefs.getString(KEY_MAIL_PASSWORD, null)
-        set(value) = edit {
-            if (value.isNullOrEmpty()) remove(KEY_MAIL_PASSWORD) else putString(KEY_MAIL_PASSWORD, value)
-        }
+    internal class MailCredentials(val username: String, val password: String)
+
+    internal fun readMailCredentials(): MailCredentials? {
+        if (!mailEnabled) return null
+        val username = mailUsername?.takeUnless { it.isBlank() } ?: return null
+        val password = prefs.getString(KEY_MAIL_PASSWORD, null)?.takeUnless { it.isBlank() } ?: return null
+        return MailCredentials(username, password)
+    }
 
     var mailFromAddress: String?
         get() = prefs.getString(KEY_MAIL_FROM_ADDRESS, null)
@@ -180,32 +179,49 @@ class SecureVault(private val context: Context) {
             LocalCacheStore(context).hasAdeIcs()
     }
 
-    fun clearMailOnly() {
+    fun saveMailConfiguration(host: String, port: Int, username: String, password: String, fromAddress: String?) {
         edit {
-            remove(KEY_MAIL_ENABLED)
-            remove(KEY_MAIL_HOST)
-            remove(KEY_MAIL_PORT)
-            remove(KEY_MAIL_USERNAME)
-            remove(KEY_MAIL_PASSWORD)
-            remove(KEY_MAIL_FROM_ADDRESS)
-            remove(KEY_SMTP_HOST)
-            remove(KEY_SMTP_PORT)
-            remove(KEY_MAIL_BACKOFF_UNTIL)
-            remove(KEY_MAIL_BACKOFF_STEP)
-            remove(KEY_LAST_SYNC_MAIL)
+            putString(KEY_MAIL_HOST, host)
+            putInt(KEY_MAIL_PORT, port)
+            putString(KEY_MAIL_USERNAME, username)
+            putString(KEY_MAIL_PASSWORD, password)
+            putStringOrRemove(KEY_MAIL_FROM_ADDRESS, fromAddress)
+            putBoolean(KEY_MAIL_ENABLED, true)
+            putInt(KEY_MAIL_BACKOFF_STEP, 0)
+            putLong(KEY_MAIL_BACKOFF_UNTIL, 0L)
+            putLong(KEY_LAST_SYNC_MAIL, System.currentTimeMillis())
         }
-        LocalCacheStore(context).clearMails()
     }
 
-    fun clearAll() {
-        synchronized(vaultLock) {
-            if (!runCatching { prefs.edit().clear().commit() }.getOrDefault(false)) {
-                context.applicationContext.deleteSharedPreferences(VAULT_FILE_NAME)
-            }
+    fun clearMailOnly(): Boolean {
+        val removed = runCatching {
+            prefs.edit()
+                .remove(KEY_MAIL_ENABLED)
+                .remove(KEY_MAIL_HOST)
+                .remove(KEY_MAIL_PORT)
+                .remove(KEY_MAIL_USERNAME)
+                .remove(KEY_MAIL_PASSWORD)
+                .remove(KEY_MAIL_FROM_ADDRESS)
+                .remove(KEY_SMTP_HOST)
+                .remove(KEY_SMTP_PORT)
+                .remove(KEY_MAIL_BACKOFF_UNTIL)
+                .remove(KEY_MAIL_BACKOFF_STEP)
+                .remove(KEY_LAST_SYNC_MAIL)
+                .commit()
+        }.getOrDefault(false)
+        LocalCacheStore(context).clearMails()
+        return removed
+    }
+
+    fun clearAll(): Boolean {
+        val removed = synchronized(vaultLock) {
+            runCatching { prefs.edit().clear().commit() }.getOrDefault(false) ||
+                runCatching { context.applicationContext.deleteSharedPreferences(VAULT_FILE_NAME) }.getOrDefault(false)
         }
         LocalCacheStore(context).clearAll()
         context.getSharedPreferences("calendar_widget", Context.MODE_PRIVATE).edit().clear().apply()
         purgeWebViewSessionData()
+        return removed
     }
 
     private fun edit(block: SharedPreferences.Editor.() -> Unit) {
@@ -265,17 +281,21 @@ class SecureVault(private val context: Context) {
         private const val KEY_SYNC_INTERVAL_MIN = "sync_interval_minutes"
         private const val KEY_QUIET_HOURS_ENABLED = "quiet_hours_enabled"
 
-        fun purgeWebViewSessionData() {
-            try {
-                val cm = CookieManager.getInstance()
-                cm.removeAllCookies(null)
-                cm.flush()
-            } catch (_: Exception) {
-            }
-            try {
-                WebStorage.getInstance().deleteAllData()
-            } catch (_: Exception) {
-            }
+        fun purgeWebViewSessionData(afterCookieRemoval: (() -> Unit)? = null) {
+            runCatching { WebStorage.getInstance().deleteAllData() }
+            val removalStarted = runCatching {
+                val cookies = CookieManager.getInstance()
+                if (afterCookieRemoval == null) {
+                    cookies.removeAllCookies(null)
+                    cookies.flush()
+                } else {
+                    cookies.removeAllCookies {
+                        runCatching { cookies.flush() }
+                        afterCookieRemoval()
+                    }
+                }
+            }.isSuccess
+            if (!removalStarted) afterCookieRemoval?.invoke()
         }
     }
 }

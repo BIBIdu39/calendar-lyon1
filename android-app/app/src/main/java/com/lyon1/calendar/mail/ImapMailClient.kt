@@ -60,6 +60,15 @@ object ImapMailClient {
     private fun isImapEndpoint(host: String, port: Int): Boolean =
         host.equals(SecureVault.DEFAULT_MAIL_HOST, ignoreCase = true) && port == SecureVault.DEFAULT_MAIL_PORT
 
+    private fun imapProperties(host: String, port: Int) = Properties().apply {
+        put("mail.store.protocol", "imaps")
+        put("mail.imaps.host", host)
+        put("mail.imaps.port", port.toString())
+        put("mail.imaps.ssl.enable", "true")
+        put("mail.imaps.ssl.checkserveridentity", "true")
+        put("mail.imaps.auth.mechanisms", "PLAIN LOGIN")
+    }
+
     private const val MAX_MESSAGES = 100
     private const val OLDER_BATCH_SIZE = 100
     private const val MAX_BODY_CHARS = 12000
@@ -69,7 +78,8 @@ object ImapMailClient {
         rawHost: String,
         port: Int,
         username: String,
-        password: String
+        password: String,
+        beforeSave: () -> Unit = {}
     ): MailSyncOutcome {
         val host = rawHost.trim().lowercase(Locale.ROOT).ifBlank { SecureVault.DEFAULT_MAIL_HOST }
         if (!isImapEndpoint(host, port)) {
@@ -89,29 +99,21 @@ object ImapMailClient {
             return result
         }
 
+        beforeSave()
         val vault = SecureVault(context)
         val cache = LocalCacheStore(context)
-        if (vault.mailUsername != cleanUser || vault.mailHost != host || vault.mailPort != safePort) {
+        val accountChanged = vault.mailUsername != cleanUser || vault.mailHost != host || vault.mailPort != safePort
+        if (accountChanged) {
             NotificationJournal(cache).clear(context, "mail")
             cache.clearMails()
-            vault.mailFromAddress = null
         }
         if (!cache.writeMailsJson(result.messagesJson)) {
             return MailSyncOutcome(ok = false, error = "Impossible d’enregistrer la messagerie.")
         }
-        vault.mailHost = host
-        vault.mailPort = safePort
-        vault.mailUsername = cleanUser
-        vault.mailPassword = password
-        vault.mailEnabled = true
-        if (!result.detectedFromAddress.isNullOrBlank()) {
-            vault.mailFromAddress = result.detectedFromAddress
-        } else if (cleanUser.contains("@")) {
-            vault.mailFromAddress = cleanUser
-        }
-        vault.mailBackoffStep = 0
-        vault.mailBackoffUntil = 0L
-        vault.lastSyncMailMs = System.currentTimeMillis()
+        val fromAddress = result.detectedFromAddress?.takeIf { it.isNotBlank() }
+            ?: cleanUser.takeIf { it.contains("@") }
+            ?: vault.mailFromAddress.takeUnless { accountChanged }
+        vault.saveMailConfiguration(host, safePort, cleanUser, password, fromAddress)
 
         return result
     }
@@ -123,15 +125,14 @@ object ImapMailClient {
         }
         val host = vault.mailHost
         val port = vault.mailPort
-        val user = vault.mailUsername
-        val pass = vault.mailPassword
-        if (user.isNullOrBlank() || pass.isNullOrBlank() || !isImapEndpoint(host, port)) {
+        val credentials = vault.readMailCredentials()
+        if (credentials == null || !isImapEndpoint(host, port)) {
             return MailSyncOutcome(ok = false, error = "Identifiants mail manquants ou hôte invalide.")
         }
 
         val cache = LocalCacheStore(context)
         val cachedByUid = parseCachedMessagesByUid(cache.readMailsJson())
-        return fetchInboxInternal(host, port, user, pass, cachedByUid, knownValidity)
+        return fetchInboxInternal(host, port, credentials.username, credentials.password, cachedByUid, knownValidity)
             .copy(cachedHighestUid = cachedByUid.keys.maxOrNull() ?: 0L)
     }
 
@@ -146,11 +147,9 @@ object ImapMailClient {
         if (!vault.mailEnabled) {
             return MailSendOutcome(ok = false, error = "Messagerie non configurée.")
         }
-        val user = vault.mailUsername?.trim()
-        val pass = vault.mailPassword
-        if (user.isNullOrBlank() || pass.isNullOrBlank()) {
-            return MailSendOutcome(ok = false, error = "Identifiants mail manquants.")
-        }
+        val credentials = vault.readMailCredentials()
+            ?: return MailSendOutcome(ok = false, error = "Identifiants mail manquants.")
+        val user = credentials.username.trim()
 
         if (toRaw.length > 2048 || subject.length > 998 || body.length > 100_000 ||
             (toRaw + subject).any { it == '\r' || it == '\n' }
@@ -196,28 +195,22 @@ object ImapMailClient {
             var transport: Transport? = null
             var sendStarted = false
             try {
+                val protocol = if (useSsl) "smtps" else "smtp"
                 val props = Properties().apply {
+                    put("mail.transport.protocol", protocol)
+                    put("mail.$protocol.host", host)
+                    put("mail.$protocol.port", port.toString())
+                    put("mail.$protocol.auth", "true")
+                    put("mail.$protocol.auth.mechanisms", "LOGIN PLAIN")
+                    put("mail.$protocol.ssl.checkserveridentity", "true")
+                    put("mail.$protocol.connectiontimeout", "12000")
+                    put("mail.$protocol.timeout", "15000")
+                    put("mail.$protocol.writetimeout", "15000")
                     if (useSsl) {
-                        put("mail.transport.protocol", "smtps")
-                        put("mail.smtps.host", host)
-                        put("mail.smtps.port", port.toString())
-                        put("mail.smtps.auth", "true")
-                        put("mail.smtps.ssl.enable", "true")
-                        put("mail.smtps.ssl.checkserveridentity", "true")
-                        put("mail.smtps.connectiontimeout", "12000")
-                        put("mail.smtps.timeout", "15000")
-                        put("mail.smtps.writetimeout", "15000")
+                        put("mail.$protocol.ssl.enable", "true")
                     } else {
-                        put("mail.transport.protocol", "smtp")
-                        put("mail.smtp.host", host)
-                        put("mail.smtp.port", port.toString())
-                        put("mail.smtp.auth", "true")
-                        put("mail.smtp.starttls.enable", "true")
-                        put("mail.smtp.starttls.required", "true")
-                        put("mail.smtp.ssl.checkserveridentity", "true")
-                        put("mail.smtp.connectiontimeout", "12000")
-                        put("mail.smtp.timeout", "15000")
-                        put("mail.smtp.writetimeout", "15000")
+                        put("mail.$protocol.starttls.enable", "true")
+                        put("mail.$protocol.starttls.required", "true")
                     }
                 }
                 val session = Session.getInstance(props)
@@ -229,8 +222,8 @@ object ImapMailClient {
                     sentDate = Date()
                 }
 
-                transport = session.getTransport(if (useSsl) "smtps" else "smtp")
-                transport.connect(host, port, user, pass)
+                transport = session.getTransport(protocol)
+                transport.connect(host, port, user, credentials.password)
                 sendStarted = true
                 transport.sendMessage(message, message.allRecipients)
 
@@ -275,12 +268,7 @@ object ImapMailClient {
         previousCache: Map<Long, JSONObject>,
         knownValidity: Long = 0L
     ): MailSyncOutcome {
-        val props = Properties().apply {
-            put("mail.store.protocol", "imaps")
-            put("mail.imaps.host", host)
-            put("mail.imaps.port", port.toString())
-            put("mail.imaps.ssl.enable", "true")
-            put("mail.imaps.ssl.checkserveridentity", "true")
+        val props = imapProperties(host, port).apply {
             put("mail.imaps.connectiontimeout", "10000")
             put("mail.imaps.timeout", "12000")
             put("mail.imaps.writetimeout", "10000")
@@ -475,21 +463,15 @@ object ImapMailClient {
         }
         val host = vault.mailHost
         val port = vault.mailPort
-        val user = vault.mailUsername
-        val pass = vault.mailPassword
-        if (user.isNullOrBlank() || pass.isNullOrBlank() || !isImapEndpoint(host, port)) {
+        val credentials = vault.readMailCredentials()
+        if (credentials == null || !isImapEndpoint(host, port)) {
             return MailSyncOutcome(ok = false, error = "Identifiants mail manquants ou hôte invalide.")
         }
 
         val cache = LocalCacheStore(context)
         val cachedByUid = parseCachedMessagesByUid(cache.readMailsJson())
 
-        val props = Properties().apply {
-            put("mail.store.protocol", "imaps")
-            put("mail.imaps.host", host)
-            put("mail.imaps.port", port.toString())
-            put("mail.imaps.ssl.enable", "true")
-            put("mail.imaps.ssl.checkserveridentity", "true")
+        val props = imapProperties(host, port).apply {
             put("mail.imaps.connectiontimeout", "10000")
             put("mail.imaps.timeout", "15000")
             put("mail.imaps.writetimeout", "10000")
@@ -503,7 +485,7 @@ object ImapMailClient {
         return try {
             val session = Session.getInstance(props)
             store = session.getStore("imaps")
-            store.connect(host, port, user, pass)
+            store.connect(host, port, credentials.username, credentials.password)
 
             inbox = store.getFolder("INBOX")
             inbox.open(Folder.READ_ONLY)
@@ -661,25 +643,19 @@ object ImapMailClient {
         if (!vault.mailEnabled) return
         val host = vault.mailHost
         val port = vault.mailPort
-        val user = vault.mailUsername
-        val pass = vault.mailPassword
-        if (user.isNullOrBlank() || pass.isNullOrBlank() || !isImapEndpoint(host, port)) return
+        val credentials = vault.readMailCredentials() ?: return
+        if (!isImapEndpoint(host, port)) return
 
         var store: jakarta.mail.Store? = null
         var inbox: Folder? = null
         try {
-            val props = Properties().apply {
-                put("mail.store.protocol", "imaps")
-                put("mail.imaps.host", host)
-                put("mail.imaps.port", port.toString())
-                put("mail.imaps.ssl.enable", "true")
-                put("mail.imaps.ssl.checkserveridentity", "true")
+            val props = imapProperties(host, port).apply {
                 put("mail.imaps.connectiontimeout", "8000")
                 put("mail.imaps.timeout", "10000")
             }
             val session = Session.getInstance(props)
             store = session.getStore("imaps")
-            store.connect(host, port, user, pass)
+            store.connect(host, port, credentials.username, credentials.password)
             inbox = store.getFolder("INBOX")
             inbox.open(Folder.READ_WRITE)
             val uidFolder = inbox as? UIDFolder
@@ -710,21 +686,15 @@ object ImapMailClient {
         }
         val host = vault.mailHost
         val port = vault.mailPort
-        val user = vault.mailUsername
-        val pass = vault.mailPassword
-        if (user.isNullOrBlank() || pass.isNullOrBlank() || !isImapEndpoint(host, port)) {
+        val credentials = vault.readMailCredentials()
+        if (credentials == null || !isImapEndpoint(host, port)) {
             return MailSyncOutcome(ok = false, error = "Identifiants mail manquants ou hôte invalide.")
         }
 
         val cache = LocalCacheStore(context)
         val cachedByUid = parseCachedMessagesByUid(cache.readSentMailsJson())
 
-        val props = Properties().apply {
-            put("mail.store.protocol", "imaps")
-            put("mail.imaps.host", host)
-            put("mail.imaps.port", port.toString())
-            put("mail.imaps.ssl.enable", "true")
-            put("mail.imaps.ssl.checkserveridentity", "true")
+        val props = imapProperties(host, port).apply {
             put("mail.imaps.connectiontimeout", "10000")
             put("mail.imaps.timeout", "12000")
             put("mail.imaps.writetimeout", "10000")
@@ -738,7 +708,7 @@ object ImapMailClient {
         return try {
             val session = Session.getInstance(props)
             store = session.getStore("imaps")
-            store.connect(host, port, user, pass)
+            store.connect(host, port, credentials.username, credentials.password)
 
             sentFolder = findSentImapFolder(store)
             if (sentFolder == null) {
@@ -910,25 +880,19 @@ object ImapMailClient {
         // 2. Best-effort append to IMAP Sent folder so it appears in Zimbra too
         val host = vault.mailHost
         val port = vault.mailPort
-        val user = vault.mailUsername
-        val pass = vault.mailPassword
-        if (user.isNullOrBlank() || pass.isNullOrBlank() || !isImapEndpoint(host, port)) return
+        val credentials = vault.readMailCredentials() ?: return
+        if (!isImapEndpoint(host, port)) return
 
         var store: jakarta.mail.Store? = null
         var sentFolder: Folder? = null
         try {
-            val props = Properties().apply {
-                put("mail.store.protocol", "imaps")
-                put("mail.imaps.host", host)
-                put("mail.imaps.port", port.toString())
-                put("mail.imaps.ssl.enable", "true")
-                put("mail.imaps.ssl.checkserveridentity", "true")
+            val props = imapProperties(host, port).apply {
                 put("mail.imaps.connectiontimeout", "8000")
                 put("mail.imaps.timeout", "8000")
             }
             val session = Session.getInstance(props)
             store = session.getStore("imaps")
-            store.connect(host, port, user, pass)
+            store.connect(host, port, credentials.username, credentials.password)
             sentFolder = findSentImapFolder(store)
             if (sentFolder != null && sentFolder.exists()) {
                 sentFolder.open(Folder.READ_WRITE)

@@ -87,7 +87,9 @@ class LocalCacheStore(private val context: Context) {
                 val nonceEnd = FORMAT.size + NONCE_BYTES
                 cipher.init(Cipher.DECRYPT_MODE, cacheKey(), GCMParameterSpec(128, stored.copyOfRange(FORMAT.size, nonceEnd)))
                 cipher.updateAAD(name.toByteArray(Charsets.UTF_8))
-                cipher.doFinal(stored, nonceEnd, stored.size - nonceEnd).toString(Charsets.UTF_8)
+                val content = cipher.doFinal(stored, nonceEnd, stored.size - nonceEnd).toString(Charsets.UTF_8)
+                File(context.filesDir, "$name.tmp").delete()
+                content
             } else {
                 val previous = stored.toString(Charsets.UTF_8)
                 writeText(name, previous)

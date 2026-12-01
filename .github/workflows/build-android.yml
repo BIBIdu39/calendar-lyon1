@@ -110,6 +110,8 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     environment: android-release
+    outputs:
+      apk-sha256: ${{ steps.sign-release.outputs.apk_sha256 }}
     permissions:
       contents: read
     steps:
@@ -124,14 +126,16 @@ jobs:
           packages: build-tools;34.0.0
 
       - name: Sign and validate release
+        id: sign-release
         env:
+          REF_NAME: ${{ github.ref_name }}
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
           ANDROID_RELEASE_CERT_SHA256: ${{ vars.ANDROID_RELEASE_CERT_SHA256 }}
         run: |
-          set -eu
+          set -euo pipefail
           : "${ANDROID_KEYSTORE_BASE64:?Missing Android keystore}"
           : "${KEYSTORE_PASSWORD:?Missing keystore password}"
           : "${KEY_ALIAS:?Missing key alias}"
@@ -145,16 +149,22 @@ jobs:
           "$SDK_TOOLS/apksigner" sign --ks "$keystore" --ks-key-alias "$KEY_ALIAS" \
             --ks-pass env:KEYSTORE_PASSWORD --key-pass env:KEY_PASSWORD \
             --out Douapp.apk Douapp-unsigned.apk
-          digest=$("$SDK_TOOLS/apksigner" verify --print-certs Douapp.apk | awk '/Signer #1 certificate SHA-256 digest/{print $NF}')
+          certificates=$("$SDK_TOOLS/apksigner" verify --print-certs Douapp.apk)
+          digest=$(awk '/^Signer #[0-9]+ certificate SHA-256 digest:/{print $NF}' <<< "$certificates")
           expected=$(printf '%s' "$ANDROID_RELEASE_CERT_SHA256" | tr '[:upper:]' '[:lower:]' | tr -d ':')
+          [[ "$expected" =~ ^[0-9a-f]{64}$ ]]
           test "$digest" = "$expected"
           test "$digest" != c333c7807a3bf0a57a9b65b0fc35a3a613fcf205830d9e0b035614553b0f8d79
           badging=$("$SDK_TOOLS/aapt" dump badging Douapp.apk)
           grep -q "^package: name='com.lyon1.calendar'" <<< "$badging"
+          grep "^package:" <<< "$badging" | grep -Fq "versionName='${REF_NAME#v}'"
           if grep -q '^application-debuggable' <<< "$badging"; then
             echo 'Refusing to publish a debuggable APK.'
             exit 1
           fi
+          apk_sha256=$(sha256sum Douapp.apk | awk '{print $1}')
+          printf 'apk_sha256=%s\n' "$apk_sha256" >> "$GITHUB_OUTPUT"
+          printf 'SHA-256 de Douapp.apk : `%s`\n' "$apk_sha256" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload signed release
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -173,6 +183,14 @@ jobs:
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: Douapp-release
+
+      - name: Verify published file matches the signed APK
+        env:
+          EXPECTED_APK_SHA256: ${{ needs.sign.outputs.apk-sha256 }}
+        run: |
+          set -euo pipefail
+          [[ "$EXPECTED_APK_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          printf '%s  Douapp.apk\n' "$EXPECTED_APK_SHA256" | sha256sum --check
 
       - name: Publish GitHub release
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2

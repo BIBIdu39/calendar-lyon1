@@ -114,9 +114,14 @@ class MainActivity : AppCompatActivity() {
                     val stream = assets.open(candidate)
                     val mime = guessMimeType(candidate)
                     val encoding = if (isTextMime(mime)) "UTF-8" else null
-                    val headers = mapOf(
-                        "Access-Control-Allow-Origin" to DomainPolicy.LOCAL_ASSET_ORIGIN
+                    val headers = mutableMapOf(
+                        "Access-Control-Allow-Origin" to DomainPolicy.LOCAL_ASSET_ORIGIN,
+                        "X-Content-Type-Options" to "nosniff",
+                        "Referrer-Policy" to "no-referrer"
                     )
+                    if (mime == "text/html") {
+                        headers["Content-Security-Policy"] = "frame-ancestors 'none'"
+                    }
                     return@PathHandler WebResourceResponse(mime, encoding, 200, "OK", headers, stream)
                 } catch (_: Exception) {
                     // Try next candidate

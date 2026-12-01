@@ -2,6 +2,7 @@ package com.lyon1.calendar.net
 
 import com.lyon1.calendar.security.DomainPolicy
 import com.lyon1.calendar.security.SafeLog
+import okhttp3.HttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.ResponseBody
@@ -45,8 +46,8 @@ object Lyon1HttpClient {
         if (!DomainPolicy.isAllowedLyon1Url(url)) {
             return FetchResult.NetworkError("Domaine non autorisé par la politique de sécurité.")
         }
-        return executeConditionalGet(url, etag, lastModified) { redirectedHost ->
-            DomainPolicy.isAllowedLyon1Url("https://$redirectedHost/")
+        return executeConditionalGet(url, etag, lastModified) { next ->
+            DomainPolicy.isAllowedLyon1Url(next.toString())
         }
     }
 
@@ -84,8 +85,8 @@ object Lyon1HttpClient {
             etag = null,
             lastModified = null,
             extraAccept = "application/vnd.github+json"
-        ) { host ->
-            host.equals("api.github.com", ignoreCase = true)
+        ) { next ->
+            next.host == "api.github.com"
         }
     }
 
@@ -94,7 +95,7 @@ object Lyon1HttpClient {
         etag: String?,
         lastModified: String?,
         extraAccept: String = "*/*",
-        allowedHostPredicate: (String) -> Boolean
+        isAllowedRedirect: (HttpUrl) -> Boolean
     ): FetchResult {
         return try {
             val reqBuilder = Request.Builder()
@@ -117,10 +118,18 @@ object Lyon1HttpClient {
                     if (resp.code in listOf(301, 302, 303, 307, 308)) {
                         val next = resp.header("Location")?.let(request.url::resolve)
                         if (next == null || next.scheme != "https" || next.port != 443 ||
-                            next.username.isNotEmpty() || next.password.isNotEmpty() ||
-                            !allowedHostPredicate(next.host)
+                            next.username.isNotEmpty() || next.password.isNotEmpty() || next.fragment != null ||
+                            !isAllowedRedirect(next)
                         ) return FetchResult.NetworkError("Redirection vers un domaine non autorisé.")
-                        request = request.newBuilder().url(next).build()
+                        if (next.host == "cas.univ-lyon1.fr") {
+                            return FetchResult.AuthOrFeedExpired(resp.code)
+                        }
+                        val followUp = request.newBuilder().url(next)
+                        if (next.host != request.url.host) {
+                            followUp.removeHeader("If-None-Match")
+                            followUp.removeHeader("If-Modified-Since")
+                        }
+                        request = followUp.build()
                     } else {
                         return when (resp.code) {
                             304 -> FetchResult.NotModified

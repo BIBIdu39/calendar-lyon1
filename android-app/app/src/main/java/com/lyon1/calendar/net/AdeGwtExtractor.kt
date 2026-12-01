@@ -1,6 +1,7 @@
 package com.lyon1.calendar.net
 
 import com.lyon1.calendar.security.DomainPolicy
+import com.lyon1.calendar.security.SecureVault
 import com.lyon1.calendar.security.SafeLog
 import okhttp3.Cookie
 import okhttp3.CookieJar
@@ -4160,10 +4161,9 @@ object AdeGwtExtractor {
      * Port of v1 fetchTeacherSchedule: resolves a professor's full ADE Lyon 1 timetable
      * directly by cached resourceId or via authenticated GWT-RPC search + instructor tree walk.
      */
-    fun discoverTeacherSchedule(
+    internal fun discoverTeacherSchedule(
         teacherName: String,
-        username: String?,
-        password: String?,
+        readCredentials: () -> SecureVault.MailCredentials?,
         directResourceId: String? = null,
         projectId: String = "1",
         userAgent: String? = null
@@ -4197,13 +4197,14 @@ object AdeGwtExtractor {
             return TeacherScheduleOutcome(ok = false, source = "local", hint = "Nom d'enseignant vide.")
         }
 
-        val rawUser = username?.trim() ?: ""
+        val credentials = readCredentials()
+        val rawUser = credentials?.username?.trim().orEmpty()
         val cleanUser = if (rawUser.contains("@") && Regex("^[a-z]\\d+@", RegexOption.IGNORE_CASE).containsMatchIn(rawUser)) {
             rawUser.substringBefore("@")
         } else {
             rawUser
         }
-        val cleanPass = password ?: ""
+        val cleanPass = credentials?.password.orEmpty()
         if (cleanUser.isEmpty() || cleanPass.isEmpty()) {
             return TeacherScheduleOutcome(
                 ok = false,

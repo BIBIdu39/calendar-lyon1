@@ -503,7 +503,11 @@ export function createCalendarStore() {
   }
 
   async function logoutAll() {
-    await nativeBridge.logoutAll();
+    const res = await nativeBridge.logoutAll();
+    if (!res.ok) {
+      error = res.error || 'Impossible de supprimer les données locales.';
+      return;
+    }
     icsEvents = [];
     lastParsedAdeIcs = '';
     adeExpired = false;

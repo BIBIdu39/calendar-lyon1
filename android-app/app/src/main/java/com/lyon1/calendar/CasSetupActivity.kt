@@ -46,6 +46,8 @@ import com.lyon1.calendar.widget.NextCourseWidgetProvider
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -79,10 +81,10 @@ class CasSetupActivity : AppCompatActivity() {
 
     private var stage = Stage.TOMUSS
     private var enableMailSetup = true
-    @Volatile
-    private var pendingMailUser: String? = null
-    @Volatile
-    private var pendingMailPass: String? = null
+    private var casBridgeAttached = false
+    private class SubmittedMailCredentials(val username: String, val password: String)
+
+    private var pendingMailCredentials: SubmittedMailCredentials? = null
 
     private var capturedTomussRss: String? = null
     private var capturedTomussHtml: Boolean = false
@@ -121,7 +123,7 @@ class CasSetupActivity : AppCompatActivity() {
     }
 
     private fun acceptCasMessage(raw: String) {
-        if (isFinishingSetup || stage != Stage.TOMUSS || raw.length > 2048) return
+        if (!casBridgeAttached || isFinishingSetup || stage != Stage.TOMUSS || raw.length > 2048) return
         val message = runCatching { JSONObject(raw) }.getOrNull() ?: return
         when (message.optString("action")) {
             "credentials" -> {
@@ -129,8 +131,7 @@ class CasSetupActivity : AppCompatActivity() {
                 val user = message.optString("username").trim()
                 val pass = message.optString("password")
                 if (user.length in 1..128 && pass.length in 1..256) {
-                    pendingMailUser = user
-                    pendingMailPass = pass
+                    pendingMailCredentials = SubmittedMailCredentials(user, pass)
                 }
             }
             "submitted" -> showLoadingOverlay(
@@ -145,8 +146,6 @@ class CasSetupActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         WindowCompat.getInsetsController(window, window.decorView).isAppearanceLightStatusBars = true
         enableMailSetup = intent.getBooleanExtra(EXTRA_ENABLE_MAIL, true)
-
-        SecureVault.purgeWebViewSessionData()
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -250,19 +249,7 @@ class CasSetupActivity : AppCompatActivity() {
         }
         webViewUserAgent = wv.settings.userAgentString
 
-        if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
-            WebViewCompat.addWebMessageListener(
-                wv, "LaDouappCasMessages", setOf("https://cas.univ-lyon1.fr")
-            ) { view, message, origin, isMainFrame, _ ->
-                if (isMainFrame && origin.toString() == "https://cas.univ-lyon1.fr" &&
-                    message.type == WebMessageCompat.TYPE_STRING && isCasLogin(view.url)
-                ) {
-                    message.data?.let(::acceptCasMessage)
-                }
-            }
-        } else {
-            wv.addJavascriptInterface(CasMailConsentBridge(), "LaDouappCasMail")
-        }
+        attachCasBridge(wv)
 
         CookieManager.getInstance().setAcceptCookie(true)
         CookieManager.getInstance().setAcceptThirdPartyCookies(wv, false)
@@ -271,6 +258,10 @@ class CasSetupActivity : AppCompatActivity() {
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 super.onPageStarted(view, url, favicon)
                 if (isFinishingSetup || url.isNullOrBlank()) return
+                if (!DomainPolicy.isAllowedLyon1Url(url)) {
+                    abortSetup("Page de connexion Lyon 1 non autorisée.")
+                    return
+                }
                 val host = android.net.Uri.parse(url).host?.lowercase() ?: ""
                 if (!(host == "cas.univ-lyon1.fr")) {
                     showLoadingOverlay(
@@ -289,7 +280,8 @@ class CasSetupActivity : AppCompatActivity() {
                     SafeLog.w("Blocked non-Lyon1 URL inside CAS setup WebView")
                     return true
                 }
-                val host = request.url?.host?.lowercase() ?: ""
+                if (request?.isForMainFrame != true) return false
+                val host = request.url.host?.lowercase() ?: ""
                 if (!(host == "cas.univ-lyon1.fr")) {
                     showLoadingOverlay(
                         headline = "Récupération de tes données…",
@@ -315,8 +307,8 @@ class CasSetupActivity : AppCompatActivity() {
 
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
-                if (isFinishingSetup || url.isNullOrBlank()) return
-                handlePageFinished(view ?: return, url)
+                if (isFinishingSetup || url != view?.url || !DomainPolicy.isAllowedLyon1Url(url)) return
+                handlePageFinished(view ?: return, url ?: return)
             }
         }
 
@@ -330,7 +322,40 @@ class CasSetupActivity : AppCompatActivity() {
             }
         })
 
-        wv.loadUrl(TOMUSS_LOGIN_URL)
+        SecureVault.purgeWebViewSessionData {
+            if (!isFinishingSetup && !isDestroyed) wv.loadUrl(TOMUSS_LOGIN_URL)
+        }
+    }
+
+    private fun attachCasBridge(wv: WebView) {
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
+            WebViewCompat.addWebMessageListener(
+                wv, "LaDouappCasMessages", setOf("https://cas.univ-lyon1.fr")
+            ) { view, message, origin, isMainFrame, _ ->
+                if (isMainFrame && origin.toString() == "https://cas.univ-lyon1.fr" &&
+                    message.type == WebMessageCompat.TYPE_STRING && isCasLogin(view.url)
+                ) {
+                    message.data?.let(::acceptCasMessage)
+                }
+            }
+        } else {
+            wv.addJavascriptInterface(CasMailConsentBridge(), "LaDouappCasMail")
+        }
+        casBridgeAttached = true
+    }
+
+    private fun detachCasBridge(wv: WebView) {
+        if (!casBridgeAttached) return
+        casBridgeAttached = false
+        try {
+            if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
+                WebViewCompat.removeWebMessageListener(wv, "LaDouappCasMessages")
+            } else {
+                wv.removeJavascriptInterface("LaDouappCasMail")
+            }
+        } catch (_: RuntimeException) {
+            SafeLog.w("Unable to detach CAS WebView bridge")
+        }
     }
 
     private fun showLoadingOverlay(headline: String, detail: String) {
@@ -395,6 +420,7 @@ class CasSetupActivity : AppCompatActivity() {
     private fun attachMailConsentSubmitHook(wv: WebView) {
         val js = """
             (function() {
+              if (location.origin !== 'https://cas.univ-lyon1.fr' || location.pathname !== '/cas/login') return;
               if (window.__ladouappMailHooked) return;
               window.__ladouappMailHooked = true;
               function post(message) {
@@ -405,38 +431,20 @@ class CasSetupActivity : AppCompatActivity() {
                   window.LaDouappCasMail.submit(${JSONObject.quote(consentNonce)}, json);
                 }
               }
-              function sendCreds() {
-                try {
-                  var u = document.querySelector('input[name="username"], #username');
-                  var p = document.querySelector('input[name="password"], #password');
-                  if ($enableMailSetup && u && p && u.value && p.value) {
-                    post({ action: 'credentials', username: u.value, password: p.value });
-                  }
-                } catch(e) {}
-              }
-              document.addEventListener('submit', function() {
-                sendCreds();
+              document.addEventListener('submit', function(event) {
+                if (!event.isTrusted || !event.target.matches('form#fm1')) return;
+                if ($enableMailSetup) {
+                  try {
+                    var username = event.target.elements.namedItem('username');
+                    var password = event.target.elements.namedItem('password');
+                    if (username && password && username.value && password.value) {
+                      post({ action: 'credentials', username: username.value, password: password.value });
+                    }
+                  } catch(e) {}
+                }
                 try {
                   post({ action: 'submitted' });
                 } catch(e) {}
-              }, true);
-              document.addEventListener('change', sendCreds, true);
-              document.addEventListener('input', function(ev) {
-                var t = ev && ev.target;
-                if (t && (t.id === 'username' || t.id === 'password' || t.name === 'username' || t.name === 'password')) {
-                  sendCreds();
-                }
-              }, true);
-              document.addEventListener('keydown', function(ev) {
-                if (ev && (ev.key === 'Enter' || ev.keyCode === 13)) {
-                  sendCreds();
-                }
-              }, true);
-              document.addEventListener('click', function(ev) {
-                var t = ev && ev.target;
-                if (t && (t.type === 'submit' || t.name === 'submit' || t.name === 'submitBtn' || (t.closest && t.closest('[type="submit"]')))) {
-                  sendCreds();
-                }
               }, true);
             })();
         """.trimIndent()
@@ -472,6 +480,9 @@ class CasSetupActivity : AppCompatActivity() {
         val js = """
             (function() {
               try {
+                if (location.origin !== 'https://tomuss.univ-lyon1.fr') {
+                  return JSON.stringify({ ready: false });
+                }
                 var html = document.documentElement ? document.documentElement.outerHTML : '';
                 if (!html || html.indexOf('display_update') === -1) {
                   return JSON.stringify({ ready: false });
@@ -520,6 +531,7 @@ class CasSetupActivity : AppCompatActivity() {
             }
 
             stage = Stage.ADE_DISCOVERY
+            detachCasBridge(wv)
             val summaryTag = listOfNotNull(
                 detectedProfile.formation,
                 detectedProfile.groups.firstOrNull()
@@ -719,9 +731,8 @@ class CasSetupActivity : AppCompatActivity() {
         if (isFinishingSetup || directCasFallbackStarted) return
         directCasFallbackStarted = true
         cancelSilentTimeout()
-        val user = pendingMailUser
-        val pass = pendingMailPass
-        if (user.isNullOrBlank() || pass.isNullOrBlank()) {
+        val credentials = pendingMailCredentials
+        if (credentials == null) {
             recordAdeDiag("D", "no_creds")
             finalizeAndPurge()
             return
@@ -731,8 +742,8 @@ class CasSetupActivity : AppCompatActivity() {
         scope.launch {
             val outcome = withContext(Dispatchers.IO) {
                 AdeGwtExtractor.discoverWithDirectCasLogin(
-                    username = user,
-                    password = pass,
+                    username = credentials.username,
+                    password = credentials.password,
                     studentProfile = detectedProfile,
                     userAgent = webViewUserAgent
                 )
@@ -763,10 +774,8 @@ class CasSetupActivity : AppCompatActivity() {
         // Purge CAS cookies, cache, history & WebStorage immediately
         purgeWebViewCompletely()
 
-        val mailUser = pendingMailUser
-        val mailPass = pendingMailPass
-        pendingMailUser = null
-        pendingMailPass = null
+        val mailCredentials = pendingMailCredentials
+        pendingMailCredentials = null
 
         scope.launch {
             var adeEventsCount = 0
@@ -836,7 +845,8 @@ class CasSetupActivity : AppCompatActivity() {
                         }
                     }
 
-                    if (enableMailSetup && !mailUser.isNullOrBlank() && !mailPass.isNullOrBlank()) {
+                    if (enableMailSetup && mailCredentials != null) {
+                        ensureActive()
                         loadingDetail.post {
                             loadingDetail.text = "Connexion automatique à la messagerie Lyon 1…"
                         }
@@ -844,8 +854,9 @@ class CasSetupActivity : AppCompatActivity() {
                             context = this@CasSetupActivity,
                             rawHost = SecureVault.DEFAULT_MAIL_HOST,
                             port = SecureVault.DEFAULT_MAIL_PORT,
-                            username = mailUser,
-                            password = mailPass
+                            username = mailCredentials.username,
+                            password = mailCredentials.password,
+                            beforeSave = { ensureActive() }
                         )
                         mailConnected = mailOutcome.ok
                         if (!mailOutcome.ok) {
@@ -879,8 +890,8 @@ class CasSetupActivity : AppCompatActivity() {
         if (isFinishingSetup) return
         isFinishingSetup = true
         cancelSilentTimeout()
-        pendingMailUser = null
-        pendingMailPass = null
+        pendingMailCredentials = null
+        scope.cancel()
         purgeWebViewCompletely()
         val payload = JSONObject().apply {
             put("ok", false)
@@ -895,7 +906,7 @@ class CasSetupActivity : AppCompatActivity() {
         try {
             webView?.apply {
                 stopLoading()
-                removeJavascriptInterface("LaDouappCasMail")
+                detachCasBridge(this)
                 clearCache(true)
                 clearHistory()
                 clearFormData()
@@ -915,8 +926,8 @@ class CasSetupActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         cancelSilentTimeout()
-        pendingMailUser = null
-        pendingMailPass = null
+        pendingMailCredentials = null
+        scope.cancel()
         purgeWebViewCompletely()
         try {
             webView?.destroy()
