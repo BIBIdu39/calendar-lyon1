@@ -12,7 +12,6 @@ import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
-import android.webkit.JavascriptInterface
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebStorage
@@ -104,18 +103,6 @@ class CasSetupActivity : AppCompatActivity() {
     private var isFinishingSetup = false
     private var silentTimeoutRunnable: Runnable? = null
 
-    private val consentNonce = java.util.UUID.randomUUID().toString()
-
-    private inner class CasMailConsentBridge {
-        @JavascriptInterface
-        fun submit(nonce: String, raw: String) {
-            if (nonce != consentNonce) return
-            runOnUiThread {
-                if (isCasLogin(webView?.url)) acceptCasMessage(raw)
-            }
-        }
-    }
-
     private fun isCasLogin(url: String?): Boolean {
         if (!DomainPolicy.isAllowedLyon1Url(url)) return false
         val parsed = android.net.Uri.parse(url)
@@ -146,6 +133,10 @@ class CasSetupActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         WindowCompat.getInsetsController(window, window.decorView).isAppearanceLightStatusBars = true
         enableMailSetup = intent.getBooleanExtra(EXTRA_ENABLE_MAIL, true)
+        if (!WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
+            abortSetup("Mets à jour Android System WebView pour te connecter à Lyon 1.")
+            return
+        }
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -328,18 +319,14 @@ class CasSetupActivity : AppCompatActivity() {
     }
 
     private fun attachCasBridge(wv: WebView) {
-        if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
-            WebViewCompat.addWebMessageListener(
-                wv, "LaDouappCasMessages", setOf("https://cas.univ-lyon1.fr")
-            ) { view, message, origin, isMainFrame, _ ->
-                if (isMainFrame && origin.toString() == "https://cas.univ-lyon1.fr" &&
-                    message.type == WebMessageCompat.TYPE_STRING && isCasLogin(view.url)
-                ) {
-                    message.data?.let(::acceptCasMessage)
-                }
+        WebViewCompat.addWebMessageListener(
+            wv, "LaDouappCasMessages", setOf("https://cas.univ-lyon1.fr")
+        ) { view, message, origin, isMainFrame, _ ->
+            if (isMainFrame && origin.toString() == "https://cas.univ-lyon1.fr" &&
+                message.type == WebMessageCompat.TYPE_STRING && isCasLogin(view.url)
+            ) {
+                message.data?.let(::acceptCasMessage)
             }
-        } else {
-            wv.addJavascriptInterface(CasMailConsentBridge(), "LaDouappCasMail")
         }
         casBridgeAttached = true
     }
@@ -348,11 +335,7 @@ class CasSetupActivity : AppCompatActivity() {
         if (!casBridgeAttached) return
         casBridgeAttached = false
         try {
-            if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
-                WebViewCompat.removeWebMessageListener(wv, "LaDouappCasMessages")
-            } else {
-                wv.removeJavascriptInterface("LaDouappCasMail")
-            }
+            WebViewCompat.removeWebMessageListener(wv, "LaDouappCasMessages")
         } catch (_: RuntimeException) {
             SafeLog.w("Unable to detach CAS WebView bridge")
         }
@@ -424,11 +407,8 @@ class CasSetupActivity : AppCompatActivity() {
               if (window.__ladouappMailHooked) return;
               window.__ladouappMailHooked = true;
               function post(message) {
-                var json = JSON.stringify(message);
                 if (window.LaDouappCasMessages) {
-                  window.LaDouappCasMessages.postMessage(json);
-                } else if (window.LaDouappCasMail) {
-                  window.LaDouappCasMail.submit(${JSONObject.quote(consentNonce)}, json);
+                  window.LaDouappCasMessages.postMessage(JSON.stringify(message));
                 }
               }
               document.addEventListener('submit', function(event) {

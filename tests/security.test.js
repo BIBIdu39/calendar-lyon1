@@ -95,7 +95,7 @@ test('CAS cookie import confines entries to Lyon 1 and discards expired values',
     [{ domain: 'cas.univ-lyon1.fr', name: 'CAS', path: '/cas' }]);
 });
 
-test('server sessions encrypt credentials, use opaque cookies and revoke both sections', async (t) => {
+function mockSessionStorage(t) {
   const env = {
     DOUAPP_SESSION_REDIS_URL: 'https://redis.example.com',
     DOUAPP_SESSION_REDIS_TOKEN: randomBytes(16).toString('hex'),
@@ -119,6 +119,19 @@ test('server sessions encrypt credentials, use opaque cookies and revoke both se
     }
     return Response.json({ result: command === 'GETEX' ? storage.get(key) ?? null : 'OK' });
   });
+  return storage;
+}
+
+function requestWithSession(res) {
+  return {
+    headers: {
+      cookie: res.headers['Set-Cookie'].map((value) => value.split(';')[0]).join('; ')
+    }
+  };
+}
+
+test('server sessions encrypt credentials, use opaque cookies and revoke both sections', async (t) => {
+  const storage = mockSessionStorage(t);
   const created = response();
   const data = { username: 'student', password: 'a fake value used only in this test' };
   await webSession({ headers: {} }, created).write('mail', data);
@@ -126,10 +139,118 @@ test('server sessions encrypt credentials, use opaque cookies and revoke both se
   assert.match(browserCookies[0], /Secure; SameSite=Strict; HttpOnly/);
   assert.ok(!JSON.stringify([...storage]).includes(data.password));
   assert.ok(!JSON.stringify(browserCookies).includes(data.username));
-  const cookie = browserCookies.map((value) => value.split(';')[0]).join('; ');
-  const reused = webSession({ headers: { cookie } }, response());
+  const req = requestWithSession(created);
+  const reused = webSession(req, response());
   assert.deepEqual(await reused.read('mail'), data);
   await reused.logout();
-  await webSession({ headers: { cookie } }, response()).update('mail', data);
+  await webSession(req, response()).update('mail', data);
   assert.equal(storage.size, 0);
+});
+
+
+test('a sync finishing after logout cannot restore the first account or change the second account', async (t) => {
+  mockSessionStorage(t);
+  const firstResponse = response();
+  const first = webSession({ headers: {} }, firstResponse);
+  const firstGrades = { profile: 'first-fixture', cookies: [] };
+  const firstMail = { username: 'first-fixture', password: 'fake-first-password' };
+  await first.write('lyon1', firstGrades);
+  await first.write('mail', firstMail);
+  const firstRequest = requestWithSession(firstResponse);
+
+  const refresh = webSession(firstRequest, response());
+  const pendingGrades = await refresh.read('lyon1');
+  const pendingMail = await refresh.read('mail');
+  assert.deepEqual(pendingGrades, firstGrades);
+  assert.deepEqual(pendingMail, firstMail);
+
+  await webSession(firstRequest, response()).logout();
+
+  const secondResponse = response();
+  const second = webSession({ headers: {} }, secondResponse);
+  const secondGrades = { profile: 'second-fixture', cookies: [] };
+  const secondMail = { username: 'second-fixture', password: 'fake-second-password' };
+  await second.write('lyon1', secondGrades);
+  await second.write('mail', secondMail);
+
+  await refresh.update('lyon1', pendingGrades);
+  await refresh.update('mail', pendingMail);
+
+  const closed = webSession(firstRequest, response());
+  assert.equal(await closed.read('lyon1'), null);
+  assert.equal(await closed.read('mail'), null);
+  const active = webSession(requestWithSession(secondResponse), response());
+  assert.deepEqual(await active.read('lyon1'), secondGrades);
+  assert.deepEqual(await active.read('mail'), secondMail);
+});
+
+test('web discards delayed account data after logout or mailbox replacement', { timeout: 5000 }, async (t) => {
+  const { nativeBridge } = await import('../src/lib/native-bridge.ts');
+  const storage = new Map([
+    ['ladouapp_dev_setup', JSON.stringify({ hasAdeUrl: true })],
+    ['douapp_web_mail_cfg', JSON.stringify({ enabled: true, username: 'first', host: 'mail.test', port: 993 })]
+  ]);
+  t.mock.method(globalThis, 'fetch', async (_path, request) => {
+    const { action } = JSON.parse(request.body);
+    const pending = delayed.get(action);
+    if (pending) {
+      delayed.delete(action);
+      pending.started();
+      return new Response(JSON.stringify(await pending.result));
+    }
+    return new Response(JSON.stringify({ ok: true, messages: [{ uid: 2, subject: 'Active' }] }));
+  });
+  const originalStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  Object.defineProperty(globalThis, 'localStorage', {
+    configurable: true,
+    value: {
+      getItem: (key) => storage.get(key) ?? null,
+      setItem: (key, value) => storage.set(key, value),
+      removeItem: (key) => storage.delete(key)
+    }
+  });
+  t.after(() => {
+    if (originalStorage) Object.defineProperty(globalThis, 'localStorage', originalStorage);
+    else delete globalThis.localStorage;
+  });
+
+  const delayed = new Map();
+  function delay(action) {
+    const started = Promise.withResolvers();
+    const result = Promise.withResolvers();
+    delayed.set(action, { started: started.resolve, result: result.promise });
+    return { started: started.promise, respond: result.resolve };
+  }
+
+  const calendar = delay('fetch_feed');
+  const oldInbox = delay('older');
+  const syncing = nativeBridge.syncService('ade');
+  const loadingInbox = nativeBridge.fetchOlderMails(100);
+  await Promise.all([calendar.started, oldInbox.started]);
+  assert.equal((await nativeBridge.logoutAll()).ok, true);
+  await nativeBridge.configureMail('mail.test', 993, 'second', 'fake-password');
+  calendar.respond({ ok: true, content: 'BEGIN:VCALENDAR\nEND:VCALENDAR' });
+  oldInbox.respond({ ok: true, messages: [{ uid: 1, subject: 'Previous account' }] });
+  assert.deepEqual(await syncing, { ok: false });
+  assert.deepEqual(await loadingInbox, { ok: false });
+  assert.equal(storage.has('ladouapp_dev_ade_ics'), false);
+  assert.deepEqual(JSON.parse(storage.get('douapp_web_mails_json')), [{ uid: 2, subject: 'Active' }]);
+
+  const sent = delay('sent');
+  const loadingSent = nativeBridge.fetchSentMails();
+  await sent.started;
+  await nativeBridge.configureMail('mail.test', 993, 'third', 'fake-password');
+  sent.respond({ ok: true, messages: [{ uid: 3, subject: 'Previous mailbox' }] });
+  assert.deepEqual(await loadingSent, { ok: false });
+  assert.equal(storage.has('douapp_web_sent_mails_json'), false);
+  assert.equal((await nativeBridge.fetchSentMails()).ok, true);
+  assert.deepEqual(JSON.parse(storage.get('douapp_web_sent_mails_json')), [{ uid: 2, subject: 'Active' }]);
+
+  const older = delay('older');
+  const loadingBeforeDisconnect = nativeBridge.fetchOlderMails(100);
+  await older.started;
+  assert.equal((await nativeBridge.disconnectMail()).ok, true);
+  older.respond({ ok: true, messages: [{ uid: 4, subject: 'Disconnected mailbox' }] });
+  assert.deepEqual(await loadingBeforeDisconnect, { ok: false });
+  assert.equal(storage.has('douapp_web_mails_json'), false);
 });

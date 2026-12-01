@@ -14,6 +14,7 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.TextView
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
@@ -82,6 +83,15 @@ class MainActivity : AppCompatActivity() {
             requestPostNotificationsIfNeeded()
         }
 
+        if (!WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
+            setContentView(TextView(this).apply {
+                text = "Mets à jour Android System WebView pour ouvrir Douapp."
+                gravity = android.view.Gravity.CENTER
+                setPadding(32, 32, 32, 32)
+            })
+            return
+        }
+
         webView = WebView(this)
         setContentView(webView)
 
@@ -135,19 +145,14 @@ class MainActivity : AppCompatActivity() {
             .build()
 
         bridge = LaDouappBridge(this, webView)
-        if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
-            WebViewCompat.addWebMessageListener(
-                webView, "LaDouappMessages", setOf(DomainPolicy.LOCAL_ASSET_ORIGIN)
-            ) { _, message, origin, isMainFrame, _ ->
-                if (isMainFrame && origin.toString() == DomainPolicy.LOCAL_ASSET_ORIGIN &&
-                    message.type == WebMessageCompat.TYPE_STRING
-                ) {
-                    message.data?.let(bridge::onWebMessage)
-                }
+        WebViewCompat.addWebMessageListener(
+            webView, "LaDouappMessages", setOf(DomainPolicy.LOCAL_ASSET_ORIGIN)
+        ) { _, message, origin, isMainFrame, _ ->
+            if (isMainFrame && origin.toString() == DomainPolicy.LOCAL_ASSET_ORIGIN &&
+                message.type == WebMessageCompat.TYPE_STRING
+            ) {
+                message.data?.let(bridge::onWebMessage)
             }
-        } else {
-            // Older WebViews load only packaged content, with frames blocked by its CSP.
-            webView.addJavascriptInterface(bridge, "LaDouappNative")
         }
         webView.webChromeClient = WebChromeClient()
 
@@ -278,6 +283,6 @@ class MainActivity : AppCompatActivity() {
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
-        webView.saveState(outState)
+        if (this::webView.isInitialized) webView.saveState(outState)
     }
 }

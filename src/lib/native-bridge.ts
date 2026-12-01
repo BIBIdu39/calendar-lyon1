@@ -74,8 +74,7 @@ export interface GithubCheckNativeResult {
 }
 
 interface LaDouappAndroidInterface {
-  getBootstrapState(): string;
-  requestBootstrapState?(reqId: string): void;
+  requestBootstrapState(reqId: string): void;
   startCasSetup(reqId: string, enableMail: boolean): void;
   saveManualConfig(reqId: string, adeUrl: string, tomussRssUrl: string): void;
   syncAll(reqId: string, force: boolean): void;
@@ -103,7 +102,6 @@ interface LaDouappAndroidInterface {
 
 declare global {
   interface Window {
-    LaDouappNative?: LaDouappAndroidInterface;
     LaDouappMessages?: { postMessage(message: string): void };
     __ladouappResolve?: (reqId: string, payloadJson: string) => void;
     __ladouappUpdateProgress?: (percent: number) => void;
@@ -130,9 +128,6 @@ if (typeof window !== 'undefined') {
 
 function getNative(): LaDouappAndroidInterface | null {
   if (typeof window !== 'undefined' && window.LaDouappMessages) return webMessageBridge;
-  if (typeof window !== 'undefined' && window.LaDouappNative) {
-    return window.LaDouappNative;
-  }
   return null;
 }
 
@@ -185,6 +180,34 @@ const DEV_KEYS = {
   SENT_MAILS_JSON: 'douapp_web_sent_mails_json',
   SETUP: 'ladouapp_dev_setup'
 };
+
+const WEB_SESSION_REVISION = 'douapp_web_session_revision';
+const WEB_MAIL_REVISION = 'douapp_web_mail_revision';
+const webRevisions = new Map<string, string>();
+
+function readWebRevision(key: string): string {
+  return webRevisions.get(key) ?? localStorage.getItem(key) ?? '';
+}
+
+function advanceWebRevision(key: string): void {
+  const revision = Array.from(crypto.getRandomValues(new Uint32Array(4))).join('-');
+  if (safeLsSet(key, revision)) webRevisions.delete(key);
+  else webRevisions.set(key, revision);
+}
+
+function captureWebScope(mail = false): () => boolean {
+  if (typeof localStorage === 'undefined') return () => true;
+  const sessionRevision = readWebRevision(WEB_SESSION_REVISION);
+  const mailRevision = mail ? readWebRevision(WEB_MAIL_REVISION) : '';
+  return () => sessionRevision === readWebRevision(WEB_SESSION_REVISION)
+    && (!mail || mailRevision === readWebRevision(WEB_MAIL_REVISION));
+}
+
+function clearWebMailCache(): void {
+  for (const key of [DEV_KEYS.MAILS_JSON, DEV_KEYS.SENT_MAILS_JSON, 'douapp_mail_read_uids']) {
+    localStorage.removeItem(key);
+  }
+}
 
 interface WebSetupRecord {
   setupComplete?: boolean;
@@ -252,7 +275,7 @@ function readWebMailCfg(): WebMailConfig | null {
     const raw = localStorage.getItem(DEV_KEYS.MAIL_CFG);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as WebMailConfig;
-    return parsed?.enabled && parsed.username && parsed.password ? parsed : null;
+    return parsed?.enabled && parsed.username ? parsed : null;
   } catch {
     return null;
   }
@@ -292,6 +315,7 @@ function migrateLegacyWebSession(): Promise<void> {
   if (legacyMigration) return legacyMigration;
   legacyMigration = (async () => {
     if (typeof localStorage === 'undefined') return;
+    const isCurrent = captureWebScope(true);
     const snapshot = localStorage.getItem(DEV_KEYS.TOMUSS_HTML);
     if (snapshot) {
       const payload = snapshot.match(/display_update\([\s\S]*?,\s*["']Top["']/i);
@@ -308,6 +332,7 @@ function migrateLegacyWebSession(): Promise<void> {
       const result = await postJsonApiRaw('/api/lyon1', {
         action: 'import', ade: setup.adeUrl || '', tomuss: setup.tomussRssUrl || '', session: cookies
       });
+      if (!isCurrent()) return;
       if (result?.ok || result?.status === 400) {
         const { adeUrl, tomussRssUrl, ...metadata } = readWebSetup();
         const saved = safeLsSet(DEV_KEYS.SETUP, JSON.stringify({
@@ -323,6 +348,7 @@ function migrateLegacyWebSession(): Promise<void> {
       const result = await postJsonApiRaw('/api/mail', {
         action: 'import', host: mail.host, port: mail.port, username: mail.username, password: mail.password
       });
+      if (!isCurrent()) return;
       if (result?.ok || [400, 401].includes(result?.status)) {
         const { password, ...metadata } = mail;
         safeLsSet(DEV_KEYS.MAIL_CFG, JSON.stringify(metadata));
@@ -334,9 +360,10 @@ function migrateLegacyWebSession(): Promise<void> {
   return legacyMigration;
 }
 
-async function postJsonApi<T = any>(path: string, payload: Record<string, unknown>): Promise<T> {
+async function postJsonApi<T = any>(path: string, payload: Record<string, unknown>, isCurrent: () => boolean): Promise<T> {
   if (!['logout', 'disconnect'].includes(String(payload.action))) await migrateLegacyWebSession();
   else if (legacyMigration) await legacyMigration;
+  if (!isCurrent()) throw new Error('La session web a changé.');
   return postJsonApiRaw<T>(path, payload);
 }
 
@@ -383,15 +410,6 @@ export const nativeBridge = {
   },
 
   getBootstrapState(): NativeBootstrapState {
-    const native = typeof window !== 'undefined' ? window.LaDouappNative : undefined;
-    if (native) {
-      try {
-        return JSON.parse(native.getBootstrapState()) as NativeBootstrapState;
-      } catch {
-        // Fallback below
-      }
-    }
-
     const ls = typeof localStorage !== 'undefined' ? localStorage : null;
     const webSetup = readWebSetup();
     const mailCfg = readWebMailCfg();
@@ -437,10 +455,10 @@ export const nativeBridge = {
   },
 
   async loadBootstrapState(): Promise<NativeBootstrapState> {
-    if (typeof window !== 'undefined' && window.LaDouappMessages) {
-      return callNativeAsync<NativeBootstrapState>((native, id) => native.requestBootstrapState?.(id));
+    if (getNative()) {
+      return callNativeAsync<NativeBootstrapState>((native, id) => native.requestBootstrapState(id));
     }
-    if (!getNative()) void migrateLegacyWebSession();
+    void migrateLegacyWebSession();
     return this.getBootstrapState();
   },
 
@@ -464,11 +482,13 @@ export const nativeBridge = {
       return { ok: false, error: 'Identifiant et mot de passe Lyon 1 requis.' };
     }
     try {
+      const isCurrent = captureWebScope();
       const loginRes = await postJsonApi<any>('/api/lyon1', {
         action: 'login',
         username: cleanUser,
         password
-      });
+      }, isCurrent);
+      if (!isCurrent()) return { ok: false };
       if (!loginRes?.ok) {
         return {
           ok: false,
@@ -476,6 +496,11 @@ export const nativeBridge = {
         };
       }
 
+      advanceWebRevision(WEB_SESSION_REVISION);
+      const isLoginCurrent = captureWebScope();
+      for (const key of [DEV_KEYS.ADE_ICS, DEV_KEYS.TOMUSS_HTML, DEV_KEYS.TOMUSS_RSS]) {
+        localStorage.removeItem(key);
+      }
       const now = Date.now();
       if (loginRes.icsContent) safeLsSet(DEV_KEYS.ADE_ICS, loginRes.icsContent);
       if (loginRes.tomussHtml) safeLsSet(DEV_KEYS.TOMUSS_HTML, loginRes.tomussHtml);
@@ -507,6 +532,7 @@ export const nativeBridge = {
           cleanUser,
           password
         );
+        if (!isLoginCurrent()) return { ok: false };
         mailConnected = mailRes.ok;
         if (!mailRes.ok) mailError = mailRes.error;
       }
@@ -543,10 +569,13 @@ export const nativeBridge = {
       );
     }
     const now = Date.now();
+    const isCurrent = captureWebScope();
     const result = await postJsonApi('/api/lyon1', {
       action: 'configure', ade: adeUrl.trim(), tomuss: tomussRssUrl.trim()
-    }).catch(() => ({ ok: false, error: 'Impossible de joindre Lyon 1.' }));
+    }, isCurrent).catch(() => ({ ok: false, error: 'Impossible de joindre Lyon 1.' }));
+    if (!isCurrent()) return { ok: false };
     if (!result?.ok) return { ok: false, error: result?.error, bootstrap: this.getBootstrapState() };
+    advanceWebRevision(WEB_SESSION_REVISION);
     const ade = result.adeResult;
     const tomuss = result.tomussResult;
     const adeOk = Boolean(ade?.ok && ade.content?.toUpperCase().includes('BEGIN:VCALENDAR'));
@@ -575,11 +604,13 @@ export const nativeBridge = {
     if (getNative()) {
       return callNativeAsync<NativeActionResult>((n, id) => n.syncAll(id, force));
     }
+    const isCurrent = captureWebScope();
     await Promise.allSettled([
       this.syncService('ade'),
       this.syncService('tomuss'),
       this.syncService('mail')
     ]);
+    if (!isCurrent()) return { ok: false };
     return { ok: true, bootstrap: this.getBootstrapState() };
   },
 
@@ -593,10 +624,12 @@ export const nativeBridge = {
     if (service === 'ade') {
       if (!setup.hasAdeUrl && !setup.adeUrl) return { ok: true, bootstrap: this.getBootstrapState() };
       try {
+        const isCurrent = captureWebScope();
         const res = await postJsonApi<any>('/api/lyon1', {
           action: 'fetch_feed',
           service: 'ade'
-        });
+        }, isCurrent);
+        if (!isCurrent()) return { ok: false };
         if (res?.ok && res.content && res.content.toUpperCase().includes('BEGIN:VCALENDAR')) {
           safeLsSet(DEV_KEYS.ADE_ICS, res.content);
           writeWebSetup({ lastSyncAdeMs: Date.now(), lastAdeDiagnostic: '' });
@@ -616,10 +649,12 @@ export const nativeBridge = {
     if (service === 'tomuss') {
       if (!setup.hasTomussRssUrl && !setup.tomussRssUrl) return { ok: true, bootstrap: this.getBootstrapState() };
       try {
+        const isCurrent = captureWebScope();
         const res = await postJsonApi<any>('/api/lyon1', {
           action: 'fetch_feed',
           service: 'tomuss'
-        });
+        }, isCurrent);
+        if (!isCurrent()) return { ok: false };
         if (res?.ok && res.content) {
           safeLsSet(DEV_KEYS.TOMUSS_RSS, res.content);
           writeWebSetup({ lastSyncTomussMs: Date.now() });
@@ -640,9 +675,11 @@ export const nativeBridge = {
     const cfg = readWebMailCfg();
     if (!cfg) return { ok: true, bootstrap: this.getBootstrapState() };
     try {
+      const isCurrent = captureWebScope(true);
       const res = await postJsonApi<any>('/api/mail', {
         action: 'sync',
-      });
+      }, isCurrent);
+      if (!isCurrent()) return { ok: false };
       if (!res?.ok) {
         return { ok: false, error: res?.error, bootstrap: this.getBootstrapState() };
       }
@@ -655,7 +692,10 @@ export const nativeBridge = {
         const { password, ...metadata } = currentMail;
         safeLsSet(DEV_KEYS.MAIL_CFG, JSON.stringify({ ...metadata, uidValidity: newValidity }));
       }
-      if (changedMailbox) ls?.removeItem('douapp_mail_read_uids');
+      if (changedMailbox) {
+        advanceWebRevision(WEB_MAIL_REVISION);
+        clearWebMailCache();
+      }
       // Merge with existing older cached messages so we never wipe loaded history
       let existing: any[] = [];
       try {
@@ -705,15 +745,22 @@ export const nativeBridge = {
       );
     }
     try {
+      const isCurrent = captureWebScope(true);
       const res = await postJsonApi<any>('/api/mail', {
         action: 'connect',
         host,
         port,
         username,
         password
-      });
+      }, isCurrent);
+      if (!isCurrent()) return { ok: false };
       if (!res?.ok) {
         return { ok: false, error: res?.error || 'Connexion IMAP refusée.' };
+      }
+      const previous = readWebMailCfg();
+      advanceWebRevision(WEB_MAIL_REVISION);
+      if (previous?.username !== username || previous.host !== host || previous.port !== port) {
+        clearWebMailCache();
       }
       const fromAddress = username.includes('@') ? username : `${username}@etu.univ-lyon1.fr`;
       safeLsSet(
@@ -732,12 +779,14 @@ export const nativeBridge = {
     if (getNative()) {
       return callNativeAsync<NativeActionResult>((n, id) => n.disconnectMail(id));
     }
-    const response = await postJsonApi('/api/mail', { action: 'disconnect' }).catch(() => null);
+    const isCurrent = captureWebScope(true);
+    const response = await postJsonApi('/api/mail', { action: 'disconnect' }, isCurrent).catch(() => null);
+    if (!isCurrent()) return { ok: false };
     if (!response?.ok) return { ok: false, error: response?.error || 'Déconnexion indisponible.' };
     if (typeof localStorage !== 'undefined') {
+      advanceWebRevision(WEB_MAIL_REVISION);
       localStorage.removeItem(DEV_KEYS.MAIL_CFG);
-      localStorage.removeItem(DEV_KEYS.MAILS_JSON);
-      localStorage.removeItem(DEV_KEYS.SENT_MAILS_JSON);
+      clearWebMailCache();
     }
     return { ok: true, bootstrap: this.getBootstrapState() };
   },
@@ -758,13 +807,15 @@ export const nativeBridge = {
       return { ok: false, error: 'Messagerie non configurée.' };
     }
     try {
+      const isCurrent = captureWebScope(true);
       const res = await postJsonApi<any>('/api/mail', {
         action: 'send',
         to,
         subject,
         body,
         fromAddress: fromAddress || cfg.fromAddress
-      });
+      }, isCurrent);
+      if (!isCurrent()) return { ok: false };
       if (!res?.ok) {
         return { ok: false, error: res?.error || "Impossible d'envoyer le message." };
       }
@@ -801,9 +852,11 @@ export const nativeBridge = {
     const cfg = readWebMailCfg();
     if (!cfg) return { ok: true, sentMailsJson: '[]' };
     try {
+      const isCurrent = captureWebScope(true);
       const res = await postJsonApi<any>('/api/mail', {
         action: 'sent',
-      });
+      }, isCurrent);
+      if (!isCurrent()) return { ok: false };
       if (!res?.ok) {
         return {
           ok: false,
@@ -829,10 +882,12 @@ export const nativeBridge = {
     const cfg = readWebMailCfg();
     if (!cfg) return { ok: true, mailsJson: '[]', hasMore: false };
     try {
+      const isCurrent = captureWebScope(true);
       const res = await postJsonApi<any>('/api/mail', {
         action: 'older',
         oldestUid
-      });
+      }, isCurrent);
+      if (!isCurrent()) return { ok: false };
       if (!res?.ok) {
         return { ok: false, hasMore: true, error: res?.error };
       }
@@ -886,7 +941,7 @@ export const nativeBridge = {
       postJsonApi('/api/mail', {
         action: 'mark_read',
         uids
-      }).catch(() => {});
+      }, captureWebScope(true)).catch(() => {});
     }
   },
 
@@ -902,12 +957,14 @@ export const nativeBridge = {
     }
     try {
       const setup = readWebSetup();
+      const isCurrent = captureWebScope(true);
       const res = await postJsonApi<any>('/api/lyon1', {
         action: 'teacher_schedule',
         teacherName,
         projectId: setup.projectId || '1',
         resourceId: explicitResourceId || null
-      });
+      }, isCurrent);
+      if (!isCurrent()) return { ok: false };
       return {
         ok: Boolean(res?.ok && res?.icsContent),
         source: res?.source === 'ade' ? 'ade' : 'local',
@@ -981,9 +1038,10 @@ export const nativeBridge = {
     if (getNative()) {
       return callNativeAsync<NativeActionResult>((n, id) => n.logoutAll(id));
     }
-    const response = await postJsonApi('/api/lyon1', { action: 'logout' }).catch(() => null);
+    const response = await postJsonApi('/api/lyon1', { action: 'logout' }, () => true).catch(() => null);
     if (!response?.ok) return { ok: false, error: response?.error || 'Déconnexion indisponible.' };
     if (typeof localStorage !== 'undefined') {
+      advanceWebRevision(WEB_SESSION_REVISION);
       Object.values(DEV_KEYS).forEach((k) => localStorage.removeItem(k));
       localStorage.removeItem('douapp_mail_read_uids');
     }

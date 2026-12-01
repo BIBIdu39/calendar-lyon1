@@ -17,7 +17,3 @@
 -dontwarn com.google.errorprone.annotations.**
 -dontwarn javax.security.auth.callback.NameCallback
 -dontwarn javax.security.sasl.**
-
--keepclassmembers class * {
-    @android.webkit.JavascriptInterface <methods>;
-}

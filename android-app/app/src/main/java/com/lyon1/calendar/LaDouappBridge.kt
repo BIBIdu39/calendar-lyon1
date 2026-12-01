@@ -9,7 +9,6 @@ import android.os.Vibrator
 import android.os.VibratorManager
 import android.provider.Settings
 import android.view.HapticFeedbackConstants
-import android.webkit.JavascriptInterface
 import android.webkit.WebView
 import androidx.core.content.FileProvider
 import com.lyon1.calendar.mail.ImapMailClient
@@ -39,7 +38,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 
 /**
- * Typed bridge exposed as window.LaDouappNative to the local embedded SvelteKit UI.
+ * Dispatches Android messages from the local embedded SvelteKit UI.
  * All secrets (ADE URL token, Tomuss RSS token, Mail password) stay inside native SecureVault.
  */
 class LaDouappBridge(
@@ -51,7 +50,6 @@ class LaDouappBridge(
     private val cache = LocalCacheStore(activity)
     private val mailDisconnectGeneration = AtomicLong()
 
-    @JavascriptInterface
     fun getBootstrapState(): String = buildBootstrapJson(targetService = null).toString()
 
     fun onWebMessage(raw: String) {
@@ -169,7 +167,6 @@ class LaDouappBridge(
         }
     }
 
-    @JavascriptInterface
     fun startCasSetup(reqId: String, enableMail: Boolean) {
         activity.runOnUiThread {
             activity.launchCasSetup(enableMail) { resultJson ->
@@ -178,7 +175,6 @@ class LaDouappBridge(
         }
     }
 
-    @JavascriptInterface
     fun saveManualConfig(reqId: String, rawAdeUrl: String, rawTomussRssUrl: String) {
         scope.launch {
             val adeUrl = DomainPolicy.normalizeCalendarUrl(rawAdeUrl)
@@ -235,7 +231,6 @@ class LaDouappBridge(
         }
     }
 
-    @JavascriptInterface
     fun syncAll(reqId: String, force: Boolean) {
         scope.launch {
             val summary = SyncEngine.syncAll(activity, isManual = force)
@@ -247,7 +242,6 @@ class LaDouappBridge(
         }
     }
 
-    @JavascriptInterface
     fun syncService(reqId: String, service: String) {
         scope.launch {
             val safeService = when (service) {
@@ -263,7 +257,6 @@ class LaDouappBridge(
         }
     }
 
-    @JavascriptInterface
     fun selectAdeCandidate(reqId: String, resourceId: String, projectId: String, groupName: String) {
         scope.launch {
             val cleanRes = resourceId.trim()
@@ -315,7 +308,6 @@ class LaDouappBridge(
         }
     }
 
-    @JavascriptInterface
     fun configureMail(reqId: String, host: String, port: Int, username: String, password: String) {
         val generation = mailDisconnectGeneration.get()
         scope.launch {
@@ -338,7 +330,6 @@ class LaDouappBridge(
         }
     }
 
-    @JavascriptInterface
     fun disconnectMail(reqId: String) {
         mailDisconnectGeneration.incrementAndGet()
         scope.launch {
@@ -358,7 +349,6 @@ class LaDouappBridge(
         }
     }
 
-    @JavascriptInterface
     fun sendMail(reqId: String, to: String, subject: String, body: String, fromAddress: String) {
         scope.launch {
             val outcome = SyncEngine.exclusive {
@@ -380,7 +370,6 @@ class LaDouappBridge(
         }
     }
 
-    @JavascriptInterface
     fun fetchSentMails(reqId: String) {
         scope.launch {
             val outcome = SyncEngine.exclusive { ImapMailClient.fetchSentFolder(activity) }
@@ -393,7 +382,6 @@ class LaDouappBridge(
         }
     }
 
-    @JavascriptInterface
     fun fetchOlderMails(reqId: String, oldestUid: Long) {
         scope.launch {
             val outcome = SyncEngine.exclusive { ImapMailClient.fetchOlderInboxMessages(activity, oldestUid) }
@@ -407,7 +395,6 @@ class LaDouappBridge(
         }
     }
 
-    @JavascriptInterface
     fun markMailsAsRead(uidsJson: String) {
         scope.launch {
             val uids = mutableListOf<Long>()
@@ -425,7 +412,6 @@ class LaDouappBridge(
         }
     }
 
-    @JavascriptInterface
     fun fetchTeacherSchedule(reqId: String, teacherName: String, explicitResourceId: String) {
         scope.launch {
             val outcome = AdeGwtExtractor.discoverTeacherSchedule(
@@ -446,7 +432,6 @@ class LaDouappBridge(
         }
     }
 
-    @JavascriptInterface
     fun triggerHaptic(kind: String) {
         activity.runOnUiThread {
             try {
@@ -500,14 +485,12 @@ class LaDouappBridge(
         }
     }
 
-    @JavascriptInterface
     fun updateSyncSettings(intervalMinutes: Int, quietHoursEnabled: Boolean) {
         vault.syncIntervalMinutes = intervalMinutes.coerceIn(15, 120)
         vault.quietHoursEnabled = quietHoursEnabled
         LaDouappSyncWorker.schedule(activity, forceUpdate = true)
     }
 
-    @JavascriptInterface
     fun sendTestNotification(reqId: String) {
         scope.launch {
             if (!NotificationHelper.hasNotificationPermission(activity)) {
@@ -534,7 +517,6 @@ class LaDouappBridge(
         }
     }
 
-    @JavascriptInterface
     fun logoutAll(reqId: String) {
         mailDisconnectGeneration.incrementAndGet()
         scope.launch {
@@ -557,17 +539,14 @@ class LaDouappBridge(
         }
     }
 
-    @JavascriptInterface
     fun saveUiPrefs(json: String) {
         scope.launch { cache.writeUiPrefsJson(json) }
     }
 
-    @JavascriptInterface
     fun saveNotesState(json: String) {
         scope.launch { cache.writeNotesStateJson(json) }
     }
 
-    @JavascriptInterface
     fun saveLocalAdeIcs(rawIcs: String) {
         if (!SyncEngine.isCalendar(rawIcs)) return
         scope.launch {
@@ -581,14 +560,12 @@ class LaDouappBridge(
         }
     }
 
-    @JavascriptInterface
     fun requestNotificationPermission() {
         activity.runOnUiThread {
             activity.requestPostNotificationsIfNeeded(userInitiated = true)
         }
     }
 
-    @JavascriptInterface
     fun checkGithubUpdate(reqId: String, force: Boolean) {
         scope.launch {
             val now = System.currentTimeMillis()
@@ -722,7 +699,6 @@ class LaDouappBridge(
         }
     }
 
-    @JavascriptInterface
     fun openExternalReleaseUrl(url: String) {
         if (!DomainPolicy.isAllowedGithubReleaseDownloadUrl(url)) {
             SafeLog.w("Blocked external URL outside GitHub releases")
@@ -739,7 +715,6 @@ class LaDouappBridge(
     @Volatile
     private var lastDownloadedApkUrl: String? = null
 
-    @JavascriptInterface
     fun downloadAndInstallApk(reqId: String, apkUrl: String) {
         scope.launch {
             if (!DomainPolicy.isAllowedGithubReleaseDownloadUrl(apkUrl)) {
