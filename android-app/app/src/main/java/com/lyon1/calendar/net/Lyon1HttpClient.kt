@@ -69,10 +69,15 @@ object Lyon1HttpClient {
             }.getOrDefault(0L).coerceAtMost(now + 86_400_000L)
     }
 
-    private fun ResponseBody.readBounded(): String {
+    internal const val MAX_RESPONSE_BYTES = 12L * 1024L * 1024L
+
+    internal class ResponseTooLargeException : java.io.IOException("Réponse trop volumineuse")
+
+    internal fun ResponseBody.readBounded(limitBytes: Long = MAX_RESPONSE_BYTES): String {
+        val declared = contentLength()
+        if (declared > limitBytes) throw ResponseTooLargeException()
         val source = source()
-        val limit = 12L * 1024L * 1024L
-        if (source.request(limit + 1)) throw java.io.IOException("Réponse trop volumineuse")
+        if (source.request(limitBytes + 1)) throw ResponseTooLargeException()
         return source.readString(contentType()?.charset(Charsets.UTF_8) ?: Charsets.UTF_8)
     }
 
@@ -151,6 +156,9 @@ object Lyon1HttpClient {
                 }
             }
             FetchResult.NetworkError("Trop de redirections.")
+        } catch (_: ResponseTooLargeException) {
+            SafeLog.w("HTTP response exceeded max allowed size")
+            FetchResult.NetworkError("La réponse du serveur est anormalement volumineuse.")
         } catch (e: Exception) {
             SafeLog.w("HTTP request failed: ${e.javaClass.simpleName}")
             FetchResult.NetworkError("Impossible de joindre le serveur.")

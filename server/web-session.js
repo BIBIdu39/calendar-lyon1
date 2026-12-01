@@ -1,4 +1,5 @@
 import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes } from 'node:crypto';
+import { isIP } from 'node:net';
 import { cookies, RequestError } from './api-request.js';
 
 const sessionName = '__Host-douapp';
@@ -52,9 +53,18 @@ function keyFor(id, name) {
   return `douapp:session:{${createHash('sha256').update(id).digest('hex')}}:${name}`;
 }
 
+export function clientIp(req) {
+  const onVercel = Boolean(process.env.VERCEL || process.env.VERCEL_ENV || req.headers?.['x-vercel-id']);
+  const forwarded = onVercel ? String(req.headers?.['x-vercel-forwarded-for'] || '') : '';
+  const candidate = forwarded.split(',')[0].trim().replace(/^::ffff:/i, '');
+  if (candidate && isIP(candidate)) return candidate;
+  const socketIp = String(req.socket?.remoteAddress || '').trim().replace(/^::ffff:/i, '');
+  return socketIp && isIP(socketIp) ? socketIp : 'unknown';
+}
+
 export async function chargeRate(req, action, account, limit) {
   const config = configuration();
-  const ip = req.headers?.['x-vercel-forwarded-for'] || req.socket?.remoteAddress || 'unknown';
+  const ip = clientIp(req);
   const key = (identity) => 'douapp:rate:{rate}:' + createHmac('sha256', config.key)
     .update(`${action}:${identity}`).digest('hex');
   const script = [

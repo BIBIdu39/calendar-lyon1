@@ -1,10 +1,14 @@
 package com.lyon1.calendar.sync
 
 import com.lyon1.calendar.net.AdeGwtExtractor
+import com.lyon1.calendar.net.Lyon1HttpClient
 import com.lyon1.calendar.security.DomainPolicy
 import java.net.InetAddress
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -46,5 +50,20 @@ class FeedCompatibilityTest {
         assertFalse(DomainPolicy.isSafeResolvedAddress(InetAddress.getByName("192.168.1.2")))
         assertFalse(DomainPolicy.isSafeResolvedAddress(InetAddress.getByName("fd00::1")))
         assertTrue(DomainPolicy.isSafeResolvedAddress(InetAddress.getByName("1.1.1.1")))
+    }
+
+    @Test
+    fun oversizedHttpResponseTriggersManagedBoundException() {
+        val textPlain = "text/plain; charset=utf-8".toMediaType()
+        val okBody = "BEGIN:VCALENDAR\r\nEND:VCALENDAR".toResponseBody(textPlain)
+        assertEquals(
+            "BEGIN:VCALENDAR\r\nEND:VCALENDAR",
+            with(Lyon1HttpClient) { okBody.readBounded(1024L) }
+        )
+
+        val oversizedBody = ByteArray(2048) { 'A'.code.toByte() }.toResponseBody(textPlain)
+        assertThrows(Lyon1HttpClient.ResponseTooLargeException::class.java) {
+            with(Lyon1HttpClient) { oversizedBody.readBounded(1024L) }
+        }
     }
 }

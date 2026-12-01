@@ -6,7 +6,7 @@ import mail from '../api/mail.js';
 import proxy from '../api/proxy.js';
 import { buildAdeIcsUrl, extractCompactTomussHtml, sanitizeLyon1Cookies } from '../server/lyon1-core.js';
 import { calendarUrl, isCalendar, isPublicAddress, isRss } from '../server/outbound.js';
-import { webSession } from '../server/web-session.js';
+import { clientIp, webSession } from '../server/web-session.js';
 
 function response() {
   return {
@@ -253,4 +253,74 @@ test('web discards delayed account data after logout or mailbox replacement', { 
   older.respond({ ok: true, messages: [{ uid: 4, subject: 'Disconnected mailbox' }] });
   assert.deepEqual(await loadingBeforeDisconnect, { ok: false });
   assert.equal(storage.has('douapp_web_mails_json'), false);
+});
+
+test('clientIp ignores spoofed x-vercel-forwarded-for outside Vercel runtime', (t) => {
+  const prevVercel = process.env.VERCEL;
+  const prevVercelEnv = process.env.VERCEL_ENV;
+  delete process.env.VERCEL;
+  delete process.env.VERCEL_ENV;
+  t.after(() => {
+    if (prevVercel !== undefined) process.env.VERCEL = prevVercel;
+    else delete process.env.VERCEL;
+    if (prevVercelEnv !== undefined) process.env.VERCEL_ENV = prevVercelEnv;
+    else delete process.env.VERCEL_ENV;
+  });
+
+  const spoofedReq = {
+    headers: { 'x-vercel-forwarded-for': '203.0.113.50' },
+    socket: { remoteAddress: '::ffff:198.51.100.10' }
+  };
+  assert.equal(clientIp(spoofedReq), '198.51.100.10');
+
+  process.env.VERCEL = '1';
+  assert.equal(clientIp({
+    headers: { 'x-vercel-forwarded-for': '203.0.113.50, 198.51.100.1' },
+    socket: { remoteAddress: '10.0.0.2' }
+  }), '203.0.113.50');
+});
+
+test('lyon1 import and fetch_ics enforce rate limits before outbound or session writes', async (t) => {
+  const env = {
+    DOUAPP_SESSION_REDIS_URL: 'https://redis.example.com',
+    DOUAPP_SESSION_REDIS_TOKEN: randomBytes(16).toString('hex'),
+    DOUAPP_SESSION_KEY: randomBytes(32).toString('base64')
+  };
+  for (const [name, value] of Object.entries(env)) {
+    const previous = process.env[name];
+    process.env[name] = value;
+    t.after(() => {
+      if (previous === undefined) delete process.env[name];
+      else process.env[name] = previous;
+    });
+  }
+
+  let evalCalls = 0;
+  t.mock.method(globalThis, 'fetch', async (_url, options) => {
+    const [command] = JSON.parse(options.body);
+    if (command === 'EVAL') {
+      evalCalls += 1;
+      return Response.json({ result: 999 });
+    }
+    return Response.json({ result: null });
+  });
+
+  const importRes = response();
+  await lyon1({
+    method: 'POST',
+    headers: sameOrigin,
+    socket: { remoteAddress: '198.51.100.25' },
+    body: { action: 'import', ade: '', tomuss: '', session: [] }
+  }, importRes);
+  assert.equal(importRes.code, 429);
+
+  const icsRes = response();
+  await lyon1({
+    method: 'POST',
+    headers: sameOrigin,
+    socket: { remoteAddress: '198.51.100.25' },
+    body: { action: 'fetch_ics', url: 'https://edt.univ-lyon1.fr/jsp/custom/modules/plannings/anonymous_cal.jsp' }
+  }, icsRes);
+  assert.equal(icsRes.code, 429);
+  assert.equal(evalCalls, 2);
 });

@@ -49,6 +49,7 @@ export default async function handler(req, res) {
     const jar = stored?.cookies || [];
     if (body.action === 'import') {
       if (!stored) {
+        await chargeRate(req, 'lyon1-import', null, 12);
         await session.write('lyon1', {
           ade: feedUrl(body.ade), tomuss: feedUrl(body.tomuss),
           cookies: sanitizeLyon1Cookies(body.session)
@@ -89,7 +90,9 @@ export default async function handler(req, res) {
     }
 
     if (body.action === 'fetch_ics') {
-      const result = await fetchAuthenticatedIcs(boundedText(body.url, 4096), jar);
+      const url = boundedText(body.url, 4096);
+      await chargeRate(req, 'lyon1-ics', null, 60);
+      const result = await fetchAuthenticatedIcs(url, jar);
       return res.status(result.ok ? 200 : 502).json(result);
     }
 

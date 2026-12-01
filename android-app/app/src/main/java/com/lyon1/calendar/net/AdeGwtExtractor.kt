@@ -3811,8 +3811,11 @@ object AdeGwtExtractor {
                 if (!DomainPolicy.isAllowedLyon1Host(resp.request.url.host)) return null
                 val parsedCookies = Cookie.parseAll(resp.request.url, resp.headers)
                 if (parsedCookies.isNotEmpty()) jar.saveFromResponse(resp.request.url, parsedCookies)
-                resp.body?.string()
+                with(Lyon1HttpClient) { resp.body?.readBounded() }
             }
+        } catch (_: Lyon1HttpClient.ResponseTooLargeException) {
+            SafeLog.w("ADE GWT RPC response exceeded max allowed size")
+            null
         } catch (_: Exception) {
             null
         }
@@ -3875,13 +3878,16 @@ object AdeGwtExtractor {
                             }
                         }
                     } else {
-                        val respBody = resp.body?.string() ?: ""
+                        val respBody = with(Lyon1HttpClient) { resp.body?.readBounded() } ?: ""
                         terminalResult = RedirectPageResult(currentUrl, respBody, hops)
                     }
                 }
                 if (terminalResult != null) return terminalResult
                 if (nextUrl == null) return null
                 currentUrl = nextUrl!!
+            } catch (_: Lyon1HttpClient.ResponseTooLargeException) {
+                SafeLog.w("ADE HTTP response exceeded max allowed size")
+                return null
             } catch (_: Exception) {
                 return null
             }
