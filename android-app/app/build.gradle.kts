@@ -9,7 +9,7 @@ android {
 
     defaultConfig {
         applicationId = "com.lyon1.calendar"
-        minSdk = 24
+        minSdk = 34
         targetSdk = 34
         versionCode = (System.getenv("APP_VERSION_CODE")?.toIntOrNull() ?: 220)
         versionName = (System.getenv("APP_VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "2.2.0")
@@ -88,7 +88,7 @@ dependencies {
     implementation("com.google.crypto.tink:tink-android:1.17.0")
     implementation("androidx.work:work-runtime-ktx:2.9.1")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
-    implementation("org.eclipse.angus:angus-mail:2.0.3")
+    implementation(project(":mail-provider"))
     implementation("jakarta.mail:jakarta.mail-api:2.1.3")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
     testImplementation("junit:junit:4.13.2")
@@ -98,6 +98,7 @@ tasks.register("listAuditDependencies") {
     doLast {
         val audited = listOf(
             configurations.getByName("releaseRuntimeClasspath"),
+            project(":mail-provider").configurations.getByName("upstreamBinary"),
             rootProject.buildscript.configurations.getByName("classpath")
         )
         val coordinates = audited.flatMap { configuration ->

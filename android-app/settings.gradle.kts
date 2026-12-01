@@ -13,4 +13,4 @@ dependencyResolutionManagement {
     }
 }
 rootProject.name = "LaDouapp"
-include(":app")
+include(":app", ":mail-provider")
