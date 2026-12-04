@@ -390,7 +390,7 @@ test('mail HTML stripping removes Outlook XML comments and decodes French UTF-8 
   assert.equal(text, 'Bonjour à tous,\nL’examen d’été est reporté.');
   assert.equal(decodeQuotedPrintable('R=C3=A9sultats d=E2=80=99examen'), 'Résultats d’examen');
 
-  const sigHtml = '<div><p>Salut,</p></div>\r\n\r\n\r\n<div><p>À demain.</p></div><table><tr><td><img src="cid:logo.png"></td><td>Jean Dupont</td><td>IUT Lyon 1</td></tr></table>';
+  const sigHtml = '<div><p>Salut,</p></div>\r\n\r\n\r\n<div><p>À demain.</p></div><table><tr><td><img src="cid:logo.png"></td><td><span>Jean\nDupont</span></td><td>IUT\r\nLyon 1</td></tr></table>';
   const sigText = stripHtml(sigHtml);
   assert.equal(sigText.includes('\n\n\n'), false);
   assert.equal(sigText, 'Salut,\nÀ demain.\nJean Dupont · IUT Lyon 1');

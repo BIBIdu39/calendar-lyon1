@@ -56,8 +56,6 @@ export function normalizePlainText(raw) {
 
 export function stripHtml(html) {
   const withoutBlocks = String(html || '')
-    .replace(/\r\n/g, '\n')
-    .replace(/\r/g, '\n')
     .replace(/<!--\[if\b[\s\S]*?<!\[endif\]-->/gi, ' ')
     .replace(/<!--[\s\S]*?-->/g, ' ')
     .replace(/<head\b[^>]*>[\s\S]*?<\/head>/gi, ' ')
@@ -66,13 +64,14 @@ export function stripHtml(html) {
     .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, ' ')
     .replace(/<title\b[^>]*>[\s\S]*?<\/title>/gi, ' ')
     .replace(/<noscript\b[^>]*>[\s\S]*?<\/noscript>/gi, ' ')
-    .replace(/>\s*\n\s*</g, '><')
+    // In HTML, raw source newlines are whitespace, NOT visual line breaks
+    .replace(/[\r\n]+/g, ' ')
     .replace(/<img\b[^>]*>/gi, '')
     .replace(/<br\s*\/?>/gi, '\n')
     .replace(/<\/(?:td|th)>\s*<(?:td|th)\b[^>]*>/gi, ' · ')
     .replace(/(?:<\/(?:p|div|li|tr|h[1-6]|blockquote|section|article|table)>)+/gi, '\n')
     .replace(/<li\b[^>]*>/gi, '\n• ')
-    .replace(/<[^>]+>/g, ' ');
+    .replace(/<[^>]+>/g, '');
 
   return normalizePlainText(decodeHtmlEntities(withoutBlocks));
 }

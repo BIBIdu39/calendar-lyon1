@@ -57,6 +57,8 @@ data class MailSummary(
  */
 object ImapMailClient {
 
+    private const val MAIL_FORMAT_VERSION = 2
+
     private fun isImapEndpoint(host: String, port: Int): Boolean =
         host.equals(SecureVault.DEFAULT_MAIL_HOST, ignoreCase = true) && port == SecureVault.DEFAULT_MAIL_PORT
 
@@ -326,7 +328,9 @@ object ImapMailClient {
                 }
                 uidByMsgNum[msg.messageNumber] = uid
                 val cached = cachedByUid[uid]
-                val hasCachedBody = cached != null && (
+                val hasCachedBody = cached != null &&
+                    cached.optInt("fmt", 0) >= MAIL_FORMAT_VERSION &&
+                    (
                     cached.optString("body", "").isNotEmpty() ||
                         cached.optString("snippet", "").isNotEmpty()
                     )
@@ -375,7 +379,10 @@ object ImapMailClient {
 
                     val bodyText: String
                     val snippet: String
-                    if (cached != null && (cached.optString("body", "").isNotEmpty() || cached.optString("snippet", "").isNotEmpty())) {
+                    if (cached != null &&
+                        cached.optInt("fmt", 0) >= MAIL_FORMAT_VERSION &&
+                        (cached.optString("body", "").isNotEmpty() || cached.optString("snippet", "").isNotEmpty())
+                    ) {
                         bodyText = cached.optString("body", "")
                         snippet = cached.optString("snippet", "")
                     } else {
@@ -388,6 +395,7 @@ object ImapMailClient {
 
                     val obj = JSONObject().apply {
                         put("uid", uid)
+                        put("fmt", MAIL_FORMAT_VERSION)
                         put("subject", subject)
                         put("from", from)
                         if (fromEmail.isNotBlank()) put("fromEmail", fromEmail)
@@ -553,7 +561,10 @@ object ImapMailClient {
                 try {
                     val uid = uidByMsgNum[msg.messageNumber] ?: msg.messageNumber.toLong()
                     val existing = mergedMap[uid]
-                    if (existing != null && (existing.optString("body", "").isNotEmpty() || existing.optString("snippet", "").isNotEmpty())) {
+                    if (existing != null &&
+                        existing.optInt("fmt", 0) >= MAIL_FORMAT_VERSION &&
+                        (existing.optString("body", "").isNotEmpty() || existing.optString("snippet", "").isNotEmpty())
+                    ) {
                         continue
                     }
                     val subject = safeDecodeText(msg.subject) ?: "(Sans objet)"
@@ -569,6 +580,7 @@ object ImapMailClient {
                     val snippet = bodyText.replace(Regex("\\s+"), " ").trim().take(160)
                     mergedMap[uid] = JSONObject().apply {
                         put("uid", uid)
+                        put("fmt", MAIL_FORMAT_VERSION)
                         put("subject", subject)
                         put("from", from)
                         if (fromEmail.isNotBlank()) put("fromEmail", fromEmail)
@@ -1024,8 +1036,6 @@ object ImapMailClient {
 
     internal fun stripHtml(html: String): String {
         val withoutBlocks = html
-            .replace("\r\n", "\n")
-            .replace('\r', '\n')
             .replace(Regex("(?is)<!--\\[if\\b.*?<!\\[endif\\]-->"), " ")
             .replace(Regex("(?is)<!--.*?-->"), " ")
             .replace(Regex("(?is)<head\\b[^>]*>.*?</head>"), " ")
@@ -1034,14 +1044,14 @@ object ImapMailClient {
             .replace(Regex("(?is)<script\\b[^>]*>.*?</script>"), " ")
             .replace(Regex("(?is)<title\\b[^>]*>.*?</title>"), " ")
             .replace(Regex("(?is)<noscript\\b[^>]*>.*?</noscript>"), " ")
-            // Replace HTML source newlines between tags with spaces so source formatting doesn't add blank lines
-            .replace(Regex(">\\s*\\n\\s*<"), "><")
+            // In HTML, raw source newlines are whitespace, NOT visual line breaks
+            .replace(Regex("[\\r\\n]+"), " ")
             .replace(Regex("(?i)<img\\b[^>]*>"), "")
             .replace(Regex("(?i)<br\\s*/?>"), "\n")
             .replace(Regex("(?i)</(?:td|th)>\\s*<(?:td|th)\\b[^>]*>"), " · ")
             .replace(Regex("(?i)(?:</(?:p|div|li|tr|h[1-6]|blockquote|section|article|table)>)+"), "\n")
             .replace(Regex("(?i)<li\\b[^>]*>"), "\n• ")
-            .replace(Regex("<[^>]+>"), " ")
+            .replace(Regex("<[^>]+>"), "")
 
         return normalizePlainText(decodeHtmlEntities(withoutBlocks))
     }

@@ -103,5 +103,8 @@ class FeedCompatibilityTest {
         assertFalse(text.contains("X-NONE"))
         assertFalse(text.contains("Clean"))
         assertEquals("Bonjour à tous,\nL’examen d’été est prêt.", text)
+
+        val wrappedSig = "<table><tr><td><span>Jean\nDupont</span></td><td>IUT\r\nLyon 1</td></tr></table>"
+        assertEquals("Jean Dupont · IUT Lyon 1", ImapMailClient.stripHtml(wrappedSig))
     }
 }
