@@ -31,6 +31,49 @@ function savePersistedDrafts(drafts: MailDraft[]) {
   }
 }
 
+const CACHED_HTML_ENTITIES: Record<string, string> = {
+  nbsp: ' ', amp: '&', lt: '<', gt: '>', quot: '"', apos: "'",
+  rsquo: '’', lsquo: '‘', rdquo: '”', ldquo: '“', laquo: '«', raquo: '»',
+  ndash: '–', mdash: '—', hellip: '…', euro: '€',
+  eacute: 'é', egrave: 'è', ecirc: 'ê', euml: 'ë',
+  agrave: 'à', acirc: 'â', auml: 'ä', ccedil: 'ç',
+  icirc: 'î', iuml: 'ï', ocirc: 'ô', ouml: 'ö',
+  ugrave: 'ù', ucirc: 'û', uuml: 'ü', oelig: 'œ',
+  Eacute: 'É', Egrave: 'È', Ecirc: 'Ê', Agrave: 'À',
+  Ccedil: 'Ç', Ocirc: 'Ô', Ugrave: 'Ù', OElig: 'Œ'
+};
+
+function cleanCachedMailText(raw: string): string {
+  if (!raw) return '';
+  return raw
+    // Strip leaked Outlook/Word XML metadata from previously cached messages
+    .replace(
+      /^(?:\s*(?:96|90|72|Normal)\s+)?(?:(?:Clean|Normal)\s+)?(?:\d+\s+){0,2}(?:(?:true|false)\s+){2,6}[A-Z]{2,3}(?:-[A-Z]{2,4})?\s+X-NONE\s+X-NONE(?:\s+(?:MicrosoftInternetExplorer4|0\s+2))?\s*/i,
+      ''
+    )
+    .replace(/&(#x[0-9a-f]+|#[0-9]+|[a-z]+);/gi, (full, token: string) => {
+      if (token.startsWith('#x') || token.startsWith('#X')) {
+        const cp = parseInt(token.slice(2), 16);
+        return Number.isFinite(cp) && cp >= 32 && cp <= 0x10ffff ? String.fromCodePoint(cp) : ' ';
+      }
+      if (token.startsWith('#')) {
+        const cp = parseInt(token.slice(1), 10);
+        return Number.isFinite(cp) && cp >= 32 && cp <= 0x10ffff ? String.fromCodePoint(cp) : ' ';
+      }
+      return CACHED_HTML_ENTITIES[token] ?? full;
+    })
+    .replace(/[\u200B-\u200D\uFEFF\u00AD]/g, '')
+    .trim();
+}
+
+function sanitizeMailMessage(msg: MailMessage): MailMessage {
+  const body = cleanCachedMailText(msg.body || '');
+  const cleanedSnippet = cleanCachedMailText(msg.snippet || '');
+  const snippet = cleanedSnippet || body.replace(/\s+/g, ' ').slice(0, 160);
+  if (body === msg.body && snippet === msg.snippet) return msg;
+  return { ...msg, body, snippet };
+}
+
 function loadPersistedUids(key: string): number[] {
   if (typeof window === 'undefined') return [];
   try {
@@ -227,7 +270,7 @@ export function createMailStore() {
     if (rawJson !== lastMailsJson) {
       try {
         const parsed = JSON.parse(rawJson);
-        messages = Array.isArray(parsed) ? parsed : [];
+        messages = Array.isArray(parsed) ? parsed.map(sanitizeMailMessage) : [];
         lastMailsJson = rawJson;
       } catch {
         messages = [];
@@ -239,7 +282,7 @@ export function createMailStore() {
     if (rawSent !== lastSentMailsJson) {
       try {
         const parsedSent = JSON.parse(rawSent);
-        sentMessages = Array.isArray(parsedSent) ? parsedSent : [];
+        sentMessages = Array.isArray(parsedSent) ? parsedSent.map(sanitizeMailMessage) : [];
         lastSentMailsJson = rawSent;
       } catch {
         sentMessages = [];

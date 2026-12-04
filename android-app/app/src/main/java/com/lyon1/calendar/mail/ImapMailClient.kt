@@ -1022,21 +1022,55 @@ object ImapMailClient {
         }
     }
 
-    private fun stripHtml(html: String): String {
-        return html
-            .replace(Regex("(?is)<style.*?>.*?</style>"), " ")
-            .replace(Regex("(?is)<script.*?>.*?</script>"), " ")
+    internal fun stripHtml(html: String): String {
+        val withoutBlocks = html
+            .replace(Regex("(?is)<!--\\[if\\b.*?<!\\[endif\\]-->"), " ")
+            .replace(Regex("(?is)<!--.*?-->"), " ")
+            .replace(Regex("(?is)<head\\b[^>]*>.*?</head>"), " ")
+            .replace(Regex("(?is)<xml\\b[^>]*>.*?</xml>"), " ")
+            .replace(Regex("(?is)<style\\b[^>]*>.*?</style>"), " ")
+            .replace(Regex("(?is)<script\\b[^>]*>.*?</script>"), " ")
+            .replace(Regex("(?is)<title\\b[^>]*>.*?</title>"), " ")
+            .replace(Regex("(?is)<noscript\\b[^>]*>.*?</noscript>"), " ")
             .replace(Regex("(?i)<br\\s*/?>"), "\n")
-            .replace(Regex("(?i)</(p|div|li|tr|h[1-6])>"), "\n")
+            .replace(Regex("(?i)</(p|div|li|tr|h[1-6]|blockquote|section|article)>"), "\n")
+            .replace(Regex("(?i)<li\\b[^>]*>"), "\n• ")
             .replace(Regex("<[^>]+>"), " ")
-            .replace("&nbsp;", " ")
-            .replace("&amp;", "&")
-            .replace("&lt;", "<")
-            .replace("&gt;", ">")
-            .replace("&quot;", "\"")
-            .replace("&#39;", "'")
-            .replace(Regex("[ \\t\\x0B\\f\\r]+"), " ")
+
+        return decodeHtmlEntities(withoutBlocks)
+            .replace(Regex("[\\u200B-\\u200D\\uFEFF\\u00AD]"), "")
+            .replace(Regex("[ \\t\\x0B\\f\\r\\u00A0]+"), " ")
+            .replace(Regex(" *\\n *"), "\n")
             .replace(Regex("\\n{3,}"), "\n\n")
             .trim()
+    }
+
+    private fun decodeHtmlEntities(input: String): String {
+        val named = mapOf(
+            "nbsp" to " ", "amp" to "&", "lt" to "<", "gt" to ">",
+            "quot" to "\"", "apos" to "'", "rsquo" to "’", "lsquo" to "‘",
+            "rdquo" to "”", "ldquo" to "“", "laquo" to "«", "raquo" to "»",
+            "ndash" to "–", "mdash" to "—", "hellip" to "…", "euro" to "€",
+            "eacute" to "é", "egrave" to "è", "ecirc" to "ê", "euml" to "ë",
+            "agrave" to "à", "acirc" to "â", "auml" to "ä", "ccedil" to "ç",
+            "icirc" to "î", "iuml" to "ï", "ocirc" to "ô", "ouml" to "ö",
+            "ugrave" to "ù", "ucirc" to "û", "uuml" to "ü", "oelig" to "œ",
+            "Eacute" to "É", "Egrave" to "È", "Ecirc" to "Ê", "Agrave" to "À",
+            "Ccedil" to "Ç", "Ocirc" to "Ô", "Ugrave" to "Ù", "OElig" to "Œ"
+        )
+        return Regex("&(#x[0-9a-fA-F]+|#[0-9]+|[a-zA-Z]+);").replace(input) { m ->
+            val token = m.groupValues[1]
+            when {
+                token.startsWith("#x", ignoreCase = true) -> {
+                    val cp = token.substring(2).toIntOrNull(16)
+                    if (cp != null && cp in 32..0x10FFFF) String(Character.toChars(cp)) else " "
+                }
+                token.startsWith("#") -> {
+                    val cp = token.substring(1).toIntOrNull(10)
+                    if (cp != null && cp in 32..0x10FFFF) String(Character.toChars(cp)) else " "
+                }
+                else -> named[token] ?: m.value
+            }
+        }
     }
 }

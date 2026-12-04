@@ -1,5 +1,6 @@
 package com.lyon1.calendar.sync
 
+import com.lyon1.calendar.mail.ImapMailClient
 import com.lyon1.calendar.net.AdeGwtExtractor
 import com.lyon1.calendar.net.Lyon1HttpClient
 import com.lyon1.calendar.security.DomainPolicy
@@ -82,5 +83,25 @@ class FeedCompatibilityTest {
         assertFalse(DomainPolicy.isSafeExternalBrowserUrl("https://192.168.1.1/"))
         assertFalse(DomainPolicy.isSafeExternalBrowserUrl("https://93.184.216.34/"))
         assertFalse(DomainPolicy.isSafeExternalBrowserUrl("https://printer.local/"))
+    }
+
+    @Test
+    fun mailHtmlStripperRemovesOutlookXmlMetadataAndDecodesFrenchEntities() {
+        val outlookHtml = """
+            <html><head>
+            <!--[if gte mso 9]><xml>
+            <o:PixelsPerInch>90</o:PixelsPerInch><w:View>Clean</w:View><w:HyphenationZone>21</w:HyphenationZone>
+            <w:SaveIfXMLInvalid>false</w:SaveIfXMLInvalid><w:IgnoreMixedContent>false</w:IgnoreMixedContent>
+            <w:AlwaysShowPlaceholderText>false</w:AlwaysShowPlaceholderText>
+            <w:LidThemeOther>FR</w:LidThemeOther><w:LidThemeAsian>X-NONE</w:LidThemeAsian>
+            <w:LidThemeComplexScript>X-NONE</w:LidThemeComplexScript>
+            </xml><![endif]-->
+            <style>p { margin: 0; }</style>
+            </head><body><p>Bonjour &agrave; tous,</p><p>L&rsquo;examen d&#8217;&eacute;t&eacute; est pr&ecirc;t.</p></body></html>
+        """.trimIndent()
+        val text = ImapMailClient.stripHtml(outlookHtml)
+        assertFalse(text.contains("X-NONE"))
+        assertFalse(text.contains("Clean"))
+        assertEquals("Bonjour à tous,\nL’examen d’été est prêt.", text)
     }
 }

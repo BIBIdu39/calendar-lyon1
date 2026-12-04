@@ -13,28 +13,68 @@ const MAX_INITIAL_FETCH = 25;
 const OLDER_BATCH_SIZE = 35;
 const MAX_BODY_CHARS = 8000;
 
-function stripHtml(html) {
-  return String(html || '')
-    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
-    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+const HTML_NAMED_ENTITIES = {
+  nbsp: ' ', amp: '&', lt: '<', gt: '>', quot: '"', apos: "'",
+  rsquo: '’', lsquo: '‘', rdquo: '”', ldquo: '“', laquo: '«', raquo: '»',
+  ndash: '–', mdash: '—', hellip: '…', euro: '€',
+  eacute: 'é', egrave: 'è', ecirc: 'ê', euml: 'ë',
+  agrave: 'à', acirc: 'â', auml: 'ä', ccedil: 'ç',
+  icirc: 'î', iuml: 'ï', ocirc: 'ô', ouml: 'ö',
+  ugrave: 'ù', ucirc: 'û', uuml: 'ü', oelig: 'œ',
+  Eacute: 'É', Egrave: 'È', Ecirc: 'Ê', Agrave: 'À',
+  Ccedil: 'Ç', Ocirc: 'Ô', Ugrave: 'Ù', OElig: 'Œ'
+};
+
+function decodeHtmlEntities(input) {
+  return String(input || '').replace(/&(#x[0-9a-f]+|#[0-9]+|[a-z]+);/gi, (full, token) => {
+    if (token.startsWith('#x') || token.startsWith('#X')) {
+      const cp = parseInt(token.slice(2), 16);
+      return Number.isFinite(cp) && cp >= 32 && cp <= 0x10ffff ? String.fromCodePoint(cp) : ' ';
+    }
+    if (token.startsWith('#')) {
+      const cp = parseInt(token.slice(1), 10);
+      return Number.isFinite(cp) && cp >= 32 && cp <= 0x10ffff ? String.fromCodePoint(cp) : ' ';
+    }
+    return HTML_NAMED_ENTITIES[token] ?? full;
+  });
+}
+
+export function stripHtml(html) {
+  const withoutBlocks = String(html || '')
+    .replace(/<!--\[if\b[\s\S]*?<!\[endif\]-->/gi, ' ')
+    .replace(/<!--[\s\S]*?-->/g, ' ')
+    .replace(/<head\b[^>]*>[\s\S]*?<\/head>/gi, ' ')
+    .replace(/<xml\b[^>]*>[\s\S]*?<\/xml>/gi, ' ')
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<title\b[^>]*>[\s\S]*?<\/title>/gi, ' ')
+    .replace(/<noscript\b[^>]*>[\s\S]*?<\/noscript>/gi, ' ')
     .replace(/<br\s*\/?>/gi, '\n')
-    .replace(/<\/(?:p|div|li|tr|h[1-6])>/gi, '\n')
-    .replace(/<[^>]+>/g, ' ')
-    .replace(/&nbsp;/gi, ' ')
-    .replace(/&amp;/gi, '&')
-    .replace(/&lt;/gi, '<')
-    .replace(/&gt;/gi, '>')
-    .replace(/&quot;/gi, '"')
-    .replace(/&#39;/gi, "'")
-    .replace(/[ \t\f\r]+/g, ' ')
+    .replace(/<\/(?:p|div|li|tr|h[1-6]|blockquote|section|article)>/gi, '\n')
+    .replace(/<li\b[^>]*>/gi, '\n• ')
+    .replace(/<[^>]+>/g, ' ');
+
+  return decodeHtmlEntities(withoutBlocks)
+    .replace(/[\u200B-\u200D\uFEFF\u00AD]/g, '')
+    .replace(/[ \t\f\r\u00A0]+/g, ' ')
+    .replace(/ *\n */g, '\n')
     .replace(/\n{3,}/g, '\n\n')
     .trim();
 }
 
-function decodeQuotedPrintable(input) {
-  return String(input || '')
-    .replace(/=\r?\n/g, '')
-    .replace(/=([0-9A-F]{2})/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
+export function decodeQuotedPrintable(input) {
+  const unfolded = String(input || '').replace(/=\r?\n/g, '');
+  const bytes = [];
+  for (let i = 0; i < unfolded.length; i++) {
+    if (unfolded[i] === '=' && i + 2 < unfolded.length && /^[0-9A-F]{2}$/i.test(unfolded.slice(i + 1, i + 3))) {
+      bytes.push(parseInt(unfolded.slice(i + 1, i + 3), 16));
+      i += 2;
+    } else {
+      const encoded = Buffer.from(unfolded[i], 'utf8');
+      for (const b of encoded) bytes.push(b);
+    }
+  }
+  return Buffer.from(bytes).toString('utf8');
 }
 
 function extractReadableTextFromSource(rawBuffer) {

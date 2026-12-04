@@ -366,3 +366,27 @@ test('validateExternalMailUrl and sanitizeMailAddress reject phishing, non-HTTPS
   assert.equal(sanitizeMailAddress('victim@univ-lyon1.fr\r\nBcc:evil@attacker.org'), null);
   assert.equal(sanitizeMailAddress('a@b.fr,c@d.fr'), null);
 });
+
+test('mail HTML stripping removes Outlook XML comments and decodes French UTF-8 entities and QP', async () => {
+  const { stripHtml, decodeQuotedPrintable } = await import('../api/mail.js');
+  const outlookHtml = `
+    <html><head>
+      <title>Mail</title>
+      <!--[if gte mso 9]><xml>
+        <o:OfficeDocumentSettings><o:PixelsPerInch>90</o:PixelsPerInch></o:OfficeDocumentSettings>
+        <w:WordDocument><w:View>Clean</w:View><w:HyphenationZone>21</w:HyphenationZone>
+        <w:SaveIfXMLInvalid>false</w:SaveIfXMLInvalid><w:IgnoreMixedContent>false</w:IgnoreMixedContent>
+        <w:AlwaysShowPlaceholderText>false</w:AlwaysShowPlaceholderText>
+        <w:LidThemeOther>FR</w:LidThemeOther><w:LidThemeAsian>X-NONE</w:LidThemeAsian>
+        <w:LidThemeComplexScript>X-NONE</w:LidThemeComplexScript></w:WordDocument>
+      </xml><![endif]-->
+      <style>p { color: red; }</style>
+    </head>
+    <body><p>Bonjour &agrave; tous,</p><p>L&rsquo;examen d&#8217;&eacute;t&eacute; est report&eacute;.</p></body></html>
+  `;
+  const text = stripHtml(outlookHtml);
+  assert.equal(text.includes('X-NONE'), false);
+  assert.equal(text.includes('Clean'), false);
+  assert.equal(text, 'Bonjour à tous,\nL’examen d’été est reporté.');
+  assert.equal(decodeQuotedPrintable('R=C3=A9sultats d=E2=80=99examen'), 'Résultats d’examen');
+});
