@@ -331,7 +331,8 @@ export function computeUEAverage(ue: UE, extraSimulations: SimulatedGrade[] = []
       for (const g of grades) {
         if (g === explicitAvgGrade) continue;
         if (getGradeOutOf20(g) !== null) {
-          otherWeight += parseExamCoef(g.title);
+          const scaleWeight = g.denominator > 0 && g.denominator < 20 ? g.denominator / 20 : 1;
+          otherWeight += parseExamCoef(g.title) * scaleWeight;
         }
       }
       const baseWeight = otherWeight > 0 ? otherWeight : 1;
@@ -339,8 +340,9 @@ export function computeUEAverage(ue: UE, extraSimulations: SimulatedGrade[] = []
       let simWeight = baseWeight;
       for (const sim of extraSimulations) {
         if (sim.denominator > 0) {
-          simPoints += (sim.score / sim.denominator) * 20;
-          simWeight += 1;
+          const scaleWeight = sim.denominator < 20 ? sim.denominator / 20 : 1;
+          simPoints += (sim.score / sim.denominator) * 20 * scaleWeight;
+          simWeight += scaleWeight;
         }
       }
       return Math.round((simPoints / simWeight) * 100) / 100;
@@ -354,7 +356,8 @@ export function computeUEAverage(ue: UE, extraSimulations: SimulatedGrade[] = []
     for (const g of grades) {
       const mark = getGradeOutOf20(g);
       if (mark !== null) {
-        const weight = parseExamCoef(g.title);
+        const scaleWeight = g.denominator > 0 && g.denominator < 20 ? g.denominator / 20 : 1;
+        const weight = parseExamCoef(g.title) * scaleWeight;
         totalPoints += mark * weight;
         totalWeight += weight;
       }
@@ -364,8 +367,9 @@ export function computeUEAverage(ue: UE, extraSimulations: SimulatedGrade[] = []
   for (const sim of extraSimulations) {
     if (sim.denominator > 0) {
       const mark = (sim.score / sim.denominator) * 20;
-      totalPoints += mark;
-      totalWeight += 1;
+      const scaleWeight = sim.denominator < 20 ? sim.denominator / 20 : 1;
+      totalPoints += mark * scaleWeight;
+      totalWeight += scaleWeight;
     }
   }
 

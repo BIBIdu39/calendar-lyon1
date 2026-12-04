@@ -704,3 +704,29 @@ test('parseTomussRss preserves decimal and small-scale scores like 5.5/9 without
   assert.equal(healedGrade.denominator, 9);
   assert.equal(healedGrade.value, '5.5');
 });
+
+test('computeUEAverage weights sub-20 grades proportionally to their denominator', () => {
+  // 14/20 + 5.5/9 => (14 + 5.5) / (20 + 9) * 20 = 13.45/20 (not (14 + 12.22)/2 = 13.11)
+  const uePartial = {
+    id: 'R1.01',
+    code: 'R1.01',
+    name: 'Test',
+    teachers: [],
+    grades: [
+      { id: 'g1', title: 'DS1', value: '14', numerator: 14, denominator: 20, average: 0, rank: -1, totalStudents: -1 },
+      { id: 'g2', title: 'Partie 1', value: '5.5', numerator: 5.5, denominator: 9, average: 0, rank: -1, totalStudents: -1 }
+    ]
+  };
+  assert.equal(computeUEAverage(uePartial), 13.45);
+
+  // 14/20 + subset of 3 sub-grades (5.5/9 + 4/6 + 3.5/5 = 13/20) => (14 + 13) / 40 * 20 = 13.5/20
+  const ueSubset = {
+    ...uePartial,
+    grades: [
+      ...uePartial.grades,
+      { id: 'g3', title: 'Partie 2', value: '4', numerator: 4, denominator: 6, average: 0, rank: -1, totalStudents: -1 },
+      { id: 'g4', title: 'Partie 3', value: '3.5', numerator: 3.5, denominator: 5, average: 0, rank: -1, totalStudents: -1 }
+    ]
+  };
+  assert.equal(computeUEAverage(ueSubset), 13.5);
+});
