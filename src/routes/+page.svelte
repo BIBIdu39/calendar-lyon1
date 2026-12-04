@@ -1563,7 +1563,7 @@
 
       <!-- ========== PANE 2: MAILS ========== -->
       <section class="w-1/4 h-full flex flex-col overflow-hidden relative" style="transform: translateZ(0);">
-        <MailTab />
+        <MailTab isActive={mainTab === 'mail'} />
       </section>
 
       <!-- ========== PANE 3: OPTIONS ========== -->

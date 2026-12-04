@@ -3,7 +3,12 @@
   import { notesStore } from '#lib/notes/notesStore.svelte.ts';
   import { nativeBridge } from '#lib/native-bridge.ts';
   import { registerBackHandler } from '#lib/back-handler.ts';
-  import type { MailMessage } from '#lib/mail/types.ts';
+  import {
+    validateExternalMailUrl,
+    sanitizeMailAddress,
+    type ValidatedExternalUrl
+  } from '#lib/domain-policy.ts';
+  import type { MailDraft, MailFolder, MailMessage } from '#lib/mail/types.ts';
   import { onMount } from 'svelte';
   import PullToRefresh from '#lib/components/PullToRefresh.svelte';
   import {
@@ -17,15 +22,27 @@
     LogOut,
     AlertCircle,
     ArrowLeft,
-    MoreVertical,
+    Menu,
     CheckCheck,
     PenLine,
     Send,
     SendHorizontal,
     Inbox,
     Reply,
+    Forward,
+    Star,
+    Copy,
+    Quote,
+    ExternalLink,
+    ShieldCheck,
+    ShieldAlert,
+    Trash2,
+    FileText,
+    RotateCcw,
     Check
   } from 'lucide-svelte';
+
+  let { isActive = true }: { isActive?: boolean } = $props();
 
   function haptic(kind: 'light' | 'medium' | 'selection' = 'light') {
     if (notesStore.hapticsEnabled) {
@@ -35,19 +52,32 @@
 
   onMount(() => {
     return registerBackHandler(60, () => {
-      if (showCompose) {
-        showCompose = false;
+      if (!isActive) return false;
+      if (pendingExternalLink) {
+        pendingExternalLink = null;
         return true;
       }
-      if (showOverflowMenu) {
-        showOverflowMenu = false;
+      if (showCompose) {
+        closeComposeWithAutoDraft();
+        return true;
+      }
+      if (showFolderDrawer) {
+        showFolderDrawer = false;
         return true;
       }
       if (mailStore.selectedMessage) {
         mailStore.selectedMessage = null;
         return true;
       }
-      if (mailStore.activeFolder === 'sent') {
+      if (mailStore.searchQuery.trim()) {
+        mailStore.searchQuery = '';
+        return true;
+      }
+      if (activeFilter !== 'all') {
+        activeFilter = 'all';
+        return true;
+      }
+      if (mailStore.activeFolder !== 'inbox') {
         mailStore.activeFolder = 'inbox';
         return true;
       }
@@ -56,7 +86,7 @@
   });
 
   type MailCategory = 'cours' | 'campus' | 'admin' | null;
-  type MailFilter = 'all' | 'unread' | 'cours' | 'campus' | 'admin';
+  type MailFilter = 'all' | 'unread' | 'starred' | 'cours' | 'campus' | 'admin';
 
   let hostInput = $state(mailStore.host || 'accesbv.univ-lyon1.fr');
   let portInput = $state(String(mailStore.port || 993));
@@ -66,22 +96,40 @@
   let showAdvanced = $state(false);
 
   let activeFilter = $state<MailFilter>('all');
-  let showOverflowMenu = $state(false);
+  let showFolderDrawer = $state(false);
 
   // Compose & Reply states
   let showCompose = $state(false);
+  let composeMode = $state<'new' | 'reply' | 'forward'>('new');
+  let editingDraftId = $state<string | null>(null);
   let composeTo = $state('');
   let composeSubject = $state('');
   let composeBody = $state('');
   let composeFrom = $state('');
+  let replyQuotedText = $state('');
+  let quoteInserted = $state(false);
   let showFromEditor = $state(false);
   let composeError = $state<string | null>(null);
-  let sentSuccessToast = $state(false);
+  let toastMessage = $state<string | null>(null);
   let toastTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function showToast(message: string) {
+    toastMessage = message;
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => {
+      toastMessage = null;
+    }, 2800);
+  }
+  let copiedSender = $state(false);
+  let copyTimer: ReturnType<typeof setTimeout> | null = null;
+  let pendingExternalLink = $state<ValidatedExternalUrl | null>(null);
+  let copiedLink = $state(false);
+  let copyLinkTimer: ReturnType<typeof setTimeout> | null = null;
 
   const filterChips: { key: MailFilter; label: string }[] = [
     { key: 'all', label: 'Tous' },
     { key: 'unread', label: 'Non lus' },
+    { key: 'starred', label: 'Favoris' },
     { key: 'cours', label: 'Cours / Profs' },
     { key: 'campus', label: 'Campus' },
     { key: 'admin', label: 'Administration' }
@@ -161,7 +209,40 @@
     return AVATAR_PALETTES[Math.abs(hash) % AVATAR_PALETTES.length];
   }
 
+  function getFolderTitle(folder: MailFolder): string {
+    switch (folder) {
+      case 'starred':
+        return 'Favoris';
+      case 'drafts':
+        return 'Brouillons';
+      case 'sent':
+        return 'Envoyés';
+      case 'trash':
+        return 'Corbeille';
+      default:
+        return 'Mails';
+    }
+  }
+
   function formatLastUpdateSubtitle(): string {
+    if (mailStore.activeFolder === 'starred') {
+      const count = mailStore.starredCount;
+      return count === 0
+        ? 'Aucun mail en favoris'
+        : `${count} mail${count > 1 ? 's' : ''} important${count > 1 ? 's' : ''}`;
+    }
+    if (mailStore.activeFolder === 'drafts') {
+      const count = mailStore.draftsCount;
+      return count === 0
+        ? 'Aucun brouillon enregistré'
+        : `${count} brouillon${count > 1 ? 's' : ''} local${count > 1 ? 'ux' : ''}`;
+    }
+    if (mailStore.activeFolder === 'trash') {
+      const count = mailStore.trashCount;
+      return count === 0
+        ? 'La corbeille est vide'
+        : `${count} message${count > 1 ? 's' : ''} dans la corbeille`;
+    }
     if (mailStore.activeFolder === 'sent') {
       if (mailStore.loadingSent) return 'Chargement des envoyés…';
       const count = mailStore.sentMessages.length;
@@ -175,8 +256,9 @@
     return `Mis à jour à ${d.toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' })}`;
   }
 
-  function switchFolder(folder: 'inbox' | 'sent') {
+  function switchFolder(folder: MailFolder) {
     haptic();
+    showFolderDrawer = false;
     mailStore.activeFolder = folder;
     mailStore.selectedMessage = null;
     if (folder === 'sent') {
@@ -233,11 +315,114 @@
     return m ? m[0] : '';
   }
 
-  function openNewCompose() {
-    composeTo = '';
+  type BodyToken =
+    | { type: 'text'; value: string }
+    | { type: 'url'; value: string; link: ValidatedExternalUrl }
+    | { type: 'email'; value: string };
+
+  function tokenizeMailBody(raw: string): BodyToken[] {
+    if (!raw) return [];
+    const tokens: BodyToken[] = [];
+    const regex = /(https?:\/\/[^\s<>()]+|[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,})/gi;
+    let lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = regex.exec(raw)) !== null) {
+      if (match.index > lastIndex) {
+        tokens.push({ type: 'text', value: raw.slice(lastIndex, match.index) });
+      }
+      const matched = match[0];
+      if (/^https?:\/\//i.test(matched)) {
+        const cleaned = matched.replace(/[.,;:!?)\]]+$/, '');
+        const trailing = matched.slice(cleaned.length);
+        const validated = validateExternalMailUrl(cleaned);
+        if (validated) {
+          tokens.push({ type: 'url', value: cleaned, link: validated });
+          if (trailing) tokens.push({ type: 'text', value: trailing });
+        } else {
+          tokens.push({ type: 'text', value: matched });
+        }
+      } else {
+        const safeEmail = sanitizeMailAddress(matched);
+        if (safeEmail) {
+          tokens.push({ type: 'email', value: safeEmail });
+        } else {
+          tokens.push({ type: 'text', value: matched });
+        }
+      }
+      lastIndex = regex.lastIndex;
+    }
+    if (lastIndex < raw.length) {
+      tokens.push({ type: 'text', value: raw.slice(lastIndex) });
+    }
+    return tokens;
+  }
+
+  async function copyExternalLink(href: string) {
+    haptic('selection');
+    try {
+      await navigator.clipboard?.writeText(href);
+      copiedLink = true;
+      if (copyLinkTimer) clearTimeout(copyLinkTimer);
+      copyLinkTimer = setTimeout(() => {
+        copiedLink = false;
+      }, 2000);
+    } catch {
+      // Ignore clipboard permission errors
+    }
+  }
+
+  async function copySenderAddress(email: string) {
+    if (!email) return;
+    haptic('selection');
+    try {
+      await navigator.clipboard?.writeText(email);
+      copiedSender = true;
+      if (copyTimer) clearTimeout(copyTimer);
+      copyTimer = setTimeout(() => {
+        copiedSender = false;
+      }, 2000);
+    } catch {
+      // Ignore clipboard permission errors
+    }
+  }
+
+  function buildQuotedBlock(msg: MailMessage): string {
+    const header = `Le ${formatRowDate(msg.dateIso)}, ${msg.from} a écrit :`;
+    const bodyText = (msg.body || msg.snippet || '').trim();
+    const quoted = bodyText
+      .split('\n')
+      .map((line) => `> ${line}`)
+      .join('\n');
+    return `\n\n${header}\n${quoted}`;
+  }
+
+  function openNewCompose(prefillTo = '') {
+    composeMode = 'new';
+    editingDraftId = null;
+    composeTo = prefillTo;
     composeSubject = '';
     composeBody = '';
+    replyQuotedText = '';
+    quoteInserted = false;
     composeFrom = mailStore.fromAddress || (mailStore.username ? `${mailStore.username}@etu.univ-lyon1.fr` : '');
+    composeError = null;
+    showFromEditor = false;
+    showCompose = true;
+  }
+
+  function openDraftCompose(draft: MailDraft) {
+    haptic();
+    composeMode = draft.mode;
+    editingDraftId = draft.id;
+    composeTo = draft.to;
+    composeSubject = draft.subject;
+    composeBody = draft.body;
+    replyQuotedText = '';
+    quoteInserted = false;
+    composeFrom =
+      draft.fromAddress ||
+      mailStore.fromAddress ||
+      (mailStore.username ? `${mailStore.username}@etu.univ-lyon1.fr` : '');
     composeError = null;
     showFromEditor = false;
     showCompose = true;
@@ -249,13 +434,70 @@
     const replyEmail = isSent
       ? extractEmailFromText(msg.to || '')
       : msg.fromEmail || extractEmailFromText(msg.from);
+    composeMode = 'reply';
+    editingDraftId = null;
     composeTo = replyEmail;
     composeSubject = /^re\s*:/i.test(msg.subject) ? msg.subject : `Re: ${msg.subject}`;
     composeBody = '';
+    replyQuotedText = buildQuotedBlock(msg);
+    quoteInserted = false;
     composeFrom = mailStore.fromAddress || (mailStore.username ? `${mailStore.username}@etu.univ-lyon1.fr` : '');
     composeError = null;
     showFromEditor = false;
     showCompose = true;
+  }
+
+  function openForwardCompose(msg: MailMessage) {
+    haptic();
+    composeMode = 'forward';
+    editingDraftId = null;
+    composeTo = '';
+    composeSubject = /^(fwd|tr)\s*:/i.test(msg.subject) ? msg.subject : `Fwd: ${msg.subject}`;
+    const fwdHeader = `---------- Message transféré ----------\nDe : ${msg.from}\nDate : ${formatRowDate(msg.dateIso)}\nObjet : ${msg.subject}\n\n`;
+    composeBody = `\n\n${fwdHeader}${(msg.body || msg.snippet || '').trim()}`;
+    replyQuotedText = '';
+    quoteInserted = false;
+    composeFrom = mailStore.fromAddress || (mailStore.username ? `${mailStore.username}@etu.univ-lyon1.fr` : '');
+    composeError = null;
+    showFromEditor = false;
+    showCompose = true;
+  }
+
+  function closeComposeWithAutoDraft() {
+    const hasContent = Boolean(composeTo.trim() || composeSubject.trim() || composeBody.trim());
+    if (hasContent) {
+      mailStore.saveDraft({
+        id: editingDraftId,
+        to: composeTo.trim(),
+        subject: composeSubject.trim(),
+        body: composeBody,
+        fromAddress: composeFrom.trim(),
+        mode: composeMode
+      });
+      showToast('Brouillon enregistré');
+    }
+    showCompose = false;
+    editingDraftId = null;
+  }
+
+  function discardCurrentDraft() {
+    haptic('medium');
+    if (editingDraftId) {
+      mailStore.deleteDraft(editingDraftId);
+    }
+    showCompose = false;
+    editingDraftId = null;
+    composeTo = '';
+    composeSubject = '';
+    composeBody = '';
+    showToast('Brouillon supprimé');
+  }
+
+  function insertReplyQuote() {
+    if (!replyQuotedText || quoteInserted) return;
+    haptic('selection');
+    composeBody = `${composeBody.trimEnd()}${replyQuotedText}`;
+    quoteInserted = true;
   }
 
   async function handleSendMail(e: Event) {
@@ -276,24 +518,45 @@
       return;
     }
     haptic('medium');
+    if (editingDraftId) {
+      mailStore.deleteDraft(editingDraftId);
+      editingDraftId = null;
+    }
     showCompose = false;
     composeTo = '';
     composeSubject = '';
     composeBody = '';
-    sentSuccessToast = true;
-    if (toastTimer) clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => {
-      sentSuccessToast = false;
-    }, 3000);
+    showToast('Message envoyé !');
   }
+
+  let filteredDrafts = $derived.by(() => {
+    const q = mailStore.searchQuery.trim().toLowerCase();
+    if (!q) return mailStore.drafts;
+    return mailStore.drafts.filter(
+      (d) =>
+        d.subject.toLowerCase().includes(q) ||
+        d.to.toLowerCase().includes(q) ||
+        d.body.toLowerCase().includes(q)
+    );
+  });
 
   let filteredMessages = $derived.by(() => {
     const q = mailStore.searchQuery.trim().toLowerCase();
-    const isSent = mailStore.activeFolder === 'sent';
-    const sourceList = isSent ? mailStore.sentMessages : mailStore.messages;
+    const folder = mailStore.activeFolder;
+    const sourceList =
+      folder === 'sent'
+        ? mailStore.sentMessages
+        : folder === 'starred'
+          ? mailStore.starredMessages
+          : folder === 'trash'
+            ? mailStore.trashMessages
+            : folder === 'drafts'
+              ? []
+              : mailStore.messages;
     return sourceList.filter((m) => {
-      if (!isSent) {
+      if (folder === 'inbox') {
         if (activeFilter === 'unread' && mailStore.isMessageRead(m)) return false;
+        if (activeFilter === 'starred' && !mailStore.isStarred(m)) return false;
         if (activeFilter === 'cours' || activeFilter === 'campus' || activeFilter === 'admin') {
           if (categorizeMail(m) !== activeFilter) return false;
         }
@@ -303,7 +566,8 @@
           m.subject.toLowerCase().includes(q) ||
           m.from.toLowerCase().includes(q) ||
           (m.to || '').toLowerCase().includes(q) ||
-          m.snippet.toLowerCase().includes(q)
+          m.snippet.toLowerCase().includes(q) ||
+          (m.body || '').toLowerCase().includes(q)
         );
       }
       return true;
@@ -340,10 +604,10 @@
 </script>
 
 <div class="flex-1 flex flex-col overflow-hidden bg-background relative">
-  {#if sentSuccessToast}
-    <div class="absolute top-3 left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-full bg-emerald-600 text-white text-xs font-bold shadow-xl flex items-center gap-1.5">
+  {#if toastMessage}
+    <div class="absolute top-3 left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-full bg-emerald-600 text-white text-xs font-bold shadow-xl flex items-center gap-1.5 whitespace-nowrap">
       <Check size={14} strokeWidth={2.8} />
-      <span>Message envoyé !</span>
+      <span>{toastMessage}</span>
     </div>
   {/if}
 
@@ -471,9 +735,13 @@
     <!-- ================= MESSAGE READER VIEW ================= -->
     {@const msg = mailStore.selectedMessage}
     {@const isSent = mailStore.activeFolder === 'sent'}
+    {@const isTrash = mailStore.activeFolder === 'trash'}
     {@const peerLabel = isSent ? (msg.to || 'Destinataire') : msg.from}
+    {@const peerEmail = isSent ? extractEmailFromText(msg.to || '') : (msg.fromEmail || extractEmailFromText(msg.from))}
     {@const cat = isSent ? null : categorizeMail(msg)}
     {@const isMoodle = !isSent && isMoodleOrSystemAvatar(msg)}
+    {@const starred = !isSent && !isTrash && mailStore.isStarred(msg)}
+    {@const bodyTokens = tokenizeMailBody(msg.body || msg.snippet || '(Message vide)')}
     <div class="flex-1 flex flex-col overflow-hidden bg-surface">
       <div class="px-5 pt-4 pb-3 flex items-center justify-between gap-2 border-b border-border-subtle shrink-0">
         <button
@@ -485,16 +753,85 @@
           class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-surface-elevated border border-border text-xs font-bold active:scale-95"
         >
           <ArrowLeft size={14} />
-          <span>{isSent ? 'Envoyés' : 'Mails'}</span>
+          <span>{getFolderTitle(mailStore.activeFolder)}</span>
         </button>
-        <button
-          type="button"
-          onclick={() => openReplyCompose(msg)}
-          class="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-primary text-primary-fg text-xs font-bold active:scale-95 shadow-sm"
-        >
-          <Reply size={14} />
-          <span>{isSent ? 'Relancer' : 'Répondre'}</span>
-        </button>
+        <div class="flex items-center gap-1.5">
+          {#if isTrash}
+            <button
+              type="button"
+              onclick={() => {
+                haptic('medium');
+                mailStore.restoreFromTrash(msg);
+                showToast('Message restauré');
+              }}
+              class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-surface-elevated border border-border text-xs font-semibold text-text active:scale-95"
+            >
+              <RotateCcw size={13} />
+              <span>Restaurer</span>
+            </button>
+            <button
+              type="button"
+              onclick={() => {
+                haptic('medium');
+                mailStore.deletePermanently(msg);
+                showToast('Supprimé définitivement');
+              }}
+              aria-label="Supprimer définitivement"
+              title="Supprimer définitivement"
+              class="w-8 h-8 rounded-full bg-rose-500/12 border border-rose-500/25 text-rose-500 flex items-center justify-center active:scale-95"
+            >
+              <Trash2 size={14} />
+            </button>
+          {:else}
+            {#if !isSent}
+              <button
+                type="button"
+                onclick={() => {
+                  haptic('selection');
+                  mailStore.toggleStar(msg);
+                }}
+                aria-label={starred ? 'Retirer des favoris' : 'Ajouter aux favoris'}
+                title={starred ? 'Retirer des favoris' : 'Ajouter aux favoris'}
+                class="w-8 h-8 rounded-full border flex items-center justify-center active:scale-95 transition-colors {starred
+                  ? 'bg-amber-500/15 border-amber-500/35 text-amber-500'
+                  : 'bg-surface-elevated border-border text-text-muted'}"
+              >
+                <Star size={14} class={starred ? 'fill-amber-500' : ''} />
+              </button>
+              <button
+                type="button"
+                onclick={() => {
+                  haptic('medium');
+                  mailStore.moveToTrash(msg);
+                  showToast('Déplacé dans la corbeille');
+                }}
+                aria-label="Mettre à la corbeille"
+                title="Mettre à la corbeille"
+                class="w-8 h-8 rounded-full bg-surface-elevated border border-border text-text-muted hover:text-rose-500 flex items-center justify-center active:scale-95 transition-colors"
+              >
+                <Trash2 size={14} />
+              </button>
+            {/if}
+            <button
+              type="button"
+              onclick={() => openForwardCompose(msg)}
+              aria-label="Transférer"
+              title="Transférer"
+              class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-full bg-surface-elevated border border-border text-xs font-semibold text-text active:scale-95"
+            >
+              <Forward size={13} />
+              <span class="hidden sm:inline">Transférer</span>
+            </button>
+            <button
+              type="button"
+              onclick={() => openReplyCompose(msg)}
+              class="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-primary text-primary-fg text-xs font-bold active:scale-95 shadow-sm"
+            >
+              <Reply size={14} />
+              <span>{isSent ? 'Relancer' : 'Répondre'}</span>
+            </button>
+          {/if}
+        </div>
       </div>
 
       <div class="flex-1 overflow-y-auto no-scrollbar touch-scroll px-5 py-4 pb-32 space-y-4">
@@ -524,10 +861,23 @@
                 </span>
               {/if}
             </div>
-            <div class="text-[11px] text-text-muted mt-0.5 tabular-nums">
-              {formatRowDate(msg.dateIso)}
-              {#if !isSent && msg.fromEmail && msg.fromEmail !== msg.from}
-                · {msg.fromEmail}
+            <div class="text-[11px] text-text-muted mt-0.5 tabular-nums flex items-center gap-1.5 flex-wrap">
+              <span>{formatRowDate(msg.dateIso)}</span>
+              {#if peerEmail}
+                <span>·</span>
+                <button
+                  type="button"
+                  onclick={() => copySenderAddress(peerEmail)}
+                  title="Copier l'adresse e-mail"
+                  class="inline-flex items-center gap-1 text-text-muted hover:text-text active:scale-95 transition-colors max-w-full"
+                >
+                  <span class="truncate max-w-[200px]">{peerEmail}</span>
+                  {#if copiedSender}
+                    <Check size={11} class="text-emerald-500 shrink-0" />
+                  {:else}
+                    <Copy size={10} class="shrink-0 opacity-70" />
+                  {/if}
+                </button>
               {/if}
             </div>
             <h2 class="text-base font-bold leading-snug mt-1.5">{msg.subject}</h2>
@@ -535,21 +885,48 @@
         </div>
 
         <div class="pt-3 border-t border-border-subtle text-[13.5px] leading-relaxed whitespace-pre-wrap break-words select-text text-text/90">
-          {msg.body || msg.snippet || '(Message vide)'}
+          {#each bodyTokens as token}
+            {#if token.type === 'url'}
+              <button
+                type="button"
+                onclick={() => {
+                  haptic();
+                  copiedLink = false;
+                  pendingExternalLink = token.link;
+                }}
+                class="text-blue-600 dark:text-blue-400 underline underline-offset-2 break-all inline p-0 font-inherit text-left"
+              >{token.value}</button>
+            {:else if token.type === 'email'}
+              <button
+                type="button"
+                onclick={() => {
+                  haptic();
+                  openNewCompose(token.value);
+                }}
+                class="text-blue-600 dark:text-blue-400 underline underline-offset-2 break-all inline p-0 font-inherit"
+              >{token.value}</button>
+            {:else}
+              {token.value}
+            {/if}
+          {/each}
         </div>
       </div>
     </div>
 
   {:else}
-    <!-- ================= MAILS INBOX / SENT HEADER ================= -->
-    {@const isSentFolder = mailStore.activeFolder === 'sent'}
+    <!-- ================= MAILS FOLDER HEADER ================= -->
+    {@const activeFolder = mailStore.activeFolder}
+    {@const isInboxFolder = activeFolder === 'inbox'}
+    {@const isSentFolder = activeFolder === 'sent'}
+    {@const isDraftsFolder = activeFolder === 'drafts'}
+    {@const isTrashFolder = activeFolder === 'trash'}
     <header class="px-5 pt-4 pb-2.5 flex items-start justify-between gap-3 shrink-0 relative z-20">
       <div class="min-w-0">
-        <div class="flex items-center gap-2">
+        <div class="flex items-center gap-2.5 flex-wrap">
           <h1 class="text-[26px] font-bold tracking-tight leading-tight">
-            {isSentFolder ? 'Envoyés' : 'Mails'}
+            {getFolderTitle(activeFolder)}
           </h1>
-          {#if isSentFolder}
+          {#if !isInboxFolder}
             <button
               type="button"
               onclick={() => switchFolder('inbox')}
@@ -561,7 +938,7 @@
           {/if}
         </div>
         <div class="text-xs text-text-muted mt-0.5 flex items-center gap-1.5">
-          {#if isSentFolder ? mailStore.loadingSent : mailStore.loading}
+          {#if isSentFolder ? mailStore.loadingSent : isInboxFolder && mailStore.loading}
             <Loader2 size={11} class="animate-spin shrink-0" />
           {/if}
           <span>{formatLastUpdateSubtitle()}</span>
@@ -569,86 +946,18 @@
       </div>
 
       <div class="flex items-center gap-1 pt-1 shrink-0">
-        <div class="relative">
-          <button
-            type="button"
-            onclick={() => {
-              haptic();
-              showOverflowMenu = !showOverflowMenu;
-            }}
-            title="Plus d'options"
-            aria-label="Plus d'options"
-            class="w-9 h-9 rounded-full flex items-center justify-center text-text hover:bg-surface-elevated active:scale-95 transition-all"
-          >
-            <MoreVertical size={20} strokeWidth={2} />
-          </button>
-
-          {#if showOverflowMenu}
-            <button
-              type="button"
-              aria-label="Fermer le menu"
-              onclick={() => (showOverflowMenu = false)}
-              class="fixed inset-0 z-30"
-            ></button>
-            <div class="absolute right-0 top-10 w-56 rounded-2xl bg-surface border border-border shadow-xl py-1.5 z-40 text-xs">
-              <button
-                type="button"
-                onclick={() => {
-                  showOverflowMenu = false;
-                  haptic();
-                  openNewCompose();
-                }}
-                class="w-full px-3.5 py-2.5 text-left flex items-center gap-2.5 hover:bg-surface-elevated font-semibold"
-              >
-                <PenLine size={14} />
-                <span>Nouveau message</span>
-              </button>
-              <button
-                type="button"
-                onclick={() => {
-                  showOverflowMenu = false;
-                  switchFolder(isSentFolder ? 'inbox' : 'sent');
-                }}
-                class="w-full px-3.5 py-2.5 text-left flex items-center gap-2.5 hover:bg-surface-elevated font-semibold"
-              >
-                {#if isSentFolder}
-                  <Inbox size={14} />
-                  <span>Boîte de réception</span>
-                {:else}
-                  <SendHorizontal size={14} />
-                  <span>Messages envoyés</span>
-                {/if}
-              </button>
-              {#if !isSentFolder}
-                <button
-                  type="button"
-                  onclick={() => {
-                    showOverflowMenu = false;
-                    haptic();
-                    mailStore.markAllAsRead();
-                  }}
-                  class="w-full px-3.5 py-2.5 text-left flex items-center gap-2.5 hover:bg-surface-elevated font-semibold"
-                >
-                  <CheckCheck size={14} />
-                  <span>Tout marquer comme lu</span>
-                </button>
-              {/if}
-              <div class="my-1 border-t border-border-subtle"></div>
-              <button
-                type="button"
-                onclick={() => {
-                  showOverflowMenu = false;
-                  haptic('medium');
-                  mailStore.disconnect();
-                }}
-                class="w-full px-3.5 py-2.5 text-left flex items-center gap-2.5 hover:bg-rose-500/10 text-rose-500 font-semibold"
-              >
-                <LogOut size={14} />
-                <span>Déconnecter la boîte mail</span>
-              </button>
-            </div>
-          {/if}
-        </div>
+        <button
+          type="button"
+          onclick={() => {
+            haptic();
+            showFolderDrawer = true;
+          }}
+          title="Dossiers et options"
+          aria-label="Ouvrir le menu des dossiers"
+          class="w-10 h-10 rounded-full bg-surface-elevated/80 border border-border flex items-center justify-center text-text active:scale-95 transition-all"
+        >
+          <Menu size={20} strokeWidth={2.1} />
+        </button>
       </div>
     </header>
 
@@ -659,7 +968,13 @@
         <input
           type="text"
           bind:value={mailStore.searchQuery}
-          placeholder={isSentFolder ? 'Rechercher un message envoyé...' : 'Rechercher un mail...'}
+          placeholder={isDraftsFolder
+            ? 'Rechercher un brouillon...'
+            : isSentFolder
+              ? 'Rechercher un message envoyé...'
+              : isTrashFolder
+                ? 'Rechercher dans la corbeille...'
+                : 'Rechercher un mail...'}
           class="w-full h-10 pl-10 pr-9 rounded-full bg-surface-elevated/80 border border-border text-[13.5px] placeholder:text-text-muted outline-none focus:border-text/30 transition-colors"
         />
         {#if mailStore.searchQuery}
@@ -676,25 +991,56 @@
     </div>
 
     <!-- ================= CATEGORY FILTER CHIPS (Inbox only) ================= -->
-    {#if !isSentFolder}
+    {#if isInboxFolder}
       <div class="px-5 pb-3 flex items-center gap-2 overflow-x-auto no-scrollbar shrink-0">
         {#each filterChips as chip}
           {@const isSelected = activeFilter === chip.key}
+          {@const badgeCount =
+            chip.key === 'unread'
+              ? mailStore.unreadCount
+              : chip.key === 'starred'
+                ? mailStore.starredCount
+                : 0}
           <button
             type="button"
             onclick={() => {
               haptic('selection');
               activeFilter = chip.key;
             }}
-            class="px-3.5 py-1.5 rounded-full text-[12.5px] shrink-0 transition-all active:scale-95 {isSelected
+            class="px-3.5 py-1.5 rounded-full text-[12.5px] shrink-0 transition-all active:scale-95 inline-flex items-center gap-1.5 {isSelected
               ? chip.key === 'all'
                 ? 'bg-text/12 text-text font-semibold border border-transparent'
-                : 'bg-blue-500/18 text-blue-600 dark:text-blue-400 font-semibold border border-transparent'
+                : chip.key === 'starred'
+                  ? 'bg-amber-500/18 text-amber-600 dark:text-amber-400 font-semibold border border-transparent'
+                  : 'bg-blue-500/18 text-blue-600 dark:text-blue-400 font-semibold border border-transparent'
               : 'bg-transparent text-text/85 font-medium border border-border'}"
           >
-            {chip.label}
+            {#if chip.key === 'starred'}
+              <Star size={12} class={isSelected ? 'fill-current' : ''} />
+            {/if}
+            <span>{chip.label}</span>
+            {#if badgeCount > 0}
+              <span class="text-[10.5px] font-bold tabular-nums opacity-85">{badgeCount}</span>
+            {/if}
           </button>
         {/each}
+      </div>
+    {/if}
+
+    {#if isTrashFolder && mailStore.trashCount > 0}
+      <div class="mx-5 mb-2.5 px-3.5 py-2 rounded-2xl bg-surface-elevated border border-border text-xs flex items-center justify-between gap-2 shrink-0">
+        <span class="text-text-muted">Les mails supprimés sont stockés ici.</span>
+        <button
+          type="button"
+          onclick={() => {
+            haptic('medium');
+            mailStore.emptyTrash();
+            showToast('Corbeille vidée');
+          }}
+          class="font-bold text-rose-500 shrink-0 active:scale-95"
+        >
+          Vider
+        </button>
       </div>
     {/if}
 
@@ -707,129 +1053,258 @@
       </div>
     {/if}
 
-    <!-- ================= GROUPED INBOX / SENT LIST WITH PULL-TO-REFRESH ================= -->
-    <PullToRefresh
-      refreshing={isSentFolder ? mailStore.loadingSent : mailStore.loading}
-      onRefresh={() => (isSentFolder ? mailStore.syncSentMails() : mailStore.syncMail())}
-      class="pb-32"
-    >
-      {#if groupedMessages.length === 0}
-        <div class="mx-5 mt-4 rounded-[24px] bg-surface border border-border p-8 text-center space-y-2">
-          {#if isSentFolder}
-            <SendHorizontal size={24} class="mx-auto text-text-faint" />
-          {:else}
-            <Mail size={24} class="mx-auto text-text-faint" />
-          {/if}
-          <div class="text-sm font-bold">
-            {#if mailStore.searchQuery || (!isSentFolder && activeFilter !== 'all')}
-              Aucun mail correspondant
-            {:else if isSentFolder}
-              Aucun message envoyé
-            {:else}
-              Aucun message en cache local
-            {/if}
+    <!-- ================= FOLDER LIST (DRAFTS / INBOX / STARRED / SENT / TRASH) ================= -->
+    {#if isDraftsFolder}
+      <div class="flex-1 overflow-y-auto no-scrollbar touch-scroll pb-32">
+        {#if filteredDrafts.length === 0}
+          <div class="mx-5 mt-4 rounded-[24px] bg-surface border border-border p-8 text-center space-y-2">
+            <FileText size={24} class="mx-auto text-text-faint" />
+            <div class="text-sm font-bold">
+              {mailStore.searchQuery ? 'Aucun brouillon correspondant' : 'Aucun brouillon'}
+            </div>
+            <p class="text-xs text-text-muted">
+              {mailStore.searchQuery
+                ? 'Essaie un autre mot-clé.'
+                : 'Les messages commencés puis fermés sont sauvegardés ici automatiquement.'}
+            </p>
           </div>
-          <p class="text-xs text-text-muted">
-            {#if mailStore.searchQuery || (!isSentFolder && activeFilter !== 'all')}
-              Essaie un autre filtre ou mot-clé.
-            {:else if isSentFolder}
-              Glisse vers le bas pour synchroniser tes messages envoyés.
-            {:else}
-              Glisse vers le bas pour actualiser ta boîte de réception.
-            {/if}
-          </p>
-        </div>
-      {:else}
-        {#each groupedMessages as group (group.label)}
-          <div class="px-5 py-1.5 text-xs font-medium text-text-muted bg-surface-elevated/75 border-y border-border-subtle">
-            {group.label}
-          </div>
-
-          <div class="bg-surface divide-y divide-border-subtle">
-            {#each group.items as msg (msg.uid)}
-              {@const isRead = isSentFolder ? true : mailStore.isMessageRead(msg)}
-              {@const peerLabel = isSentFolder ? (msg.to || 'Destinataire') : msg.from}
-              {@const cat = isSentFolder ? null : categorizeMail(msg)}
-              {@const isMoodle = !isSentFolder && isMoodleOrSystemAvatar(msg)}
-
-              <button
-                type="button"
-                onclick={() => {
-                  haptic();
-                  mailStore.openMessage(msg);
-                }}
-                class="w-full text-left px-5 py-3.5 flex items-start gap-3.5 active:bg-surface-elevated/80 transition-colors"
-              >
-                {#if isMoodle}
-                  <div class="w-11 h-11 rounded-full bg-surface-elevated border border-border-subtle flex items-center justify-center shrink-0 mt-0.5">
-                    <svg viewBox="0 0 32 32" class="w-6 h-6" aria-hidden="true">
-                      <path d="M5 23V14.5c0-2.1 1.4-3.5 3.4-3.5 1.5 0 2.6.7 3.2 1.8.8-1.1 2-1.8 3.5-1.8 2.4 0 3.9 1.5 3.9 4V23h-3.1v-7.2c0-1.3-.6-2.1-1.7-2.1-1.1 0-1.8.8-1.8 2.1V23H9.3v-7.2c0-1.3-.6-2.1-1.7-2.1-1.1 0-1.7.8-1.7 2.1V23H5z" fill="#ea7b15" />
-                      <path d="M3.5 11.2 11.2 8l6.8 2.9-6.8 2.8-7.7-2.5z" fill="#27272a" />
-                      <path d="M5.2 12v3.2" stroke="#27272a" stroke-width="1.3" stroke-linecap="round" />
-                    </svg>
+        {:else}
+          <div class="bg-surface divide-y divide-border-subtle border-y border-border-subtle">
+            {#each filteredDrafts as draft (draft.id)}
+              <div class="w-full flex items-stretch active:bg-surface-elevated/80 transition-colors">
+                <button
+                  type="button"
+                  onclick={() => openDraftCompose(draft)}
+                  class="flex-1 min-w-0 text-left pl-5 pr-2 py-3.5 flex items-start gap-3.5"
+                >
+                  <div class="w-11 h-11 rounded-full bg-surface-elevated border border-border-subtle flex items-center justify-center text-text-muted shrink-0 mt-0.5">
+                    <FileText size={18} />
                   </div>
-                {:else}
-                  <div class="w-11 h-11 rounded-full flex items-center justify-center text-sm font-semibold shrink-0 mt-0.5 {getAvatarPalette(peerLabel)}">
-                    {getInitials(peerLabel)}
-                  </div>
-                {/if}
-
-                <div class="min-w-0 flex-1 space-y-0.5">
-                  <div class="flex items-center justify-between gap-2">
-                    <div class="flex items-center gap-1.5 min-w-0 flex-1">
-                      {#if !isRead}
-                        <span class="w-2 h-2 rounded-full bg-blue-500 shrink-0"></span>
-                      {/if}
-                      <span class="text-[14px] truncate {isRead ? 'font-normal text-text/90' : 'font-semibold text-text'}">
-                        {isSentFolder ? `À : ${peerLabel}` : peerLabel}
+                  <div class="min-w-0 flex-1 space-y-0.5">
+                    <div class="flex items-center justify-between gap-2">
+                      <span class="text-[13.5px] font-semibold truncate text-text">
+                        {draft.to ? `À : ${draft.to}` : '(Sans destinataire)'}
                       </span>
-                      {#if cat && (activeFilter === 'all' || activeFilter === 'unread')}
-                        <span class="px-1.5 py-0.5 rounded-md bg-blue-500/15 text-blue-600 dark:text-blue-400 text-[10px] font-semibold shrink-0 leading-none">
-                          {categoryBadgeLabel(cat)}
-                        </span>
-                      {/if}
+                      <span class="text-[11.5px] text-text-muted shrink-0 tabular-nums">
+                        {formatRowDate(draft.updatedAtIso)}
+                      </span>
                     </div>
-                    <span class="text-[11.5px] text-text-muted shrink-0 tabular-nums">
-                      {formatRowDate(msg.dateIso)}
-                    </span>
-                  </div>
-
-                  <div class="text-[13.5px] leading-snug truncate {isRead ? 'font-semibold text-text/90' : 'font-bold text-text'}">
-                    {msg.subject}
-                  </div>
-
-                  {#if msg.snippet}
-                    <div class="text-[12.5px] text-text-muted truncate">
-                      {msg.snippet}
+                    <div class="text-[13.5px] font-bold leading-snug truncate text-text/90">
+                      {draft.subject || '(Sans objet)'}
                     </div>
-                  {/if}
-                </div>
-              </button>
+                    {#if draft.body.trim()}
+                      <div class="text-[12.5px] text-text-muted truncate">
+                        {draft.body.trim()}
+                      </div>
+                    {/if}
+                  </div>
+                </button>
+                <button
+                  type="button"
+                  onclick={(e) => {
+                    e.stopPropagation();
+                    haptic('medium');
+                    mailStore.deleteDraft(draft.id);
+                    showToast('Brouillon supprimé');
+                  }}
+                  aria-label="Supprimer le brouillon"
+                  class="pr-4 pl-2 flex items-center justify-center shrink-0 text-text-faint hover:text-rose-500 active:scale-90 transition-all"
+                >
+                  <Trash2 size={16} />
+                </button>
+              </div>
             {/each}
           </div>
-        {/each}
-        {#if !isSentFolder && mailStore.hasMoreOlder && mailStore.messages.length > 0}
-          <div class="px-5 pt-4 pb-2 flex justify-center">
-            <button
-              type="button"
-              disabled={mailStore.loadingOlder}
-              onclick={() => {
-                haptic();
-                mailStore.loadOlderMails();
-              }}
-              class="px-5 py-2.5 rounded-full bg-surface border border-border text-xs font-bold text-text inline-flex items-center gap-2 shadow-sm active:scale-95 transition-transform disabled:opacity-60"
-            >
-              {#if mailStore.loadingOlder}
-                <Loader2 size={14} class="animate-spin" />
-                <span>Chargement des anciens mails…</span>
-              {:else}
-                <span>Charger les mails plus anciens</span>
-              {/if}
-            </button>
-          </div>
         {/if}
-      {/if}
-    </PullToRefresh>
+      </div>
+    {:else}
+      <PullToRefresh
+        refreshing={isSentFolder ? mailStore.loadingSent : mailStore.loading}
+        disabled={isTrashFolder}
+        onRefresh={() => (isSentFolder ? mailStore.syncSentMails() : mailStore.syncMail())}
+        class="pb-32"
+      >
+        {#if groupedMessages.length === 0}
+          <div class="mx-5 mt-4 rounded-[24px] bg-surface border border-border p-8 text-center space-y-2">
+            {#if isSentFolder}
+              <SendHorizontal size={24} class="mx-auto text-text-faint" />
+            {:else if activeFolder === 'starred'}
+              <Star size={24} class="mx-auto text-text-faint" />
+            {:else if isTrashFolder}
+              <Trash2 size={24} class="mx-auto text-text-faint" />
+            {:else}
+              <Mail size={24} class="mx-auto text-text-faint" />
+            {/if}
+            <div class="text-sm font-bold">
+              {#if mailStore.searchQuery || (isInboxFolder && activeFilter !== 'all')}
+                Aucun mail correspondant
+              {:else if activeFolder === 'starred'}
+                Aucun mail favori
+              {:else if isTrashFolder}
+                Corbeille vide
+              {:else if isSentFolder}
+                Aucun message envoyé
+              {:else}
+                Aucun message en cache local
+              {/if}
+            </div>
+            <p class="text-xs text-text-muted">
+              {#if mailStore.searchQuery || (isInboxFolder && activeFilter !== 'all')}
+                Essaie un autre filtre ou mot-clé.
+              {:else if activeFolder === 'starred'}
+                Appuie sur l'étoile d'un mail pour le retrouver ici rapidement.
+              {:else if isTrashFolder}
+                Les mails supprimés apparaîtront ici avant d'être effacés définitivement.
+              {:else if isSentFolder}
+                Glisse vers le bas pour synchroniser tes messages envoyés.
+              {:else}
+                Glisse vers le bas pour actualiser ta boîte de réception.
+              {/if}
+            </p>
+          </div>
+        {:else}
+          {#each groupedMessages as group (group.label)}
+            <div class="px-5 py-1.5 text-xs font-medium text-text-muted bg-surface-elevated/75 border-y border-border-subtle">
+              {group.label}
+            </div>
+
+            <div class="bg-surface divide-y divide-border-subtle">
+              {#each group.items as msg (msg.uid)}
+                {@const isRead = isSentFolder || isTrashFolder ? true : mailStore.isMessageRead(msg)}
+                {@const peerLabel = isSentFolder ? (msg.to || 'Destinataire') : msg.from}
+                {@const cat = isSentFolder || isTrashFolder ? null : categorizeMail(msg)}
+                {@const isMoodle = !isSentFolder && isMoodleOrSystemAvatar(msg)}
+                {@const starred = !isSentFolder && !isTrashFolder && mailStore.isStarred(msg)}
+
+                <div class="w-full flex items-stretch active:bg-surface-elevated/80 transition-colors">
+                  <button
+                    type="button"
+                    onclick={() => {
+                      haptic();
+                      mailStore.openMessage(msg);
+                    }}
+                    class="flex-1 min-w-0 text-left pl-5 {isSentFolder ? 'pr-5' : 'pr-2'} py-3.5 flex items-start gap-3.5"
+                  >
+                    {#if isMoodle}
+                      <div class="w-11 h-11 rounded-full bg-surface-elevated border border-border-subtle flex items-center justify-center shrink-0 mt-0.5">
+                        <svg viewBox="0 0 32 32" class="w-6 h-6" aria-hidden="true">
+                          <path d="M5 23V14.5c0-2.1 1.4-3.5 3.4-3.5 1.5 0 2.6.7 3.2 1.8.8-1.1 2-1.8 3.5-1.8 2.4 0 3.9 1.5 3.9 4V23h-3.1v-7.2c0-1.3-.6-2.1-1.7-2.1-1.1 0-1.8.8-1.8 2.1V23H9.3v-7.2c0-1.3-.6-2.1-1.7-2.1-1.1 0-1.7.8-1.7 2.1V23H5z" fill="#ea7b15" />
+                          <path d="M3.5 11.2 11.2 8l6.8 2.9-6.8 2.8-7.7-2.5z" fill="#27272a" />
+                          <path d="M5.2 12v3.2" stroke="#27272a" stroke-width="1.3" stroke-linecap="round" />
+                        </svg>
+                      </div>
+                    {:else}
+                      <div class="w-11 h-11 rounded-full flex items-center justify-center text-sm font-semibold shrink-0 mt-0.5 {getAvatarPalette(peerLabel)}">
+                        {getInitials(peerLabel)}
+                      </div>
+                    {/if}
+
+                    <div class="min-w-0 flex-1 space-y-0.5">
+                      <div class="flex items-center justify-between gap-2">
+                        <div class="flex items-center gap-1.5 min-w-0 flex-1">
+                          {#if !isRead}
+                            <span class="w-2 h-2 rounded-full bg-blue-500 shrink-0"></span>
+                          {/if}
+                          <span class="text-[14px] truncate {isRead ? 'font-normal text-text/90' : 'font-semibold text-text'}">
+                            {isSentFolder ? `À : ${peerLabel}` : peerLabel}
+                          </span>
+                          {#if cat && (activeFilter === 'all' || activeFilter === 'unread' || activeFilter === 'starred' || activeFolder === 'starred')}
+                            <span class="px-1.5 py-0.5 rounded-md bg-blue-500/15 text-blue-600 dark:text-blue-400 text-[10px] font-semibold shrink-0 leading-none">
+                              {categoryBadgeLabel(cat)}
+                            </span>
+                          {/if}
+                        </div>
+                        <span class="text-[11.5px] text-text-muted shrink-0 tabular-nums">
+                          {formatRowDate(msg.dateIso)}
+                        </span>
+                      </div>
+
+                      <div class="text-[13.5px] leading-snug truncate {isRead ? 'font-semibold text-text/90' : 'font-bold text-text'}">
+                        {msg.subject}
+                      </div>
+
+                      {#if msg.snippet}
+                        <div class="text-[12.5px] text-text-muted truncate">
+                          {msg.snippet}
+                        </div>
+                      {/if}
+                    </div>
+                  </button>
+
+                  {#if isTrashFolder}
+                    <div class="pr-3 pl-1 flex items-center gap-1 shrink-0">
+                      <button
+                        type="button"
+                        onclick={(e) => {
+                          e.stopPropagation();
+                          haptic();
+                          mailStore.restoreFromTrash(msg);
+                          showToast('Message restauré');
+                        }}
+                        aria-label="Restaurer"
+                        title="Restaurer"
+                        class="p-2 rounded-full text-text-muted hover:text-text active:scale-90 transition-all"
+                      >
+                        <RotateCcw size={15} />
+                      </button>
+                      <button
+                        type="button"
+                        onclick={(e) => {
+                          e.stopPropagation();
+                          haptic('medium');
+                          mailStore.deletePermanently(msg);
+                          showToast('Supprimé définitivement');
+                        }}
+                        aria-label="Supprimer définitivement"
+                        title="Supprimer définitivement"
+                        class="p-2 rounded-full text-text-faint hover:text-rose-500 active:scale-90 transition-all"
+                      >
+                        <Trash2 size={15} />
+                      </button>
+                    </div>
+                  {:else if !isSentFolder}
+                    <button
+                      type="button"
+                      onclick={(e) => {
+                        e.stopPropagation();
+                        haptic('selection');
+                        mailStore.toggleStar(msg);
+                      }}
+                      aria-label={starred ? 'Retirer des favoris' : 'Ajouter aux favoris'}
+                      class="pr-4 pl-1.5 flex items-center justify-center shrink-0 active:scale-90 transition-transform {starred
+                        ? 'text-amber-500'
+                        : 'text-text-faint hover:text-text-muted'}"
+                    >
+                      <Star size={16} class={starred ? 'fill-amber-500' : ''} />
+                    </button>
+                  {/if}
+                </div>
+              {/each}
+            </div>
+          {/each}
+          {#if isInboxFolder && mailStore.hasMoreOlder && mailStore.messages.length > 0}
+            <div class="px-5 pt-4 pb-2 flex justify-center">
+              <button
+                type="button"
+                disabled={mailStore.loadingOlder}
+                onclick={() => {
+                  haptic();
+                  mailStore.loadOlderMails();
+                }}
+                class="px-5 py-2.5 rounded-full bg-surface border border-border text-xs font-bold text-text inline-flex items-center gap-2 shadow-sm active:scale-95 transition-transform disabled:opacity-60"
+              >
+                {#if mailStore.loadingOlder}
+                  <Loader2 size={14} class="animate-spin" />
+                  <span>Chargement des anciens mails…</span>
+                {:else}
+                  <span>Charger les mails plus anciens</span>
+                {/if}
+              </button>
+            </div>
+          {/if}
+        {/if}
+      </PullToRefresh>
+    {/if}
 
     <!-- Floating Compose Button -->
     <button
@@ -847,26 +1322,220 @@
     </button>
   {/if}
 
+  <!-- ================= FOLDER DRAWER MENU (3 LINES BUTTON) ================= -->
+  {#if showFolderDrawer}
+    <button
+      type="button"
+      onclick={() => (showFolderDrawer = false)}
+      aria-label="Fermer le menu des dossiers"
+      class="fixed inset-0 bg-black/45 backdrop-blur-[2px] z-40"
+    ></button>
+    <aside
+      aria-label="Dossiers de messagerie"
+      class="fixed top-0 right-0 bottom-0 w-[275px] max-w-[82vw] z-50 bg-surface text-text border-l border-border shadow-2xl flex flex-col pt-safe pb-24"
+    >
+      <div class="px-5 pt-5 pb-4 flex items-center justify-between border-b border-border-subtle">
+        <div class="min-w-0">
+          <div class="text-base font-bold tracking-tight">Messagerie</div>
+          <div class="text-[11px] text-text-muted truncate">
+            {mailStore.fromAddress || mailStore.username || 'Lyon 1'}
+          </div>
+        </div>
+        <button
+          type="button"
+          onclick={() => (showFolderDrawer = false)}
+          aria-label="Fermer"
+          class="p-1.5 rounded-full bg-surface-elevated text-text-muted active:scale-95"
+        >
+          <X size={16} />
+        </button>
+      </div>
+
+      <nav class="flex-1 overflow-y-auto no-scrollbar px-3 py-3 space-y-1 text-[13px]">
+        <button
+          type="button"
+          onclick={() => switchFolder('inbox')}
+          class="w-full px-3.5 py-2.5 rounded-2xl flex items-center justify-between gap-2 font-semibold transition-colors {mailStore.activeFolder === 'inbox'
+            ? 'bg-primary text-primary-fg'
+            : 'text-text hover:bg-surface-elevated'}"
+        >
+          <span class="flex items-center gap-3">
+            <Inbox size={16} />
+            <span>Boîte de réception</span>
+          </span>
+          {#if mailStore.unreadCount > 0}
+            <span class="px-2 py-0.5 rounded-full text-[11px] font-bold tabular-nums {mailStore.activeFolder === 'inbox'
+              ? 'bg-primary-fg/20 text-primary-fg'
+              : 'bg-blue-500/15 text-blue-600 dark:text-blue-400'}">
+              {mailStore.unreadCount}
+            </span>
+          {/if}
+        </button>
+
+        <button
+          type="button"
+          onclick={() => switchFolder('starred')}
+          class="w-full px-3.5 py-2.5 rounded-2xl flex items-center justify-between gap-2 font-semibold transition-colors {mailStore.activeFolder === 'starred'
+            ? 'bg-primary text-primary-fg'
+            : 'text-text hover:bg-surface-elevated'}"
+        >
+          <span class="flex items-center gap-3">
+            <Star size={16} class={mailStore.activeFolder === 'starred' ? 'fill-current' : ''} />
+            <span>Favoris</span>
+          </span>
+          {#if mailStore.starredCount > 0}
+            <span class="text-[11px] font-bold tabular-nums opacity-80">{mailStore.starredCount}</span>
+          {/if}
+        </button>
+
+        <button
+          type="button"
+          onclick={() => switchFolder('drafts')}
+          class="w-full px-3.5 py-2.5 rounded-2xl flex items-center justify-between gap-2 font-semibold transition-colors {mailStore.activeFolder === 'drafts'
+            ? 'bg-primary text-primary-fg'
+            : 'text-text hover:bg-surface-elevated'}"
+        >
+          <span class="flex items-center gap-3">
+            <FileText size={16} />
+            <span>Brouillons</span>
+          </span>
+          {#if mailStore.draftsCount > 0}
+            <span class="text-[11px] font-bold tabular-nums opacity-80">{mailStore.draftsCount}</span>
+          {/if}
+        </button>
+
+        <button
+          type="button"
+          onclick={() => switchFolder('sent')}
+          class="w-full px-3.5 py-2.5 rounded-2xl flex items-center justify-between gap-2 font-semibold transition-colors {mailStore.activeFolder === 'sent'
+            ? 'bg-primary text-primary-fg'
+            : 'text-text hover:bg-surface-elevated'}"
+        >
+          <span class="flex items-center gap-3">
+            <SendHorizontal size={16} />
+            <span>Envoyés</span>
+          </span>
+          {#if mailStore.sentMessages.length > 0}
+            <span class="text-[11px] font-bold tabular-nums opacity-80">{mailStore.sentMessages.length}</span>
+          {/if}
+        </button>
+
+        <button
+          type="button"
+          onclick={() => switchFolder('trash')}
+          class="w-full px-3.5 py-2.5 rounded-2xl flex items-center justify-between gap-2 font-semibold transition-colors {mailStore.activeFolder === 'trash'
+            ? 'bg-primary text-primary-fg'
+            : 'text-text hover:bg-surface-elevated'}"
+        >
+          <span class="flex items-center gap-3">
+            <Trash2 size={16} />
+            <span>Corbeille</span>
+          </span>
+          {#if mailStore.trashCount > 0}
+            <span class="text-[11px] font-bold tabular-nums opacity-80">{mailStore.trashCount}</span>
+          {/if}
+        </button>
+
+        <div class="my-3 border-t border-border-subtle"></div>
+
+        <button
+          type="button"
+          onclick={() => {
+            showFolderDrawer = false;
+            haptic();
+            openNewCompose();
+          }}
+          class="w-full px-3.5 py-2.5 rounded-2xl text-left flex items-center gap-3 hover:bg-surface-elevated font-semibold text-text"
+        >
+          <PenLine size={15} />
+          <span>Nouveau message</span>
+        </button>
+
+        {#if mailStore.activeFolder === 'inbox'}
+          <button
+            type="button"
+            onclick={() => {
+              showFolderDrawer = false;
+              haptic();
+              mailStore.markAllAsRead();
+              showToast('Tous les mails marqués comme lus');
+            }}
+            class="w-full px-3.5 py-2.5 rounded-2xl text-left flex items-center gap-3 hover:bg-surface-elevated font-semibold text-text"
+          >
+            <CheckCheck size={15} />
+            <span>Tout marquer comme lu</span>
+          </button>
+        {/if}
+
+        {#if mailStore.trashCount > 0}
+          <button
+            type="button"
+            onclick={() => {
+              showFolderDrawer = false;
+              haptic('medium');
+              mailStore.emptyTrash();
+              showToast('Corbeille vidée');
+            }}
+            class="w-full px-3.5 py-2.5 rounded-2xl text-left flex items-center gap-3 hover:bg-rose-500/10 text-rose-500 font-semibold"
+          >
+            <Trash2 size={15} />
+            <span>Vider la corbeille</span>
+          </button>
+        {/if}
+      </nav>
+
+      <div class="px-3 pt-2 border-t border-border-subtle">
+        <button
+          type="button"
+          onclick={() => {
+            showFolderDrawer = false;
+            haptic('medium');
+            mailStore.disconnect();
+          }}
+          class="w-full px-3.5 py-2.5 rounded-2xl text-left flex items-center gap-3 hover:bg-rose-500/10 text-rose-500 font-semibold text-[13px]"
+        >
+          <LogOut size={15} />
+          <span>Déconnecter la boîte mail</span>
+        </button>
+      </div>
+    </aside>
+  {/if}
+
   <!-- ================= COMPOSE EMAIL MODAL ================= -->
   {#if showCompose}
     <button
       type="button"
-      onclick={() => (showCompose = false)}
+      onclick={closeComposeWithAutoDraft}
       aria-label="Fermer"
       class="fixed inset-0 bg-black/55 backdrop-blur-[3px] z-40"
     ></button>
     <div class="fixed inset-x-0 bottom-0 sm:left-1/2 sm:-translate-x-1/2 sm:max-w-md z-50 bg-surface text-text border-t sm:border border-border rounded-t-[30px] sm:rounded-[30px] sm:bottom-6 p-5 pb-24 sm:pb-7 sheet-enter shadow-2xl max-h-[92dvh] flex flex-col">
       <div class="w-10 h-1 rounded-full mx-auto mb-3.5 bg-text/20 shrink-0"></div>
       <div class="flex items-center justify-between gap-2 mb-3 shrink-0">
-        <h2 class="text-base font-bold tracking-tight">Nouveau message</h2>
-        <button
-          type="button"
-          onclick={() => (showCompose = false)}
-          aria-label="Fermer"
-          class="p-1.5 rounded-full bg-surface-elevated text-text-muted"
-        >
-          <X size={16} />
-        </button>
+        <h2 class="text-base font-bold tracking-tight">
+          {composeMode === 'reply' ? 'Répondre' : composeMode === 'forward' ? 'Transférer' : editingDraftId ? 'Brouillon' : 'Nouveau message'}
+        </h2>
+        <div class="flex items-center gap-1.5">
+          {#if editingDraftId || composeTo.trim() || composeSubject.trim() || composeBody.trim()}
+            <button
+              type="button"
+              onclick={discardCurrentDraft}
+              aria-label="Supprimer le brouillon"
+              title="Supprimer le brouillon"
+              class="p-1.5 rounded-full bg-surface-elevated text-text-muted hover:text-rose-500 active:scale-95"
+            >
+              <Trash2 size={15} />
+            </button>
+          {/if}
+          <button
+            type="button"
+            onclick={closeComposeWithAutoDraft}
+            aria-label="Fermer et enregistrer en brouillon"
+            class="p-1.5 rounded-full bg-surface-elevated text-text-muted active:scale-95"
+          >
+            <X size={16} />
+          </button>
+        </div>
       </div>
 
       {#if composeError}
@@ -926,6 +1595,17 @@
           class="w-full px-3.5 py-3 rounded-2xl bg-surface-elevated border border-border outline-none font-medium text-sm leading-relaxed resize-none focus:border-text/40"
         ></textarea>
 
+        {#if composeMode === 'reply' && replyQuotedText && !quoteInserted}
+          <button
+            type="button"
+            onclick={insertReplyQuote}
+            class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-surface-elevated border border-border text-[11px] font-semibold text-text-muted hover:text-text active:scale-95 transition-all"
+          >
+            <Quote size={12} />
+            <span>Inclure le message original</span>
+          </button>
+        {/if}
+
         <div class="pt-1 flex gap-2">
           <button
             type="submit"
@@ -942,13 +1622,93 @@
           </button>
           <button
             type="button"
-            onclick={() => (showCompose = false)}
+            onclick={closeComposeWithAutoDraft}
             class="px-5 py-3 rounded-full bg-surface-elevated text-text-muted text-xs font-semibold active:scale-95 transition-transform"
           >
-            Annuler
+            Brouillon
           </button>
         </div>
       </form>
+    </div>
+  {/if}
+
+  <!-- ================= EXTERNAL LINK ANTI-PHISHING CONFIRMATION SHEET ================= -->
+  {#if pendingExternalLink}
+    {@const link = pendingExternalLink}
+    <button
+      type="button"
+      onclick={() => (pendingExternalLink = null)}
+      aria-label="Fermer"
+      class="fixed inset-0 bg-black/55 backdrop-blur-[3px] z-40"
+    ></button>
+    <div class="fixed inset-x-0 bottom-0 sm:left-1/2 sm:-translate-x-1/2 sm:max-w-md z-50 bg-surface text-text border-t sm:border border-border rounded-t-[30px] sm:rounded-[30px] sm:bottom-6 p-5 pb-24 sm:pb-7 sheet-enter shadow-2xl space-y-3.5">
+      <div class="w-10 h-1 rounded-full mx-auto bg-text/20"></div>
+      <div class="flex items-center justify-between gap-2">
+        <h2 class="text-base font-bold tracking-tight">Ouvrir ce lien externe ?</h2>
+        <button
+          type="button"
+          onclick={() => (pendingExternalLink = null)}
+          aria-label="Fermer"
+          class="p-1.5 rounded-full bg-surface-elevated text-text-muted"
+        >
+          <X size={16} />
+        </button>
+      </div>
+
+      {#if link.isPunycode}
+        <div class="p-3 rounded-2xl bg-rose-500/12 border border-rose-500/30 text-rose-500 text-xs flex items-start gap-2">
+          <ShieldAlert size={15} class="shrink-0 mt-0.5" />
+          <span><strong>Domaine internationalisé (Punycode) détecté.</strong> Vérifie attentivement l'adresse avant de saisir des identifiants.</span>
+        </div>
+      {:else if link.isLyon1}
+        <div class="p-3 rounded-2xl bg-emerald-500/12 border border-emerald-500/30 text-emerald-600 dark:text-emerald-400 text-xs flex items-start gap-2">
+          <ShieldCheck size={15} class="shrink-0 mt-0.5" />
+          <span>Domaine officiel <strong>Université Lyon 1</strong> vérifié (HTTPS). S'ouvre dans ton navigateur externe, jamais dans Douapp.</span>
+        </div>
+      {:else}
+        <div class="p-3 rounded-2xl bg-amber-500/12 border border-amber-500/30 text-amber-600 dark:text-amber-400 text-xs flex items-start gap-2">
+          <ShieldAlert size={15} class="shrink-0 mt-0.5" />
+          <span><strong>Site externe à Lyon 1.</strong> Ne saisis jamais ton mot de passe CAS sur un domaine autre que <strong>cas.univ-lyon1.fr</strong>.</span>
+        </div>
+      {/if}
+
+      <div class="p-3 rounded-2xl bg-surface-elevated border border-border space-y-1">
+        <div class="text-[11px] text-text-muted">Domaine de destination</div>
+        <div class="text-sm font-bold font-mono break-all text-text">{link.hostname}</div>
+        <div class="text-[11px] text-text-muted break-all line-clamp-3 pt-0.5">{link.href}</div>
+      </div>
+
+      <div class="flex gap-2 pt-1">
+        <a
+          href={link.href}
+          target="_blank"
+          rel="noopener noreferrer"
+          referrerpolicy="no-referrer"
+          onclick={() => {
+            haptic('medium');
+            setTimeout(() => {
+              pendingExternalLink = null;
+            }, 80);
+          }}
+          class="flex-1 py-3 rounded-full bg-primary text-primary-fg text-xs font-bold flex items-center justify-center gap-2 active:scale-95 transition-transform shadow-sm"
+        >
+          <ExternalLink size={14} />
+          <span>Ouvrir dans le navigateur</span>
+        </a>
+        <button
+          type="button"
+          onclick={() => copyExternalLink(link.href)}
+          class="px-4 py-3 rounded-full bg-surface-elevated border border-border text-xs font-semibold text-text inline-flex items-center gap-1.5 active:scale-95 transition-transform"
+        >
+          {#if copiedLink}
+            <Check size={13} class="text-emerald-500" />
+            <span>Copié</span>
+          {:else}
+            <Copy size={13} />
+            <span>Copier</span>
+          {/if}
+        </button>
+      </div>
     </div>
   {/if}
 </div>

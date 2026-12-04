@@ -9,3 +9,15 @@ export interface MailMessage {
   snippet: string;
   body: string;
 }
+
+export type MailFolder = 'inbox' | 'starred' | 'drafts' | 'sent' | 'trash';
+
+export interface MailDraft {
+  id: string;
+  to: string;
+  subject: string;
+  body: string;
+  fromAddress?: string;
+  mode: 'new' | 'reply' | 'forward';
+  updatedAtIso: string;
+}

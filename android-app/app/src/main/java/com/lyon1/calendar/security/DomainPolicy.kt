@@ -83,6 +83,33 @@ object DomainPolicy {
         return raw.startsWith("$LOCAL_ASSET_ORIGIN/")
     }
 
+    private val IPV4_LITERAL_REGEX = Regex("^\\d{1,3}(\\.\\d{1,3}){3}$")
+
+    /**
+     * Validates an untrusted URL clicked inside an email before handing it to an external browser:
+     * - HTTPS only on standard port 443
+     * - No embedded credentials (blocks https://cas.univ-lyon1.fr@evil.example phishing)
+     * - No control characters, backslashes, or oversized payloads
+     * - Public domain name only (rejects localhost, private ranges, .local/.internal, and raw IP literals)
+     */
+    fun isSafeExternalBrowserUrl(url: String?): Boolean {
+        val raw = url?.trim() ?: return false
+        if (raw.isEmpty() || raw.length > 2048 || raw.any { it <= ' ' || it == '\\' }) return false
+        val parsed = raw.toHttpUrlOrNull() ?: return false
+        if (parsed.scheme != "https" || parsed.port != 443 ||
+            parsed.username.isNotEmpty() || parsed.password.isNotEmpty()
+        ) return false
+        val host = parsed.host.trim().lowercase().trimEnd('.')
+        if (host.isEmpty() || !host.contains('.') ||
+            PRIVATE_HOST_REGEX.matches(host) ||
+            IPV4_LITERAL_REGEX.matches(host) ||
+            host.contains(':') ||
+            host.endsWith(".local") ||
+            host.endsWith(".internal")
+        ) return false
+        return true
+    }
+
     fun normalizeCalendarUrl(rawInput: String?): String {
         var url = (rawInput ?: "").trim().trim('"', '\'').replace("&amp;", "&", ignoreCase = true)
         if (url.startsWith("webcal://", ignoreCase = true)) {

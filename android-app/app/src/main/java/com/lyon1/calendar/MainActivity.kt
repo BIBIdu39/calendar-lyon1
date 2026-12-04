@@ -179,10 +179,11 @@ class MainActivity : AppCompatActivity() {
                     return false
                 }
                 if (DomainPolicy.isAllowedGithubReleaseDownloadUrl(url)) {
-                    try {
-                        startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
-                    } catch (_: Exception) {
-                    }
+                    openSafeExternalBrowser(url)
+                    return true
+                }
+                if (request.hasGesture() && DomainPolicy.isSafeExternalBrowserUrl(url)) {
+                    openSafeExternalBrowser(url)
                     return true
                 }
                 SafeLog.w("Blocked external navigation inside main WebView")
@@ -195,7 +196,7 @@ class MainActivity : AppCompatActivity() {
                 webView.evaluateJavascript(
                     "(function(){ return Boolean(window.__douappHandleBack && window.__douappHandleBack()); })()"
                 ) { result ->
-                    if (result == "true") return@evaluateJavascript
+                    if (result?.trim() == "true") return@evaluateJavascript
                     if (webView.canGoBack()) {
                         webView.goBack()
                     } else {
@@ -211,6 +212,17 @@ class MainActivity : AppCompatActivity() {
             webView.restoreState(savedInstanceState)
         } else {
             webView.loadUrl("${DomainPolicy.LOCAL_ASSET_ORIGIN}/")
+        }
+    }
+
+    private fun openSafeExternalBrowser(validatedHttpsUrl: String) {
+        try {
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(validatedHttpsUrl.trim())).apply {
+                addCategory(Intent.CATEGORY_BROWSABLE)
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK
+            }
+            startActivity(intent)
+        } catch (_: Exception) {
         }
     }
 

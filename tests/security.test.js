@@ -188,7 +188,10 @@ test('web discards delayed account data after logout or mailbox replacement', { 
   const { nativeBridge } = await import('../src/lib/native-bridge.ts');
   const storage = new Map([
     ['ladouapp_dev_setup', JSON.stringify({ hasAdeUrl: true })],
-    ['douapp_web_mail_cfg', JSON.stringify({ enabled: true, username: 'first', host: 'mail.test', port: 993 })]
+    ['douapp_web_mail_cfg', JSON.stringify({ enabled: true, username: 'first', host: 'mail.test', port: 993 })],
+    ['douapp_mail_starred_uids', JSON.stringify([42])],
+    ['douapp_mail_trash_uids', JSON.stringify([99])],
+    ['douapp_mail_drafts', JSON.stringify([{ id: 'draft-1', to: 'prof@univ-lyon1.fr', subject: 'Test', body: 'Secret', mode: 'new', updatedAtIso: '2026-12-04T20:00:00Z' }])]
   ]);
   t.mock.method(globalThis, 'fetch', async (_path, request) => {
     const { action } = JSON.parse(request.body);
@@ -228,6 +231,9 @@ test('web discards delayed account data after logout or mailbox replacement', { 
   const loadingInbox = nativeBridge.fetchOlderMails(100);
   await Promise.all([calendar.started, oldInbox.started]);
   assert.equal((await nativeBridge.logoutAll()).ok, true);
+  assert.equal(storage.has('douapp_mail_starred_uids'), false);
+  assert.equal(storage.has('douapp_mail_trash_uids'), false);
+  assert.equal(storage.has('douapp_mail_drafts'), false);
   await nativeBridge.configureMail('mail.test', 993, 'second', 'fake-password');
   calendar.respond({ ok: true, content: 'BEGIN:VCALENDAR\nEND:VCALENDAR' });
   oldInbox.respond({ ok: true, messages: [{ uid: 1, subject: 'Previous account' }] });
@@ -323,4 +329,40 @@ test('lyon1 import and fetch_ics enforce rate limits before outbound or session 
   }, icsRes);
   assert.equal(icsRes.code, 429);
   assert.equal(evalCalls, 2);
+});
+
+test('validateExternalMailUrl and sanitizeMailAddress reject phishing, non-HTTPS, private and injection vectors', async () => {
+  const { validateExternalMailUrl, sanitizeMailAddress } = await import('../src/lib/domain-policy.ts');
+
+  const lyon1 = validateExternalMailUrl('http://tomuss.univ-lyon1.fr/S/2026');
+  assert.ok(lyon1);
+  assert.equal(lyon1.href, 'https://tomuss.univ-lyon1.fr/S/2026');
+  assert.equal(lyon1.isLyon1, true);
+  assert.equal(lyon1.isPunycode, false);
+
+  const external = validateExternalMailUrl('https://moodle.example.org/course/view.php?id=12');
+  assert.ok(external);
+  assert.equal(external.isLyon1, false);
+  assert.equal(external.hostname, 'moodle.example.org');
+
+  const punycode = validateExternalMailUrl('https://xn--unv-lyon1-9db.fr/cas');
+  assert.ok(punycode);
+  assert.equal(punycode.isLyon1, false);
+  assert.equal(punycode.isPunycode, true);
+
+  // Blocked schemes, userinfo phishing, non-standard ports, private hosts & raw IP literals
+  assert.equal(validateExternalMailUrl('http://evil.example.org/login'), null);
+  assert.equal(validateExternalMailUrl('javascript:alert(1)'), null);
+  assert.equal(validateExternalMailUrl('intent://scan/#Intent;scheme=zxing;end'), null);
+  assert.equal(validateExternalMailUrl('https://cas.univ-lyon1.fr@evil.example.org/cas'), null);
+  assert.equal(validateExternalMailUrl('https://user:secret@univ-lyon1.fr/'), null);
+  assert.equal(validateExternalMailUrl('https://example.org:8443/path'), null);
+  assert.equal(validateExternalMailUrl('https://localhost/admin'), null);
+  assert.equal(validateExternalMailUrl('https://192.168.1.10/router'), null);
+  assert.equal(validateExternalMailUrl('https://93.184.216.34/phish'), null);
+  assert.equal(validateExternalMailUrl('https://intranet.local/doc'), null);
+
+  assert.equal(sanitizeMailAddress('prof.dupont@univ-lyon1.fr'), 'prof.dupont@univ-lyon1.fr');
+  assert.equal(sanitizeMailAddress('victim@univ-lyon1.fr\r\nBcc:evil@attacker.org'), null);
+  assert.equal(sanitizeMailAddress('a@b.fr,c@d.fr'), null);
 });

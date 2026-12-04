@@ -39,4 +39,27 @@ declare global {
 
 if (typeof window !== 'undefined') {
   window.__douappHandleBack = dispatchNativeBack;
+
+  // In mobile browser / PWA mode, intercept hardware/gesture Back via History API
+  // so closing a mail, modal, filter or switching tabs does not immediately exit the app.
+  if (!nativeBridge.isAndroid() && typeof window.history?.pushState === 'function') {
+    const SENTINEL = { __douappBackSentinel: true };
+    const ensureSentinel = () => {
+      try {
+        if (!window.history.state?.__douappBackSentinel) {
+          window.history.pushState(SENTINEL, '');
+        }
+      } catch {
+        // Ignore history restrictions
+      }
+    };
+
+    ensureSentinel();
+
+    window.addEventListener('popstate', () => {
+      if (dispatchNativeBack()) {
+        ensureSentinel();
+      }
+    });
+  }
 }

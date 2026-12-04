@@ -203,8 +203,16 @@ function captureWebScope(mail = false): () => boolean {
     && (!mail || mailRevision === readWebRevision(WEB_MAIL_REVISION));
 }
 
+const MAIL_METADATA_KEYS = [
+  'douapp_mail_read_uids',
+  'douapp_mail_starred_uids',
+  'douapp_mail_trash_uids',
+  'douapp_mail_deleted_uids',
+  'douapp_mail_drafts'
+];
+
 function clearWebMailCache(): void {
-  for (const key of [DEV_KEYS.MAILS_JSON, DEV_KEYS.SENT_MAILS_JSON, 'douapp_mail_read_uids']) {
+  for (const key of [DEV_KEYS.MAILS_JSON, DEV_KEYS.SENT_MAILS_JSON, ...MAIL_METADATA_KEYS]) {
     localStorage.removeItem(key);
   }
 }
@@ -1043,7 +1051,9 @@ export const nativeBridge = {
     if (typeof localStorage !== 'undefined') {
       advanceWebRevision(WEB_SESSION_REVISION);
       Object.values(DEV_KEYS).forEach((k) => localStorage.removeItem(k));
-      localStorage.removeItem('douapp_mail_read_uids');
+      for (const key of MAIL_METADATA_KEYS) {
+        localStorage.removeItem(key);
+      }
     }
     return { ok: true, bootstrap: this.getBootstrapState() };
   },

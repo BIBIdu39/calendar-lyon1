@@ -66,4 +66,21 @@ class FeedCompatibilityTest {
             with(Lyon1HttpClient) { oversizedBody.readBounded(1024L) }
         }
     }
+
+    @Test
+    fun externalBrowserPolicyAllowsPublicHttpsAndBlocksPhishingOrLocalTargets() {
+        assertTrue(DomainPolicy.isSafeExternalBrowserUrl("https://tomuss.univ-lyon1.fr/"))
+        assertTrue(DomainPolicy.isSafeExternalBrowserUrl("https://moodle.example.org/course?id=42"))
+
+        assertFalse(DomainPolicy.isSafeExternalBrowserUrl("http://moodle.example.org/"))
+        assertFalse(DomainPolicy.isSafeExternalBrowserUrl("javascript:alert(1)"))
+        assertFalse(DomainPolicy.isSafeExternalBrowserUrl("intent://evil#Intent;scheme=https;end"))
+        assertFalse(DomainPolicy.isSafeExternalBrowserUrl("file:///android_asset/index.html"))
+        assertFalse(DomainPolicy.isSafeExternalBrowserUrl("https://cas.univ-lyon1.fr@evil.example.org/cas"))
+        assertFalse(DomainPolicy.isSafeExternalBrowserUrl("https://moodle.example.org:8443/"))
+        assertFalse(DomainPolicy.isSafeExternalBrowserUrl("https://localhost/"))
+        assertFalse(DomainPolicy.isSafeExternalBrowserUrl("https://192.168.1.1/"))
+        assertFalse(DomainPolicy.isSafeExternalBrowserUrl("https://93.184.216.34/"))
+        assertFalse(DomainPolicy.isSafeExternalBrowserUrl("https://printer.local/"))
+    }
 }
