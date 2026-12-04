@@ -39,8 +39,25 @@ function decodeHtmlEntities(input) {
   });
 }
 
+export function normalizePlainText(raw) {
+  return String(raw || '')
+    .replace(/\r\n/g, '\n')
+    .replace(/\r/g, '\n')
+    .replace(/\[cid:[^\]]+\]/gi, '')
+    .replace(/<mailto:([^>\s]+)>/gi, '$1')
+    .replace(/[\u200B-\u200D\uFEFF\u00AD]/g, '')
+    .replace(/[ \t\f\u00A0]+/g, ' ')
+    .replace(/ *\n */g, '\n')
+    .replace(/(?:\s*·\s*){2,}/g, ' · ')
+    .replace(/^(?:·\s*)+|(?:\s*·)+$/gm, '')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
 export function stripHtml(html) {
   const withoutBlocks = String(html || '')
+    .replace(/\r\n/g, '\n')
+    .replace(/\r/g, '\n')
     .replace(/<!--\[if\b[\s\S]*?<!\[endif\]-->/gi, ' ')
     .replace(/<!--[\s\S]*?-->/g, ' ')
     .replace(/<head\b[^>]*>[\s\S]*?<\/head>/gi, ' ')
@@ -49,17 +66,15 @@ export function stripHtml(html) {
     .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, ' ')
     .replace(/<title\b[^>]*>[\s\S]*?<\/title>/gi, ' ')
     .replace(/<noscript\b[^>]*>[\s\S]*?<\/noscript>/gi, ' ')
+    .replace(/>\s*\n\s*</g, '><')
+    .replace(/<img\b[^>]*>/gi, '')
     .replace(/<br\s*\/?>/gi, '\n')
-    .replace(/<\/(?:p|div|li|tr|h[1-6]|blockquote|section|article)>/gi, '\n')
+    .replace(/<\/(?:td|th)>\s*<(?:td|th)\b[^>]*>/gi, ' · ')
+    .replace(/(?:<\/(?:p|div|li|tr|h[1-6]|blockquote|section|article|table)>)+/gi, '\n')
     .replace(/<li\b[^>]*>/gi, '\n• ')
     .replace(/<[^>]+>/g, ' ');
 
-  return decodeHtmlEntities(withoutBlocks)
-    .replace(/[\u200B-\u200D\uFEFF\u00AD]/g, '')
-    .replace(/[ \t\f\r\u00A0]+/g, ' ')
-    .replace(/ *\n */g, '\n')
-    .replace(/\n{3,}/g, '\n\n')
-    .trim();
+  return normalizePlainText(decodeHtmlEntities(withoutBlocks));
 }
 
 export function decodeQuotedPrintable(input) {
@@ -109,7 +124,7 @@ function extractReadableTextFromSource(rawBuffer) {
         pBody = decodeQuotedPrintable(pBody);
       }
       if (ct.includes('text/plain') && pBody.trim()) {
-        return pBody.trim().slice(0, MAX_BODY_CHARS);
+        return normalizePlainText(pBody).slice(0, MAX_BODY_CHARS);
       }
       if (ct.includes('text/html') && !htmlFallback && pBody.trim()) {
         htmlFallback = stripHtml(pBody).slice(0, MAX_BODY_CHARS);
@@ -133,7 +148,7 @@ function extractReadableTextFromSource(rawBuffer) {
   if (ct.includes('text/html')) {
     return stripHtml(decoded).slice(0, MAX_BODY_CHARS);
   }
-  return decoded.trim().slice(0, MAX_BODY_CHARS);
+  return normalizePlainText(decoded).slice(0, MAX_BODY_CHARS);
 }
 
 function formatAddressList(list) {

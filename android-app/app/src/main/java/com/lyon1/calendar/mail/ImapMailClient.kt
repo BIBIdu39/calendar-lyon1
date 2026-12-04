@@ -992,7 +992,7 @@ object ImapMailClient {
         return try {
             when {
                 part.isMimeType("text/plain") -> {
-                    (part.content as? String)?.trim()?.take(MAX_BODY_CHARS) ?: ""
+                    normalizePlainText((part.content as? String) ?: "").take(MAX_BODY_CHARS)
                 }
                 part.isMimeType("text/html") -> {
                     val html = (part.content as? String) ?: ""
@@ -1024,6 +1024,8 @@ object ImapMailClient {
 
     internal fun stripHtml(html: String): String {
         val withoutBlocks = html
+            .replace("\r\n", "\n")
+            .replace('\r', '\n')
             .replace(Regex("(?is)<!--\\[if\\b.*?<!\\[endif\\]-->"), " ")
             .replace(Regex("(?is)<!--.*?-->"), " ")
             .replace(Regex("(?is)<head\\b[^>]*>.*?</head>"), " ")
@@ -1032,15 +1034,29 @@ object ImapMailClient {
             .replace(Regex("(?is)<script\\b[^>]*>.*?</script>"), " ")
             .replace(Regex("(?is)<title\\b[^>]*>.*?</title>"), " ")
             .replace(Regex("(?is)<noscript\\b[^>]*>.*?</noscript>"), " ")
+            // Replace HTML source newlines between tags with spaces so source formatting doesn't add blank lines
+            .replace(Regex(">\\s*\\n\\s*<"), "><")
+            .replace(Regex("(?i)<img\\b[^>]*>"), "")
             .replace(Regex("(?i)<br\\s*/?>"), "\n")
-            .replace(Regex("(?i)</(p|div|li|tr|h[1-6]|blockquote|section|article)>"), "\n")
+            .replace(Regex("(?i)</(?:td|th)>\\s*<(?:td|th)\\b[^>]*>"), " · ")
+            .replace(Regex("(?i)(?:</(?:p|div|li|tr|h[1-6]|blockquote|section|article|table)>)+"), "\n")
             .replace(Regex("(?i)<li\\b[^>]*>"), "\n• ")
             .replace(Regex("<[^>]+>"), " ")
 
-        return decodeHtmlEntities(withoutBlocks)
+        return normalizePlainText(decodeHtmlEntities(withoutBlocks))
+    }
+
+    internal fun normalizePlainText(raw: String): String {
+        return raw
+            .replace("\r\n", "\n")
+            .replace('\r', '\n')
+            .replace(Regex("(?i)\\[cid:[^\\]]+\\]"), "")
+            .replace(Regex("(?i)<mailto:([^>\\s]+)>"), "$1")
             .replace(Regex("[\\u200B-\\u200D\\uFEFF\\u00AD]"), "")
-            .replace(Regex("[ \\t\\x0B\\f\\r\\u00A0]+"), " ")
+            .replace(Regex("[ \\t\\x0B\\f\\u00A0]+"), " ")
             .replace(Regex(" *\\n *"), "\n")
+            .replace(Regex("(?:\\s*·\\s*){2,}"), " · ")
+            .replace(Regex("(?m)^(?:·\\s*)+|(?:\\s*·)+$"), "")
             .replace(Regex("\\n{3,}"), "\n\n")
             .trim()
     }

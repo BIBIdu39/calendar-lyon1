@@ -46,11 +46,15 @@ const CACHED_HTML_ENTITIES: Record<string, string> = {
 function cleanCachedMailText(raw: string): string {
   if (!raw) return '';
   return raw
+    .replace(/\r\n/g, '\n')
+    .replace(/\r/g, '\n')
     // Strip leaked Outlook/Word XML metadata from previously cached messages
     .replace(
       /^(?:\s*(?:96|90|72|Normal)\s+)?(?:(?:Clean|Normal)\s+)?(?:\d+\s+){0,2}(?:(?:true|false)\s+){2,6}[A-Z]{2,3}(?:-[A-Z]{2,4})?\s+X-NONE\s+X-NONE(?:\s+(?:MicrosoftInternetExplorer4|0\s+2))?\s*/i,
       ''
     )
+    .replace(/\[cid:[^\]]+\]/gi, '')
+    .replace(/<mailto:([^>\s]+)>/gi, '$1')
     .replace(/&(#x[0-9a-f]+|#[0-9]+|[a-z]+);/gi, (full, token: string) => {
       if (token.startsWith('#x') || token.startsWith('#X')) {
         const cp = parseInt(token.slice(2), 16);
@@ -63,6 +67,9 @@ function cleanCachedMailText(raw: string): string {
       return CACHED_HTML_ENTITIES[token] ?? full;
     })
     .replace(/[\u200B-\u200D\uFEFF\u00AD]/g, '')
+    .replace(/[ \t\f\u00A0]+/g, ' ')
+    .replace(/ *\n */g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
     .trim();
 }
 

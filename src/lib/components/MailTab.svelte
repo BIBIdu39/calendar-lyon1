@@ -357,6 +357,37 @@
     return tokens;
   }
 
+  function splitMailBodyAndSignature(raw: string): {
+    paragraphs: BodyToken[][][];
+    signatureLines: BodyToken[][];
+  } {
+    const normalized = (raw || '(Message vide)')
+      .replace(/\r\n/g, '\n')
+      .replace(/\r/g, '\n')
+      .replace(/[ \t]+\n/g, '\n')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim();
+
+    const sigMatch = normalized.match(/\n(?:-- ?|[_—–-]{6,})\n([\s\S]+)$/);
+    const mainText = sigMatch ? normalized.slice(0, sigMatch.index).trim() : normalized;
+    const sigText = sigMatch ? sigMatch[1].trim() : '';
+
+    const paragraphs = mainText
+      .split(/\n{2,}/)
+      .map((p) => p.trim())
+      .filter(Boolean)
+      .map((p) => p.split('\n').map((line) => tokenizeMailBody(line.trim())));
+
+    const signatureLines = sigText
+      ? sigText
+          .split('\n')
+          .map((line) => line.trim())
+          .filter(Boolean)
+          .map((line) => tokenizeMailBody(line))
+      : [];
+
+    return { paragraphs, signatureLines };
+  }
   async function copyExternalLink(href: string) {
     haptic('selection');
     try {
@@ -741,7 +772,7 @@
     {@const cat = isSent ? null : categorizeMail(msg)}
     {@const isMoodle = !isSent && isMoodleOrSystemAvatar(msg)}
     {@const starred = !isSent && !isTrash && mailStore.isStarred(msg)}
-    {@const bodyTokens = tokenizeMailBody(msg.body || msg.snippet || '(Message vide)')}
+    {@const formattedBody = splitMailBodyAndSignature(msg.body || msg.snippet || '(Message vide)')}
     <div class="flex-1 flex flex-col overflow-hidden bg-surface">
       <div class="px-5 pt-4 pb-3 flex items-center justify-between gap-2 border-b border-border-subtle shrink-0">
         <button
@@ -884,31 +915,54 @@
           </div>
         </div>
 
-        <div class="pt-3 border-t border-border-subtle text-[13.5px] leading-relaxed whitespace-pre-wrap break-words select-text text-text/90">
-          {#each bodyTokens as token}
-            {#if token.type === 'url'}
-              <button
-                type="button"
-                onclick={() => {
-                  haptic();
-                  copiedLink = false;
-                  pendingExternalLink = token.link;
-                }}
-                class="text-blue-600 dark:text-blue-400 underline underline-offset-2 break-all inline p-0 font-inherit text-left"
-              >{token.value}</button>
-            {:else if token.type === 'email'}
-              <button
-                type="button"
-                onclick={() => {
-                  haptic();
-                  openNewCompose(token.value);
-                }}
-                class="text-blue-600 dark:text-blue-400 underline underline-offset-2 break-all inline p-0 font-inherit"
-              >{token.value}</button>
-            {:else}
-              {token.value}
-            {/if}
+        <div class="pt-3 border-t border-border-subtle text-[13.5px] leading-relaxed break-words select-text text-text/90 space-y-2.5">
+          {#each formattedBody.paragraphs as lines}
+            <p class="m-0">
+              {#each lines as lineTokens, lineIdx}
+                {#if lineIdx > 0}<br />{/if}{#each lineTokens as token}{#if token.type === 'url'}<button
+                      type="button"
+                      onclick={() => {
+                        haptic();
+                        copiedLink = false;
+                        pendingExternalLink = token.link;
+                      }}
+                      class="text-blue-600 dark:text-blue-400 underline underline-offset-2 break-all inline p-0 font-inherit text-left"
+                    >{token.value}</button>{:else if token.type === 'email'}<button
+                      type="button"
+                      onclick={() => {
+                        haptic();
+                        openNewCompose(token.value);
+                      }}
+                      class="text-blue-600 dark:text-blue-400 underline underline-offset-2 break-all inline p-0 font-inherit"
+                    >{token.value}</button>{:else}{token.value}{/if}{/each}
+              {/each}
+            </p>
           {/each}
+
+          {#if formattedBody.signatureLines.length > 0}
+            <div class="pt-3 mt-3 border-t border-dashed border-border text-[12px] leading-snug text-text-muted space-y-0.5">
+              {#each formattedBody.signatureLines as lineTokens}
+                <div>
+                  {#each lineTokens as token}{#if token.type === 'url'}<button
+                        type="button"
+                        onclick={() => {
+                          haptic();
+                          copiedLink = false;
+                          pendingExternalLink = token.link;
+                        }}
+                        class="text-blue-600/90 dark:text-blue-400/90 underline underline-offset-2 break-all inline p-0 font-inherit text-left"
+                      >{token.value}</button>{:else if token.type === 'email'}<button
+                        type="button"
+                        onclick={() => {
+                          haptic();
+                          openNewCompose(token.value);
+                        }}
+                        class="text-blue-600/90 dark:text-blue-400/90 underline underline-offset-2 break-all inline p-0 font-inherit"
+                      >{token.value}</button>{:else}{token.value}{/if}{/each}
+                </div>
+              {/each}
+            </div>
+          {/if}
         </div>
       </div>
     </div>
