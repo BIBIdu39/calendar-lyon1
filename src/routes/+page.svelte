@@ -515,7 +515,8 @@
   }
 
   $effect(() => {
-    const activeKey = format(currentDate, 'yyyy-MM-dd');
+    const displayDate = isDayDisplayed(currentDate) ? currentDate : snapToDisplayedDay(currentDate, 1);
+    const activeKey = format(displayDate, 'yyyy-MM-dd');
     const isVisible = mainTab === 'agenda' && agendaView === 'day' && Boolean(rouletteContainer);
     if (!isVisible) {
       rouletteLastMounted = false;
@@ -526,7 +527,10 @@
     // Ensure activeKey is inside the rouletteDays window
     const inWindow = rouletteDays.some((d) => d.key === activeKey);
     if (!inWindow) {
-      rouletteAnchorMonday = startOfWeek(currentDate, { weekStartsOn: 1 });
+      const nextAnchor = startOfWeek(displayDate, { weekStartsOn: 1 });
+      if (!isSameDay(nextAnchor, rouletteAnchorMonday)) {
+        rouletteAnchorMonday = nextAnchor;
+      }
       return;
     }
 
