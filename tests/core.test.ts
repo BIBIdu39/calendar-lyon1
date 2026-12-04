@@ -624,3 +624,83 @@ test('sanitizeAndDeduplicateSemesters merges duplicate subjects with fewer grade
   assert.ok(ues.some((u) => u.code === 'R1.01-1'));
   assert.ok(ues.some((u) => u.code === 'R1.01-2'));
 });
+
+test('parseTomussRss preserves decimal and small-scale scores like 5.5/9 without confusing dd/mm/yyyy dates (e.g. 04/12/2026 -> 4/12)', () => {
+  const xml = `<?xml version="1.0" encoding="UTF-8"?>
+  <rss version="2.0"><channel>
+    <item>
+      <title>[R1.01] TP Noté : 5.5/9</title>
+      <guid>rss-55-9</guid>
+      <pubDate>Fri, 04 Dec 2026 12:00:00 +0000</pubDate>
+      <description><![CDATA[Saisie le 04/12/2026 : 5.5/9]]></description>
+    </item>
+    <item>
+      <title>[R1.01] Quiz virgule : 5,5/9</title>
+      <guid>rss-55-9-comma</guid>
+      <description><![CDATA[Publié le 4/12/2026]]></description>
+    </item>
+    <item>
+      <title>[R1.01] QCM : 8/10</title>
+      <guid>rss-8-10</guid>
+      <description><![CDATA[Note : 8/10 (04/12)]]></description>
+    </item>
+    <item>
+      <title>[R1.01] Annonce du 04/12/2026</title>
+      <guid>rss-date-only-full</guid>
+      <description><![CDATA[Séance reportée au 04/12/2026]]></description>
+    </item>
+  </channel></rss>`;
+
+  const rssSem = parseTomussRss(xml);
+  assert.equal(rssSem.length, 1);
+  assert.equal(rssSem[0].ues.length, 1);
+  const grades = rssSem[0].ues[0].grades;
+  assert.equal(grades.length, 3);
+
+  const g55 = grades.find((g) => g.id === 'rss-55-9')!;
+  assert.equal(g55.numerator, 5.5);
+  assert.equal(g55.denominator, 9);
+  assert.equal(g55.value, '5.5');
+
+  const gComma = grades.find((g) => g.id === 'rss-55-9-comma')!;
+  assert.equal(gComma.numerator, 5.5);
+  assert.equal(gComma.denominator, 9);
+
+  const g810 = grades.find((g) => g.id === 'rss-8-10')!;
+  assert.equal(g810.numerator, 8);
+  assert.equal(g810.denominator, 10);
+
+  // Cached bad 4/12 grade self-heals when merged with the fixed RSS parse
+  const cachedBad = [
+    {
+      id: 'current',
+      name: 'Semestre Actuel',
+      ues: [
+        {
+          id: 'R1.01',
+          code: 'R1.01',
+          name: 'R1.01',
+          teachers: [],
+          grades: [
+            {
+              id: 'rss-55-9',
+              title: 'TP Noté',
+              value: '4',
+              numerator: 4,
+              denominator: 12,
+              average: 0,
+              rank: -1,
+              totalStudents: -1,
+              dateIso: 'Fri, 04 Dec 2026 12:00:00 +0000'
+            }
+          ]
+        }
+      ]
+    }
+  ];
+  const healed = mergeRssIntoSemesters(cachedBad, rssSem);
+  const healedGrade = healed[0].ues[0].grades.find((g) => g.id === 'rss-55-9')!;
+  assert.equal(healedGrade.numerator, 5.5);
+  assert.equal(healedGrade.denominator, 9);
+  assert.equal(healedGrade.value, '5.5');
+});

@@ -528,16 +528,23 @@ export function parseTomussHtml(html: string): Semester[] {
           : cellEntry;
 
         let valNum: number | null = null;
+        let cellDenom: number | null = null;
         if (rawCellVal !== null && rawCellVal !== undefined && rawCellVal !== '') {
           if (typeof rawCellVal === 'number' && !isNaN(rawCellVal)) {
             valNum = rawCellVal;
           } else {
             const rawStr = String(rawCellVal).trim();
-            if (isExplicitGradeType || hasMinMax || hasStats) {
+            const fracMatch = rawStr.match(/^(-?\d+(?:[.,]\d+)?)\s*\/\s*(\d+(?:[.,]\d+)?)$/);
+            if (fracMatch) {
+              const parsed = parseFloat(fracMatch[1].replace(',', '.'));
+              const parsedDen = parseFloat(fracMatch[2].replace(',', '.'));
+              if (!isNaN(parsed)) valNum = parsed;
+              if (!isNaN(parsedDen) && parsedDen > 0) cellDenom = parsedDen;
+            } else if (isExplicitGradeType || hasMinMax || hasStats) {
               const parsed = parseFloat(rawStr.replace(',', '.'));
               if (!isNaN(parsed)) valNum = parsed;
             } else {
-              const numMatch = rawStr.match(/^(-?\d+(?:[.,]\d+)?)(?:\s*\/\s*(\d+(?:[.,]\d+)?))?$/);
+              const numMatch = rawStr.match(/^(-?\d+(?:[.,]\d+)?)$/);
               if (numMatch) {
                 const parsed = parseFloat(numMatch[1].replace(',', '.'));
                 if (!isNaN(parsed)) valNum = parsed;
@@ -551,6 +558,8 @@ export function parseTomussHtml(html: string): Semester[] {
           const parts = String(col.minmax).replace(/[\[\]]/g, '').split(';');
           const last = parseFloat(parts[parts.length - 1]);
           if (!isNaN(last) && last > 0) denom = last;
+        } else if (cellDenom !== null) {
+          denom = cellDenom;
         }
 
         const isGenuineGradeColumn = isExplicitGradeType || (hasMinMax && denom > 1) || hasStats;
@@ -681,27 +690,80 @@ function extractTagValue(block: string, tag: string): string {
   return m ? decodeXmlEntities(m[1]) : '';
 }
 
+function isValidScoreFraction(num: number, den: number): boolean {
+  return !isNaN(num) && !isNaN(den) && den > 1 && den <= 100 && num >= 0 && num <= den * 1.25;
+}
+
+function stripDatesAndNoise(text: string): string {
+  return text
+    .replace(/https?:\/\/\S+/gi, ' ')
+    // Academic years: 2025/2026, 2026/2027
+    .replace(/\b20\d{2}\s*\/\s*20\d{2}\b/g, ' ')
+    // ISO dates: 2026-12-04
+    .replace(/\b\d{4}-\d{2}-\d{2}\b/g, ' ')
+    // Full slash dates: dd/mm/yyyy, dd/mm/yy, yyyy/mm/dd (never inside decimals)
+    .replace(/(?<![\d.,/])\d{1,2}\/\d{1,2}\/\d{2,4}(?![\d.,/])/g, ' ')
+    .replace(/(?<![\d.,/])\d{4}\/\d{1,2}\/\d{1,2}(?![\d.,/])/g, ' ')
+    // Short dates preceded by French date prepositions: le 04/12, du 14/11, au 5/12, date : 4/12
+    .replace(
+      /(?:^|[\s(,;:])(?:le|du|au|pour\s+le|avant\s+le|jusqu['’]au|d[eè]s\s+le|date\s*[:=]?)\s+\d{1,2}\/\d{1,2}(?![\d.,/])/gi,
+      ' '
+    )
+    // Parenthesized short dates like (04/12) or (14/11)
+    .replace(/\(\s*\d{1,2}\/\d{1,2}\s*\)/g, (m) => {
+      const inner = m.slice(1, -1).trim();
+      const [d, mo] = inner.split('/').map((n) => parseInt(n, 10));
+      if (d >= 1 && d <= 31 && mo >= 1 && mo <= 12) return ' ';
+      return m;
+    })
+    // Zero-padded dd/mm dates like 04/12 or 09/03
+    .replace(/(?<![\d.,/])0[1-9]\/(?:0[1-9]|1[0-2])(?![\d.,/])/g, ' ');
+}
+
 function extractScoreAndDenom(text: string): { numerator: number; denominator: number } | null {
   // Strip URLs, calendar dates (dd/mm, dd/mm/yyyy, yyyy-mm-dd) and academic years (2026/2027)
-  // so RSS notifications or module headers never produce fake grades.
-  const cleaned = text
-    .replace(/https?:\/\/\S+/gi, ' ')
-    .replace(/\b20\d{2}\s*\/\s*20\d{2}\b/g, ' ')
-    .replace(/\b\d{4}-\d{2}-\d{2}\b/g, ' ')
-    .replace(/\b\d{1,2}\/\d{1,2}(?:\/\d{2,4})?\b/g, (m) => {
-      // Preserve genuine integer scores over 20 or when surrounded by score labels; drop obvious dates dd/mm
-      const parts = m.split('/').map((n) => parseInt(n, 10));
-      if (parts.length === 2 && parts[1] >= 1 && parts[1] <= 12 && parts[0] >= 1 && parts[0] <= 31) {
+  // so RSS notifications or module headers never produce fake grades, while preserving
+  // decimal scores on small scales (e.g. 5.5/9) and integer scores (e.g. 5/9, 8/10).
+  const baseCleaned = stripDatesAndNoise(text);
+
+  // 1. Prefer explicitly labeled scores (handles integer grades on <=12 scales like "Note : 5/9" or "Note : 8/10")
+  const labeledFrac = baseCleaned.match(
+    /(?:note|score|r[eé]sultat|moyenne|note\s+obtenue|vous\s+avez\s+eu|obtenu)\s*(?:[:=]|de)?\s*(-?\d+(?:[.,]\d+)?)\s*\/\s*(\d+(?:[.,]\d+)?)/i
+  );
+  if (labeledFrac) {
+    const num = parseFloat(labeledFrac[1].replace(',', '.'));
+    const den = parseFloat(labeledFrac[2].replace(',', '.'));
+    if (isValidScoreFraction(num, den)) {
+      return { numerator: num, denominator: den };
+    }
+  }
+
+  // 2. For unlabeled fractions, drop remaining ambiguous bare integer dd/mm while never touching
+  //    decimal fractions like 5.5/9 or 7,5/10 and preserving title scores like "TP1 : 8/10".
+  const cleaned = baseCleaned.replace(/(?<![\d.,/])\d{1,2}\/\d{1,2}(?![\d.,/])/g, (m, offset, full) => {
+    const parts = m.split('/').map((n) => parseInt(n, 10));
+    if (parts.length === 2 && parts[1] >= 1 && parts[1] <= 12 && parts[0] >= 1 && parts[0] <= 31) {
+      const before = full.slice(Math.max(0, offset - 24), offset);
+      if (
+        /(?:modules?|s[eé]ances?|groupes?|parties?|[eé]tapes?|semaines?|pages?|exercices?)\s*[:=]?\s*$/i.test(
+          before
+        )
+      ) {
         return ' ';
       }
-      return m;
-    });
+      if (/[:=]\s*$/.test(before) && parts[0] <= parts[1] * 1.25) {
+        return m;
+      }
+      return ' ';
+    }
+    return m;
+  });
 
   const frac = cleaned.match(/(-?\d+(?:[.,]\d+)?)\s*\/\s*(\d+(?:[.,]\d+)?)/);
   if (frac) {
     const num = parseFloat(frac[1].replace(',', '.'));
     const den = parseFloat(frac[2].replace(',', '.'));
-    if (!isNaN(num) && !isNaN(den) && den > 1 && den <= 100 && num >= 0 && num <= den * 1.25) {
+    if (isValidScoreFraction(num, den)) {
       return { numerator: num, denominator: den };
     }
   }
