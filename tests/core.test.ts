@@ -15,7 +15,9 @@ import {
 import {
   calculateSemester,
   calculateCompetencies,
-  computeUEAverage
+  computeUEAverage,
+  findExplicitAverageGrade,
+  isExplicitAverageGrade
 } from '../src/lib/notes/gradeCalculator.ts';
 import { IUT_DEPARTMENTS } from '../src/lib/notes/iutDepartments.ts';
 import { validateLyon1FeedUrl, isLyon1Host, normalizeCalendarUrl } from '../src/lib/domain-policy.ts';
@@ -729,4 +731,97 @@ test('computeUEAverage weights sub-20 grades proportionally to their denominator
     ]
   };
   assert.equal(computeUEAverage(ueSubset), 13.5);
+});
+
+test('parseTomussRss extracts rank, totalStudents and promo average and merge updates stale stats', () => {
+  const xml = `<?xml version="1.0" encoding="UTF-8"?>
+  <rss version="2.0"><channel>
+    <item>
+      <title>[R2.01] DS2 : 17/20</title>
+      <guid>rss-r201-ds2</guid>
+      <pubDate>Tue, 15 Dec 2026 10:00:00 +0000</pubDate>
+      <description><![CDATA[Note : 17/20 | Moyenne promo : 12.4/20 | Rang : 4/72]]></description>
+    </item>
+    <item>
+      <title>[R2.01] TP3 : 8/10</title>
+      <guid>rss-r201-tp3</guid>
+      <pubDate>Tue, 15 Dec 2026 11:00:00 +0000</pubDate>
+      <description><![CDATA[Note : 8/10 - Moyenne classe : 6/10 - 9ème sur 68]]></description>
+    </item>
+  </channel></rss>`;
+
+  const rssSem = parseTomussRss(xml);
+  assert.equal(rssSem.length, 1);
+  const ds2 = rssSem[0].ues[0].grades.find((g) => g.id === 'rss-r201-ds2')!;
+  assert.equal(ds2.rank, 4);
+  assert.equal(ds2.totalStudents, 72);
+  assert.equal(ds2.average, 12.4);
+
+  const tp3 = rssSem[0].ues[0].grades.find((g) => g.id === 'rss-r201-tp3')!;
+  assert.equal(tp3.rank, 9);
+  assert.equal(tp3.totalStudents, 68);
+  assert.equal(tp3.average, 12);
+
+  // Merging RSS with richer/newer rank updates an existing grade that previously had rank -1
+  const existing = [
+    {
+      id: 'current',
+      name: 'S2',
+      ues: [
+        {
+          id: 'R2.01',
+          code: 'R2.01',
+          name: 'Dev Objet',
+          teachers: [],
+          grades: [
+            {
+              id: 'html-ds2',
+              title: 'DS2',
+              value: '17',
+              numerator: 17,
+              denominator: 20,
+              average: 0,
+              rank: -1,
+              totalStudents: -1
+            }
+          ]
+        }
+      ]
+    }
+  ];
+  const merged = mergeRssIntoSemesters(existing, rssSem);
+  const mergedDs2 = merged[0].ues[0].grades.find((g) => g.title === 'DS2')!;
+  assert.equal(mergedDs2.rank, 4);
+  assert.equal(mergedDs2.totalStudents, 72);
+  assert.equal(mergedDs2.average, 12.4);
+});
+
+test('isExplicitAverageGrade & findExplicitAverageGrade detect hidden Moyenne grades while excluding sub-averages', () => {
+  const grades = [
+    { id: '1', title: 'DS1', value: '12', numerator: 12, denominator: 20, average: 0, rank: -1, totalStudents: -1 },
+    { id: '2', title: 'Moyenne TP', value: '16', numerator: 16, denominator: 20, average: 0, rank: -1, totalStudents: -1 },
+    { id: '3', title: 'Moyenne', value: '13.5', numerator: 13.5, denominator: 20, average: 0, rank: -1, totalStudents: -1 }
+  ];
+
+  assert.equal(isExplicitAverageGrade(grades[0], 'R2.01'), false);
+  assert.equal(isExplicitAverageGrade(grades[1], 'R2.01'), false);
+  assert.equal(isExplicitAverageGrade(grades[2], 'R2.01'), true);
+  assert.equal(findExplicitAverageGrade(grades, 'R2.01')?.id, '3');
+
+  const pendingMoy = [
+    grades[0],
+    { id: '4', title: 'Moyenne', value: 'En attente', numerator: 0, denominator: 20, average: 0, rank: -1, totalStudents: -1 }
+  ];
+  assert.equal(isExplicitAverageGrade(pendingMoy[1], 'R2.01'), true);
+  assert.equal(findExplicitAverageGrade(pendingMoy, 'R2.01'), undefined);
+
+  const semRes = calculateSemester(
+    [{ id: 'R2.01', code: 'R2.01', name: 'Dev', teachers: [], grades }],
+    IUT_DEPARTMENTS[0],
+    {},
+    {},
+    'S2'
+  );
+  assert.equal(semRes.subjects[0].currentAverage, 13.5);
+  assert.equal(semRes.subjects[0].gradedCount, 2);
 });

@@ -8,7 +8,9 @@
   import { IUT_DEPARTMENTS } from '#lib/notes/iutDepartments.ts';
   import {
     computeUEAverage,
+    findExplicitAverageGrade,
     getGradeOutOf20,
+    isExplicitAverageGrade,
     parseExamCoef
   } from '#lib/notes/gradeCalculator.ts';
   import type { UE } from '#lib/notes/types.ts';
@@ -257,7 +259,11 @@
         );
       } else if (effFilter === 'waiting') {
         list = list.filter((ue) =>
-          (ue.grades || []).some((g) => g.value === 'En attente' || isNaN(parseFloat(g.value)))
+          (ue.grades || []).some(
+            (g) =>
+              !isExplicitAverageGrade(g, ue.code) &&
+              (g.value === 'En attente' || isNaN(parseFloat(g.value)))
+          )
         );
       } else if (effFilter === 'empty') {
         list = list.filter((ue) => !ue.grades || ue.grades.length === 0);
@@ -279,7 +285,11 @@
 
   let waitingUes = $derived.by(() => {
     return notesStore.visibleUes.filter((ue) =>
-      (ue.grades || []).some((g) => g.value === 'En attente' || isNaN(parseFloat(g.value)))
+      (ue.grades || []).some(
+        (g) =>
+          !isExplicitAverageGrade(g, ue.code) &&
+          (g.value === 'En attente' || isNaN(parseFloat(g.value)))
+      )
     );
   });
 
@@ -310,7 +320,10 @@
 
       let effectiveSim = sub.averageWithSimulation;
       if (validPreview && sub.ueId === simTargetUeId) {
-        const totalGraded = sub.gradedCount + sub.simulatedGrades.length;
+        const totalGraded = Math.max(
+          effectiveSim !== null ? 1 : 0,
+          sub.gradedCount + sub.simulatedGrades.length
+        );
         effectiveSim =
           effectiveSim !== null
             ? (effectiveSim * totalGraded + previewVal) / (totalGraded + 1)
@@ -463,7 +476,9 @@
       {:else}
         {#each waitingUes as ue (ue.id)}
           {@const pendingGrades = (ue.grades || []).filter(
-            (g) => g.value === 'En attente' || isNaN(parseFloat(g.value))
+            (g) =>
+              !isExplicitAverageGrade(g, ue.code) &&
+              (g.value === 'En attente' || isNaN(parseFloat(g.value)))
           )}
           <div class="rounded-[22px] bg-surface border border-border p-4 shadow-sm space-y-2">
             <div class="flex items-start justify-between gap-2">
@@ -745,7 +760,9 @@
           {#each filteredUes as ue (ue.id)}
             {@const avgNum = getUeAverageNum(ue)}
             {@const isExpanded = !!expandedUeIds[ue.id]}
-            {@const grades = ue.grades || []}
+            {@const allGrades = ue.grades || []}
+            {@const isSubjectFinished = Boolean(findExplicitAverageGrade(allGrades, ue.code))}
+            {@const grades = allGrades.filter((g) => !isExplicitAverageGrade(g, ue.code))}
             {@const waitingCount = grades.filter((g) => g.value === 'En attente' || isNaN(parseFloat(g.value))).length}
             {@const gradedCount = grades.length - waitingCount}
 
@@ -763,7 +780,7 @@
                     <div class="text-[10px] font-semibold text-text-muted">
                       {ue.code ? `${ue.code} · ` : ''}
                       {#if grades.length === 0}
-                        Aucune évaluation
+                        {isSubjectFinished ? 'Note finale publiée' : 'Aucune évaluation'}
                       {:else if waitingCount > 0}
                         {gradedCount} éval. · {waitingCount} en attente
                       {:else}
@@ -785,19 +802,27 @@
                   </div>
                 </div>
 
-                <!-- Preview Grade Chips -->
-                {#if grades.length > 0}
-                  <div class="flex flex-wrap gap-1.5">
-                    {#each grades as g, idx (g.id || idx)}
-                      {@const isWait = g.value === 'En attente' || isNaN(parseFloat(g.value))}
-                      {@const on20 = getGradeOutOf20(g)}
-                      <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-surface-elevated border border-border text-[10px]">
-                        <span class="text-text-muted truncate max-w-[110px]">{g.title}:</span>
-                        <span class="font-bold tabular-nums {isWait ? 'text-amber-500' : scoreToneClass(on20)}">
-                          {isWait ? '⏳' : `${g.value}/${g.denominator}`}
+                <!-- Preview Grade Chips + Matière Terminée -->
+                {#if grades.length > 0 || isSubjectFinished}
+                  <div class="flex items-end justify-between gap-2">
+                    <div class="flex flex-wrap gap-1.5 flex-1 min-w-0">
+                      {#each grades as g, idx (g.id || idx)}
+                        {@const isWait = g.value === 'En attente' || isNaN(parseFloat(g.value))}
+                        {@const on20 = getGradeOutOf20(g)}
+                        <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-surface-elevated border border-border text-[10px]">
+                          <span class="text-text-muted truncate max-w-[110px]">{g.title}:</span>
+                          <span class="font-bold tabular-nums {isWait ? 'text-amber-500' : scoreToneClass(on20)}">
+                            {isWait ? '⏳' : `${g.value}/${g.denominator}`}
+                          </span>
                         </span>
+                      {/each}
+                    </div>
+                    {#if isSubjectFinished}
+                      <span class="shrink-0 inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-500/12 text-emerald-600 dark:text-emerald-400 text-[10px] font-bold">
+                        <Check size={10} strokeWidth={3} />
+                        <span>Matière Terminée</span>
                       </span>
-                    {/each}
+                    {/if}
                   </div>
                 {/if}
               </button>
@@ -806,7 +831,9 @@
                 <div class="px-4 pb-4 pt-2 border-t border-border-subtle space-y-2">
                   {#if grades.length === 0}
                     <p class="text-xs text-text-muted text-center py-2">
-                      Aucune évaluation publiée dans cette matière.
+                      {isSubjectFinished
+                        ? 'Moyenne finale publiée pour cette matière.'
+                        : 'Aucune évaluation publiée dans cette matière.'}
                     </p>
                   {:else}
                     {#each grades as grade, gIdx (grade.id || gIdx)}
@@ -827,9 +854,9 @@
                                 {/if}
                               </span>
                             {/if}
-                            {#if grade.rank > 0 && grade.totalStudents > 0}
+                            {#if grade.rank > 0}
                               <span class="font-bold text-amber-500">
-                                · Rang {grade.rank}/{grade.totalStudents}
+                                · Rang {grade.totalStudents > 0 ? `${grade.rank}/${grade.totalStudents}` : grade.rank}
                               </span>
                             {/if}
                           </div>
@@ -1222,14 +1249,16 @@
               {@const isIgnored = !!ignoredUeIds[sub.ueId]}
               {@const avg = sub.averageWithSimulation ?? sub.currentAverage}
               {@const ueObj = ueById[sub.ueId]}
-              {@const grades = ueObj?.grades || []}
+              {@const allGrades = ueObj?.grades || []}
+              {@const isSubjectFinished = Boolean(findExplicitAverageGrade(allGrades, ueObj?.code || sub.code))}
+              {@const grades = allGrades.filter((g) => !isExplicitAverageGrade(g, ueObj?.code || sub.code))}
               {@const barWidth = avg !== null ? Math.min(100, Math.max(4, (avg / 20) * 100)) : 0}
 
               <div class="rounded-[22px] bg-surface border border-border p-4 space-y-2.5 shadow-sm transition-opacity {isIgnored ? 'opacity-45' : ''}">
                 <div class="flex items-start justify-between gap-2">
                   <div class="min-w-0 flex-1">
                     <div class="text-[10px] font-semibold text-text-muted">
-                      {sub.code ? `${sub.code} · ` : ''}{sub.gradedCount} évaluation(s)
+                      {sub.code ? `${sub.code} · ` : ''}{sub.gradedCount > 0 ? `${sub.gradedCount} évaluation(s)` : isSubjectFinished ? 'Note finale publiée' : '0 évaluation'}
                     </div>
                     <div class="text-sm font-bold leading-snug">{sub.name}</div>
                   </div>
@@ -1238,18 +1267,26 @@
                   </div>
                 </div>
 
-                {#if grades.length > 0}
-                  <div class="flex flex-wrap gap-1.5">
-                    {#each grades as g, idx (g.id || idx)}
-                      {@const isWait = g.value === 'En attente' || isNaN(parseFloat(g.value))}
-                      {@const on20 = getGradeOutOf20(g)}
-                      <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-surface-elevated border border-border text-[10px]">
-                        <span class="text-text-muted truncate max-w-[100px]">{g.title}:</span>
-                        <span class="font-bold tabular-nums {isWait ? 'text-amber-500' : scoreToneClass(on20)}">
-                          {isWait ? '⏳' : `${g.value}/${g.denominator}`}
+                {#if grades.length > 0 || isSubjectFinished}
+                  <div class="flex items-end justify-between gap-2">
+                    <div class="flex flex-wrap gap-1.5 flex-1 min-w-0">
+                      {#each grades as g, idx (g.id || idx)}
+                        {@const isWait = g.value === 'En attente' || isNaN(parseFloat(g.value))}
+                        {@const on20 = getGradeOutOf20(g)}
+                        <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-surface-elevated border border-border text-[10px]">
+                          <span class="text-text-muted truncate max-w-[100px]">{g.title}:</span>
+                          <span class="font-bold tabular-nums {isWait ? 'text-amber-500' : scoreToneClass(on20)}">
+                            {isWait ? '⏳' : `${g.value}/${g.denominator}`}
+                          </span>
                         </span>
+                      {/each}
+                    </div>
+                    {#if isSubjectFinished}
+                      <span class="shrink-0 inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-500/12 text-emerald-600 dark:text-emerald-400 text-[10px] font-bold">
+                        <Check size={10} strokeWidth={3} />
+                        <span>Matière Terminée</span>
                       </span>
-                    {/each}
+                    {/if}
                   </div>
                 {/if}
 

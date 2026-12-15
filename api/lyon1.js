@@ -1,6 +1,6 @@
 import {
   authenticateLyon1, fetchTeacherSchedule, fetchAuthenticatedIcs, fetchLyon1Feed,
-  sanitizeLyon1Cookies, validateExternalCalendarUrl
+  fetchTomussSnapshot, sanitizeLyon1Cookies, validateExternalCalendarUrl
 } from '../server/lyon1-core.js';
 import { boundedText, prepareRequest, publicError, readJson, RequestError } from '../server/api-request.js';
 import { chargeRate, webSession } from '../server/web-session.js';
@@ -99,10 +99,33 @@ export default async function handler(req, res) {
     if (body.action === 'fetch_feed' && ['ade', 'tomuss'].includes(body.service)) {
       if (!stored) throw new RequestError(401, 'Reconnecte-toi pour réactiver ce flux.');
       const url = stored[body.service];
-      if (!url) return res.status(200).json({ ok: true, content: '' });
+      if (body.service === 'ade') {
+        if (!url) return res.status(200).json({ ok: true, content: '' });
+        await chargeRate(req, 'lyon1-feed', null, 120);
+        const result = await fetchLyon1Feed(url, jar);
+        return res.status(result.ok ? 200 : result.expired ? 401 : 502).json(result);
+      }
       await chargeRate(req, 'lyon1-feed', null, 120);
-      const result = await fetchLyon1Feed(url, jar);
-      return res.status(result.ok ? 200 : result.expired ? 401 : 502).json(result);
+      const mail = await session.read('mail');
+      const [rssResult, snapResult] = await Promise.all([
+        url ? fetchLyon1Feed(url, jar) : Promise.resolve({ ok: true, content: '' }),
+        fetchTomussSnapshot(jar, mail?.username, mail?.password).catch(() => ({
+          ok: false,
+          tomussHtml: null
+        }))
+      ]);
+      if (snapResult?.session?.length) {
+        await session.update('lyon1', { ...stored, cookies: sanitizeLyon1Cookies(snapResult.session) });
+      }
+      const tomussHtml = snapResult?.tomussHtml || '';
+      if (rssResult.ok || tomussHtml) {
+        return res.status(200).json({
+          ok: true,
+          content: rssResult.ok ? rssResult.content : '',
+          tomussHtml
+        });
+      }
+      return res.status(rssResult.expired ? 401 : 502).json(rssResult);
     }
 
     throw new RequestError(400, 'Action inconnue.');

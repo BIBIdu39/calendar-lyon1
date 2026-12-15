@@ -221,54 +221,97 @@ object SyncEngine {
     private fun syncTomuss(
         vault: SecureVault, cache: LocalCacheStore, journal: NotificationJournal, manual: Boolean
     ): ServiceResult {
-        val url = vault.tomussRssUrl ?: return ServiceResult()
+        val url = vault.tomussRssUrl
         val now = System.currentTimeMillis()
         if (!manual && (now < vault.tomussBackoffUntil || vault.tomussExpiredError)) return ServiceResult()
-        val previous = cache.readTomussRss()
-        val baseline = parseRss(previous)
-        val result = Lyon1HttpClient.fetchLyon1Feed(
-            url, vault.tomussEtag.takeIf { baseline != null }, vault.tomussLastModified.takeIf { baseline != null }
-        )
-        checkActive()
-        val updated = when (result) {
-            is FetchResult.Success -> {
-                val items = parseRss(result.body)
-                    ?: return ServiceResult(error = "Tomuss n’a pas renvoyé un flux RSS valide.", retry = true)
-                val cursor = journal.cursor("tomuss", url)
-                val rebasing = cursor?.optBoolean("rebase") == true
-                val known = if (rebasing) emptySet() else cursor?.optJSONArray("known")?.let { ids ->
-                    (0 until ids.length()).map(ids::getString).toSet()
-                } ?: (cache.readTomussRssKnownIds() + baseline.orEmpty().map { it.key })
-                val additions = if (!rebasing && (cursor != null || baseline != null)) {
-                    items.filter { it.key !in known }
-                } else emptyList()
-                val observed = (known + items.map { it.key }).toList().takeLast(2000)
-                val alert = if (additions.isNotEmpty()) tomussAlert(cache, additions) else null
-                if (!journal.record("tomuss", url, JSONObject().put("known", JSONArray(observed)), alert) ||
-                    (result.body != previous && !cache.writeTomussRss(result.body))
-                ) return storageFailure()
-                vault.tomussEtag = result.etag
-                vault.tomussLastModified = result.lastModified
-                result.body != previous
+
+        var rssUpdated = false
+        var hasNewRssItems = false
+        var rssFailure: ServiceResult? = null
+
+        if (!url.isNullOrBlank()) {
+            val previous = cache.readTomussRss()
+            val baseline = parseRss(previous)
+            val result = Lyon1HttpClient.fetchLyon1Feed(
+                url, vault.tomussEtag.takeIf { baseline != null }, vault.tomussLastModified.takeIf { baseline != null }
+            )
+            checkActive()
+            when (result) {
+                is FetchResult.Success -> {
+                    val items = parseRss(result.body)
+                    if (items == null) {
+                        rssFailure = ServiceResult(error = "Tomuss n’a pas renvoyé un flux RSS valide.", retry = true)
+                    } else {
+                        val cursor = journal.cursor("tomuss", url)
+                        val rebasing = cursor?.optBoolean("rebase") == true
+                        val known = if (rebasing) emptySet() else cursor?.optJSONArray("known")?.let { ids ->
+                            (0 until ids.length()).map(ids::getString).toSet()
+                        } ?: (cache.readTomussRssKnownIds() + baseline.orEmpty().map { it.key })
+                        val additions = if (!rebasing && (cursor != null || baseline != null)) {
+                            items.filter { it.key !in known }
+                        } else emptyList()
+                        hasNewRssItems = additions.isNotEmpty()
+                        val observed = (known + items.map { it.key }).toList().takeLast(2000)
+                        val alert = if (additions.isNotEmpty()) tomussAlert(cache, additions) else null
+                        if (!journal.record("tomuss", url, JSONObject().put("known", JSONArray(observed)), alert) ||
+                            (result.body != previous && !cache.writeTomussRss(result.body))
+                        ) return storageFailure()
+                        vault.tomussEtag = result.etag
+                        vault.tomussLastModified = result.lastModified
+                        rssUpdated = result.body != previous
+                    }
+                }
+                FetchResult.NotModified -> {
+                    rssUpdated = false
+                }
+                is FetchResult.AuthOrFeedExpired -> {
+                    vault.tomussExpiredError = true
+                    rssFailure = ServiceResult(error = "Lien RSS Tomuss expiré. Rafraîchis ta configuration en 1 clic.")
+                }
+                is FetchResult.RateLimitedOrServerError -> {
+                    val step = (vault.tomussBackoffStep + 1).coerceIn(1, 4)
+                    vault.tomussBackoffStep = step
+                    vault.tomussBackoffUntil = delayUntil(now, step, result.retryAtMs)
+                    rssFailure = ServiceResult(error = "Serveur Tomuss indisponible.")
+                }
+                is FetchResult.NetworkError -> {
+                    rssFailure = ServiceResult(error = result.message, retry = true)
+                }
             }
-            FetchResult.NotModified -> false
-            is FetchResult.AuthOrFeedExpired -> {
-                vault.tomussExpiredError = true
-                return ServiceResult(error = "Lien RSS Tomuss expiré. Rafraîchis ta configuration en 1 clic.")
-            }
-            is FetchResult.RateLimitedOrServerError -> {
-                val step = (vault.tomussBackoffStep + 1).coerceIn(1, 4)
-                vault.tomussBackoffStep = step
-                vault.tomussBackoffUntil = delayUntil(now, step, result.retryAtMs)
-                return ServiceResult(error = "Serveur Tomuss indisponible.")
-            }
-            is FetchResult.NetworkError -> return ServiceResult(error = result.message, retry = true)
+        } else if (!manual && !cache.hasTomussSnapshot()) {
+            return ServiceResult()
         }
-        vault.tomussExpiredError = false
-        vault.tomussBackoffStep = 0
-        vault.tomussBackoffUntil = 0L
-        vault.lastSyncTomussMs = now
-        return ServiceResult(updated = updated)
+
+        // Refresh compact Tomuss HTML snapshot (which carries full rank, totalStudents & promo average stats)
+        // on manual refresh, when new RSS items arrived, or when no snapshot is cached yet.
+        var htmlUpdated = false
+        val shouldRefreshHtml = manual || hasNewRssItems || !cache.hasTomussSnapshot()
+        if (shouldRefreshHtml && vault.mailEnabled) {
+            val previousHtml = cache.readTomussHtml()
+            val freshHtml = com.lyon1.calendar.net.AdeGwtExtractor.fetchTomussHtmlSnapshot(
+                readCredentials = vault::readMailCredentials
+            )
+            checkActive()
+            if (!freshHtml.isNullOrBlank()) {
+                if (freshHtml != previousHtml) {
+                    if (cache.writeTomussHtml(freshHtml)) {
+                        htmlUpdated = true
+                    }
+                }
+            }
+        }
+
+        if (rssFailure != null && !htmlUpdated) {
+            return rssFailure
+        }
+
+        if (!url.isNullOrBlank() || htmlUpdated) {
+            vault.tomussExpiredError = false
+            vault.tomussBackoffStep = 0
+            vault.tomussBackoffUntil = 0L
+            vault.lastSyncTomussMs = now
+        }
+        return ServiceResult(updated = rssUpdated || htmlUpdated)
     }
 
     private fun tomussAlert(cache: LocalCacheStore, additions: List<RssItemBrief>): NotificationJournal.Alert {

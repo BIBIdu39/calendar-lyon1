@@ -2035,3 +2035,89 @@ export async function fetchLyon1Feed(targetUrl, sessionData) {
   }
   return { ok: true, content: res.text };
 }
+
+export async function fetchTomussSnapshot(sessionData, username = null, password = null) {
+  const jar = new CookieJar(sessionData || []);
+
+  // 1. Try existing CAS / Tomuss session cookies directly
+  let firstPage = null;
+  if (jar.entries.length > 0) {
+    try {
+      firstPage = await fetchWithRedirects(jar, TOMUSS_URL, { timeoutMs: 8500 });
+      if (!firstPage.url.includes('cas.univ-lyon1.fr/cas/login')) {
+        const compact = extractCompactTomussHtml(firstPage.text);
+        if (compact) {
+          return { ok: true, tomussHtml: compact, session: jar.toJSON() };
+        }
+      }
+    } catch {
+      // Fall through to CAS re-auth if credentials are available
+    }
+  }
+
+  // 2. Re-authenticate via CAS in RAM if credentials are available
+  if (!username || !password) {
+    return { ok: false, tomussHtml: null };
+  }
+
+  try {
+    let initPage =
+      firstPage && firstPage.url.includes('cas.univ-lyon1.fr/cas/login') ? firstPage : null;
+    if (!initPage) {
+      const loginUrl = `${CAS_LOGIN_URL}?service=${encodeURIComponent(TOMUSS_URL)}`;
+      initPage = await fetchWithRedirects(jar, loginUrl, { timeoutMs: 10000 });
+      if (!initPage.url.includes('cas.univ-lyon1.fr/cas/login')) {
+        const compact = extractCompactTomussHtml(initPage.text);
+        if (compact) {
+          return { ok: true, tomussHtml: compact, session: jar.toJSON() };
+        }
+      }
+    }
+
+    const execution = extractHiddenInput(initPage.text, 'execution');
+    if (!execution) {
+      return { ok: false, tomussHtml: null };
+    }
+
+    const cleanUser = String(username).trim().replace(/@(?:etu\.)?univ-lyon1\.fr$/i, '');
+    const formBody = new URLSearchParams({
+      username: cleanUser,
+      password: String(password),
+      execution,
+      _eventId: 'submit',
+      geolocation: ''
+    }).toString();
+
+    const authResult = await fetchWithRedirects(jar, initPage.url, {
+      method: 'POST',
+      postOrigin: 'https://cas.univ-lyon1.fr',
+      timeoutMs: 10000,
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Origin: 'https://cas.univ-lyon1.fr',
+        Referer: initPage.url
+      },
+      body: formBody
+    });
+
+    if (authResult.url.includes('cas.univ-lyon1.fr/cas/login')) {
+      return { ok: false, tomussHtml: null };
+    }
+
+    let compact = extractCompactTomussHtml(authResult.text);
+    if (!compact) {
+      const tomussRes = await fetchWithRedirects(jar, TOMUSS_URL, { timeoutMs: 8500 });
+      if (!tomussRes.url.includes('cas.univ-lyon1.fr/cas/login')) {
+        compact = extractCompactTomussHtml(tomussRes.text);
+      }
+    }
+
+    if (compact) {
+      return { ok: true, tomussHtml: compact, session: jar.toJSON() };
+    }
+  } catch {
+    // Non-blocking fallback
+  }
+
+  return { ok: false, tomussHtml: null };
+}

@@ -287,14 +287,22 @@ export function resolveCoefficient(
   return 2.0;
 }
 
-export function isExplicitAverageGrade(grade: Grade, ueCode?: string): boolean {
-  const cleaned = cleanGradeTitle(grade.title || '', ueCode)
+const EXPLICIT_AVG_EXACT_RE = /^moyenne(?:\s*\/\s*20)?$/;
+const EXPLICIT_AVG_EXTENDED_RE =
+  /^moyenne\s+(?:generale|finale|ue|matiere|module|ressource|[rs]\d\.\d{2}(?:[-_]\d+)?)(?:\s*\/\s*20)?$/;
+
+function normalizeGradeTitleForAverageCheck(title: string, ueCode?: string): string {
+  return cleanGradeTitle(title || '', ueCode)
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')
     .toLowerCase()
     .replace(/\s+/g, ' ')
     .trim();
-  return /^moyenne(?:\s+(?:generale|finale|ue|matiere|module|ressource))?$/.test(cleaned);
+}
+
+export function isExplicitAverageGrade(grade: Grade, ueCode?: string): boolean {
+  const cleaned = normalizeGradeTitleForAverageCheck(grade.title || '', ueCode);
+  return EXPLICIT_AVG_EXACT_RE.test(cleaned) || EXPLICIT_AVG_EXTENDED_RE.test(cleaned);
 }
 
 export function findExplicitAverageGrade(grades: Grade[], ueCode?: string): Grade | undefined {
@@ -302,16 +310,11 @@ export function findExplicitAverageGrade(grades: Grade[], ueCode?: string): Grad
   let fallback: Grade | undefined;
   for (const g of grades) {
     if (getGradeOutOf20(g) === null) continue;
-    const cleaned = cleanGradeTitle(g.title || '', ueCode)
-      .normalize('NFD')
-      .replace(/[\u0300-\u036f]/g, '')
-      .toLowerCase()
-      .replace(/\s+/g, ' ')
-      .trim();
-    if (cleaned === 'moyenne') {
+    const cleaned = normalizeGradeTitleForAverageCheck(g.title || '', ueCode);
+    if (EXPLICIT_AVG_EXACT_RE.test(cleaned)) {
       return g;
     }
-    if (!fallback && /^moyenne\s+(?:generale|finale|ue|matiere|module|ressource)$/.test(cleaned)) {
+    if (!fallback && EXPLICIT_AVG_EXTENDED_RE.test(cleaned)) {
       fallback = g;
     }
   }
@@ -396,8 +399,9 @@ export function calculateSemester(
 
   for (const ue of ues) {
     const coef = resolveCoefficient(ue, safeDept, customCoefs, semesterId);
-    const gradedCount = ue.grades ? ue.grades.filter((g) => g.value !== 'En attente').length : 0;
-    const pendingCount = ue.grades ? ue.grades.filter((g) => g.value === 'En attente').length : 0;
+    const displayGrades = (ue.grades || []).filter((g) => !isExplicitAverageGrade(g, ue.code));
+    const gradedCount = displayGrades.filter((g) => g.value !== 'En attente').length;
+    const pendingCount = displayGrades.filter((g) => g.value === 'En attente').length;
     const simList = simulationsMap[ue.id] || [];
 
     const currentAvg = computeUEAverage(ue, []);

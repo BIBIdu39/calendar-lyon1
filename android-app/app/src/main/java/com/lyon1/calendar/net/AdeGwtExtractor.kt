@@ -79,6 +79,7 @@ data class TeacherScheduleOutcome(
 object AdeGwtExtractor {
 
     private const val CAS_LOGIN_URL = "https://cas.univ-lyon1.fr/cas/login"
+    private const val TOMUSS_URL = "https://tomuss.univ-lyon1.fr/"
     private const val EDT_DIRECT_INDEX_URL = "https://edt.univ-lyon1.fr/direct/index.jsp"
     private const val EDT_MYPLANNING_URL = "https://edt.univ-lyon1.fr/direct/myplanning.jsp"
     private const val EDT_PORTAL_URL = "https://edt.univ-lyon1.fr/portal/index.html"
@@ -4356,5 +4357,83 @@ object AdeGwtExtractor {
             "« $cleanName » introuvable sur ADE$diagNote — affichage de tes séances locales. Tu peux aussi lier son ID ADE."
         }
         return TeacherScheduleOutcome(ok = false, source = "local", hint = hint)
+    }
+
+    internal fun extractCompactTomussHtml(html: String?): String? {
+        if (html.isNullOrBlank()) return null
+        val match = Regex("""display_update\([\s\S]*?,\s*["']Top["']""", RegexOption.IGNORE_CASE).find(html)
+        return match?.let { "<script>${it.value})</script>" }
+    }
+
+    /**
+     * Fetches a fresh compact Tomuss display_update HTML snapshot (containing full grade stats:
+     * rank, totalStudents, and class average) via an ephemeral in-RAM CAS session.
+     * Returns null gracefully when credentials are unavailable or CAS cannot be reached.
+     */
+    internal fun fetchTomussHtmlSnapshot(
+        readCredentials: () -> SecureVault.MailCredentials?,
+        userAgent: String? = null
+    ): String? {
+        val credentials = readCredentials() ?: return null
+        val rawUser = credentials.username.trim()
+        val cleanUser = if (rawUser.contains("@") && Regex("^[a-z]\\d+@", RegexOption.IGNORE_CASE).containsMatchIn(rawUser)) {
+            rawUser.substringBefore("@")
+        } else {
+            rawUser
+        }
+        val cleanPass = credentials.password
+        if (cleanUser.isEmpty() || cleanPass.isEmpty()) return null
+
+        return try {
+            val jar = EphemeralCookieJar()
+            val client = buildAdeHttpClient(jar, userAgent)
+            val loginUrl = buildCasServiceUrl(TOMUSS_URL)
+            val initPage = fetchWithRedirects(client, jar, loginUrl) ?: return null
+
+            if (!initPage.finalUrl.contains("cas.univ-lyon1.fr/cas/login")) {
+                extractCompactTomussHtml(initPage.body)?.let { return it }
+            }
+
+            val execMatch = Regex(
+                "<input[^>]*name=[\"']execution[\"'][^>]*value=[\"']([^\"']+)[\"']|<input[^>]*value=[\"']([^\"']+)[\"'][^>]*name=[\"']execution[\"']",
+                RegexOption.IGNORE_CASE
+            ).find(initPage.body)
+            val execution = execMatch?.let { it.groupValues[1].ifEmpty { it.groupValues[2] } }?.trim()
+            if (execution.isNullOrEmpty()) return null
+
+            val formBody = FormBody.Builder()
+                .add("username", cleanUser)
+                .add("password", cleanPass)
+                .add("execution", execution)
+                .add("_eventId", "submit")
+                .add("geolocation", "")
+                .build()
+
+            val authRes = fetchWithRedirects(
+                client = client,
+                jar = jar,
+                startUrl = initPage.finalUrl,
+                method = "POST",
+                body = formBody,
+                extraHeaders = mapOf(
+                    "Origin" to "https://cas.univ-lyon1.fr",
+                    "Referer" to initPage.finalUrl
+                )
+            ) ?: return null
+
+            if (authRes.finalUrl.contains("cas.univ-lyon1.fr/cas/login")) {
+                return null
+            }
+
+            extractCompactTomussHtml(authRes.body)?.let { return it }
+
+            val tomussRes = fetchWithRedirects(client, jar, TOMUSS_URL) ?: return null
+            if (tomussRes.finalUrl.contains("cas.univ-lyon1.fr/cas/login")) return null
+            extractCompactTomussHtml(tomussRes.body)
+        } catch (interrupted: InterruptedException) {
+            throw interrupted
+        } catch (_: Exception) {
+            null
+        }
     }
 }

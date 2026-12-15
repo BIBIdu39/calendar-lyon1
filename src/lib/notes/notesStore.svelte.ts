@@ -4,7 +4,11 @@ import {
   detectDepartmentAndSemester,
   type DepartmentConfig
 } from './iutDepartments';
-import { calculateCompetencies, calculateSemester } from './gradeCalculator';
+import {
+  calculateCompetencies,
+  calculateSemester,
+  isExplicitAverageGrade
+} from './gradeCalculator';
 import {
   isAbsenceOrAttendanceUe,
   isTomussPlaceholderUe,
@@ -130,6 +134,7 @@ export function createNotesStore() {
     let waitingCount = 0;
     for (const ue of visibleUes) {
       for (const g of ue.grades || []) {
+        if (isExplicitAverageGrade(g, ue.code)) continue;
         const num = parseFloat(g.value);
         if (g.value === 'En attente' || isNaN(num)) {
           waitingCount++;

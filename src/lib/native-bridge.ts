@@ -655,7 +655,13 @@ export const nativeBridge = {
     }
 
     if (service === 'tomuss') {
-      if (!setup.hasTomussRssUrl && !setup.tomussRssUrl) return { ok: true, bootstrap: this.getBootstrapState() };
+      const hasAnyTomuss = Boolean(
+        setup.hasTomussRssUrl ||
+          setup.tomussRssUrl ||
+          ls?.getItem(DEV_KEYS.TOMUSS_HTML) ||
+          ls?.getItem(DEV_KEYS.TOMUSS_RSS)
+      );
+      if (!hasAnyTomuss) return { ok: true, bootstrap: this.getBootstrapState() };
       try {
         const isCurrent = captureWebScope();
         const res = await postJsonApi<any>('/api/lyon1', {
@@ -663,8 +669,9 @@ export const nativeBridge = {
           service: 'tomuss'
         }, isCurrent);
         if (!isCurrent()) return { ok: false };
-        if (res?.ok && res.content) {
-          safeLsSet(DEV_KEYS.TOMUSS_RSS, res.content);
+        if (res?.ok && (res.content || res.tomussHtml)) {
+          if (res.content) safeLsSet(DEV_KEYS.TOMUSS_RSS, res.content);
+          if (res.tomussHtml) safeLsSet(DEV_KEYS.TOMUSS_HTML, res.tomussHtml);
           writeWebSetup({ lastSyncTomussMs: Date.now() });
           return { ok: true, tomussUpdated: true, bootstrap: this.getBootstrapState() };
         }

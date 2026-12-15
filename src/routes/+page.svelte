@@ -46,7 +46,8 @@
     CheckCircle2,
     Circle,
     Bell,
-    Vibrate
+    Vibrate,
+    Loader2
   } from 'lucide-svelte';
   import {
     format,
@@ -895,7 +896,17 @@
             <div class="text-[11px] text-text-muted truncate mt-0.5 flex items-center gap-1.5">
               <span>Douapp</span>
               <span>· {calendarStore.preferences.lyon1?.group || weekRangeLabel}</span>
-              <span>· {formatSyncForTab('agenda')}</span>
+              {#if calendarStore.autoSyncing || calendarStore.loading}
+                <span
+                  class="inline-flex items-center gap-1 shrink-0"
+                  aria-label="Actualisation du calendrier en cours"
+                >
+                  <span>·</span>
+                  <Loader2 size={11} class="animate-spin text-text-muted" />
+                </span>
+              {:else}
+                <span>· {formatSyncForTab('agenda')}</span>
+              {/if}
             </div>
           </button>
 

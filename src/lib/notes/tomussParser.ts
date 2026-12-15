@@ -156,6 +156,24 @@ function mergeTwoGrades(existing: Grade, incoming: Grade, preferIncomingScore: b
     }
   }
 
+  const incomingHasBetterRank =
+    incoming.rank > 0 &&
+    (existing.rank <= 0 ||
+      (preferIncomingScore &&
+        (incoming.totalStudents >= existing.totalStudents || existing.totalStudents <= 0)) ||
+      incoming.totalStudents > existing.totalStudents);
+  const incomingHasBetterAvg =
+    incoming.average > 0 && (existing.average <= 0 || preferIncomingScore);
+
+  const chosenRank = incomingHasBetterRank ? incoming.rank : existing.rank;
+  const chosenTotal = incomingHasBetterRank
+    ? incoming.totalStudents > 0
+      ? incoming.totalStudents
+      : existing.totalStudents
+    : existing.totalStudents > 0
+      ? existing.totalStudents
+      : incoming.totalStudents;
+
   return {
     ...existing,
     id: existing.id || incoming.id,
@@ -163,9 +181,9 @@ function mergeTwoGrades(existing: Grade, incoming: Grade, preferIncomingScore: b
     value: useIncomingScore ? incoming.value : existing.value,
     numerator: useIncomingScore ? incoming.numerator : existing.numerator,
     denominator: useIncomingScore ? incoming.denominator : existing.denominator,
-    average: existing.average > 0 ? existing.average : incoming.average,
-    rank: existing.rank > 0 ? existing.rank : incoming.rank,
-    totalStudents: existing.totalStudents > 0 ? existing.totalStudents : incoming.totalStudents,
+    average: incomingHasBetterAvg ? incoming.average : existing.average,
+    rank: chosenRank,
+    totalStudents: chosenTotal,
     dateIso:
       parseDateMs(incoming.dateIso) > parseDateMs(existing.dateIso)
         ? incoming.dateIso
@@ -512,11 +530,14 @@ export function parseTomussHtml(html: string): Semester[] {
           ['0_0', '0_1', '0_2'].includes(colId);
         if (isAdminCol && !EXPLICIT_GRADE_COLUMN_TYPES.has(type)) return;
 
-        const colStats = stats[col.the_id] || {};
+        const colStats = stats[col.the_id] ?? stats[String(idx)] ?? {};
+        const rawAvgStat = colStats.average ?? colStats.mean ?? colStats.moy;
+        const rawRankStat = colStats.rank ?? colStats.rang;
+        const rawTotalStat = colStats.nr ?? colStats.total ?? colStats.count ?? colStats.n;
         const hasStats =
-          (colStats.average !== undefined && colStats.average !== null && colStats.average !== -1) ||
-          (colStats.rank !== undefined && colStats.rank !== null && colStats.rank !== -1) ||
-          (colStats.nr !== undefined && colStats.nr !== null && Number(colStats.nr) > 0);
+          (rawAvgStat !== undefined && rawAvgStat !== null && Number(rawAvgStat) >= 0) ||
+          (rawRankStat !== undefined && rawRankStat !== null && Number(rawRankStat) > 0) ||
+          (rawTotalStat !== undefined && rawTotalStat !== null && Number(rawTotalStat) > 0);
         const hasMinMax = Boolean(col.minmax && String(col.minmax).trim().length > 0);
         const isExplicitGradeType = EXPLICIT_GRADE_COLUMN_TYPES.has(type);
 
@@ -575,23 +596,23 @@ export function parseTomussHtml(html: string): Semester[] {
             numerator: valNum !== null ? valNum : 0,
             denominator: denom,
             average:
-              colStats.average !== undefined &&
-              colStats.average !== null &&
-              !isNaN(parseFloat(colStats.average)) &&
-              parseFloat(colStats.average) >= 0
-                ? parseFloat(colStats.average)
+              rawAvgStat !== undefined &&
+              rawAvgStat !== null &&
+              !isNaN(parseFloat(String(rawAvgStat))) &&
+              parseFloat(String(rawAvgStat)) >= 0
+                ? parseFloat(String(rawAvgStat))
                 : 0,
             rank:
-              colStats.rank !== undefined &&
-              colStats.rank !== null &&
-              !isNaN(parseInt(colStats.rank, 10))
-                ? parseInt(colStats.rank, 10)
+              rawRankStat !== undefined &&
+              rawRankStat !== null &&
+              !isNaN(parseInt(String(rawRankStat), 10))
+                ? parseInt(String(rawRankStat), 10)
                 : -1,
             totalStudents:
-              colStats.nr !== undefined &&
-              colStats.nr !== null &&
-              !isNaN(parseInt(colStats.nr, 10))
-                ? parseInt(colStats.nr, 10)
+              rawTotalStat !== undefined &&
+              rawTotalStat !== null &&
+              !isNaN(parseInt(String(rawTotalStat), 10))
+                ? parseInt(String(rawTotalStat), 10)
                 : -1
           });
         }
@@ -842,6 +863,56 @@ function extractUeAndTitleFromRss(
   };
 }
 
+function extractStatsFromRssText(
+  text: string,
+  scoreDenominator = 20
+): { average: number; rank: number; totalStudents: number } {
+  let average = 0;
+  let rank = -1;
+  let totalStudents = -1;
+  if (!text) return { average, rank, totalStudents };
+
+  const cleaned = stripDatesAndNoise(text);
+
+  const rankPairMatch =
+    cleaned.match(
+      /(?:rang|classement|position|rank)\s*(?:[:=]|de|est)?\s*#?\s*(\d{1,4})(?:\s*(?:er|[eè]re|e|[eè]me|st|nd|rd|th))?\s*(?:\/|sur|out\s+of)\s*(\d{1,4})/i
+    ) ||
+    cleaned.match(/\b(\d{1,4})\s*(?:er|[eè]re|[eè]me)\s*(?:\/|sur)\s*(\d{1,4})\b/i);
+
+  if (rankPairMatch) {
+    const r = parseInt(rankPairMatch[1], 10);
+    const total = parseInt(rankPairMatch[2], 10);
+    if (!isNaN(r) && !isNaN(total) && r >= 1 && total >= r && total <= 5000) {
+      rank = r;
+      totalStudents = total;
+    }
+  } else {
+    const rankOnlyMatch = cleaned.match(
+      /(?:rang|classement|position|rank)\s*(?:[:=]|est)?\s*#?\s*(\d{1,4})(?:\s*(?:er|[eè]re|e|[eè]me|st|nd|rd|th))?(?![\d.,/])/i
+    );
+    if (rankOnlyMatch) {
+      const r = parseInt(rankOnlyMatch[1], 10);
+      if (!isNaN(r) && r >= 1 && r <= 5000) {
+        rank = r;
+      }
+    }
+  }
+
+  const avgMatch = cleaned.match(
+    /(?:moyenne(?:\s+(?:de\s+la|de|du))?\s+(?:promo(?:tion)?|classe|groupe|[eé]preuve)|moy\.?\s*promo|average)\s*(?:[:=]|de)?\s*(\d+(?:[.,]\d+)?)(?:\s*\/\s*(\d+(?:[.,]\d+)?))?/i
+  );
+  if (avgMatch) {
+    const avgNum = parseFloat(avgMatch[1].replace(',', '.'));
+    const avgDen = avgMatch[2] ? parseFloat(avgMatch[2].replace(',', '.')) : scoreDenominator;
+    if (!isNaN(avgNum) && avgNum >= 0 && !isNaN(avgDen) && avgDen > 0 && avgNum <= avgDen * 1.25) {
+      average = Math.round(((avgNum / avgDen) * 20) * 1000) / 1000;
+    }
+  }
+
+  return { average, rank, totalStudents };
+}
+
 /**
  * Defensive Tomuss RSS / Atom parser.
  * Ignores malformed entries or broken encodings without throwing,
@@ -876,6 +947,7 @@ export function parseTomussRss(xml: string): Semester[] {
       const parsedScore = extractScoreAndDenom(`${title} ${description}`);
       if (!parsedScore) continue;
 
+      const parsedStats = extractStatsFromRssText(`${title} ${description}`, parsedScore.denominator);
       const { ueCode, ueName, gradeTitle } = extractUeAndTitleFromRss(title, description, link);
       const moduleTok = extractModuleToken(`${ueCode} ${ueName}`);
       const normUeCodeKey = ueCode ? ueCode.toUpperCase().replace(/^UE[-_]/, '') : '';
@@ -898,9 +970,9 @@ export function parseTomussRss(xml: string): Semester[] {
         value: String(Math.round(parsedScore.numerator * 1000) / 1000),
         numerator: parsedScore.numerator,
         denominator: parsedScore.denominator,
-        average: 0,
-        rank: -1,
-        totalStudents: -1,
+        average: parsedStats.average,
+        rank: parsedStats.rank,
+        totalStudents: parsedStats.totalStudents,
         dateIso: pubDate || undefined
       };
       const dupIdx = ue.grades.findIndex((g) => isDuplicateGrade(g, incomingGrade, ue.code));

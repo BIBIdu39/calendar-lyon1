@@ -263,6 +263,7 @@ export function createCalendarStore() {
   let lastParsedAdeIcs = '';
   let hydrated = $state(false);
   let loading = $state(false);
+  let autoSyncing = $state(false);
   let error = $state<string | null>(null);
   let adeExpired = $state(false);
   let hasAdeSource = $state(false);
@@ -376,8 +377,12 @@ export function createCalendarStore() {
     }
   }
 
-  async function syncEvents(_force = true) {
-    loading = true;
+  async function syncEvents(manual = true) {
+    if (manual) {
+      loading = true;
+    } else {
+      autoSyncing = true;
+    }
     error = null;
     try {
       const res = await nativeBridge.syncService('ade');
@@ -389,7 +394,11 @@ export function createCalendarStore() {
     } catch (err: any) {
       error = err?.message || 'Échec de synchronisation avec Lyon 1.';
     } finally {
-      loading = false;
+      if (manual) {
+        loading = false;
+      } else {
+        autoSyncing = false;
+      }
     }
   }
 
@@ -729,6 +738,9 @@ export function createCalendarStore() {
     },
     get loading() {
       return loading;
+    },
+    get autoSyncing() {
+      return autoSyncing;
     },
     get error() {
       return error;
