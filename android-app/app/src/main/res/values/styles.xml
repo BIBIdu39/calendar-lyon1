@@ -1,8 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <style name="Theme.CalendarLyon1" parent="Theme.AppCompat.Light.NoActionBar">
+    <style name="Theme.CalendarLyon1" parent="Theme.AppCompat.DayNight.NoActionBar">
         <item name="android:statusBarColor">#F6F7F9</item>
         <item name="android:navigationBarColor">#F6F7F9</item>
         <item name="android:windowBackground">#F6F7F9</item>
+        <item name="android:windowSplashScreenBackground">#F6F7F9</item>
+        <item name="android:windowSplashScreenAnimationDuration">0</item>
     </style>
 </resources>

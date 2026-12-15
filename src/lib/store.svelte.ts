@@ -257,10 +257,65 @@ function mergePreferences(parsed: Partial<Preferences>): Preferences {
   };
 }
 
+const PARSED_ICS_CACHE_KEY = 'douapp_parsed_ics_cache_v1';
+
+function hashIcsContent(raw: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x01000193;
+  for (let i = 0; i < raw.length; i++) {
+    const c = raw.charCodeAt(i);
+    h1 = Math.imul(h1 ^ c, 0x01000193);
+    h2 = Math.imul(h2 ^ (c + i), 0x85ebca6b);
+  }
+  return `${raw.length}:${h1 >>> 0}:${h2 >>> 0}`;
+}
+
+function readParsedIcsCache(sig: string): CourseEvent[] | null {
+  if (typeof localStorage === 'undefined') return null;
+  try {
+    const raw = localStorage.getItem(PARSED_ICS_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { sig?: string; events?: any[] };
+    if (parsed?.sig !== sig || !Array.isArray(parsed.events) || parsed.events.length === 0) {
+      return null;
+    }
+    return parsed.events.map((ev) => ({
+      ...ev,
+      start: new Date(ev.start),
+      end: new Date(ev.end)
+    }));
+  } catch {
+    return null;
+  }
+}
+
+function writeParsedIcsCache(sig: string, events: CourseEvent[]) {
+  if (typeof localStorage === 'undefined') return;
+  try {
+    const compact = events.map((ev) => ({
+      ...ev,
+      start: ev.start instanceof Date ? ev.start.getTime() : new Date(ev.start).getTime(),
+      end: ev.end instanceof Date ? ev.end.getTime() : new Date(ev.end).getTime()
+    }));
+    localStorage.setItem(PARSED_ICS_CACHE_KEY, JSON.stringify({ sig, events: compact }));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+function clearParsedIcsCache() {
+  if (typeof localStorage === 'undefined') return;
+  try {
+    localStorage.removeItem(PARSED_ICS_CACHE_KEY);
+  } catch {
+    // Ignore
+  }
+}
+
 export function createCalendarStore() {
   let preferences = $state<Preferences>({ ...defaultPreferences, lyon1: { ...defaultLyon1 } });
   let icsEvents = $state<CourseEvent[]>([]);
-  let lastParsedAdeIcs = '';
+  let lastParsedAdeIcsSig = '';
   let hydrated = $state(false);
   let secondaryHydrated = $state(false);
   let bootstrapGeneration = 0;
@@ -337,11 +392,14 @@ export function createCalendarStore() {
       ? mergePreferences(parsedUi)
       : { ...preferences, lyon1: { ...preferences.lyon1 } };
     if (boot.adeIcs && boot.adeIcs.toUpperCase().includes('BEGIN:VCALENDAR')) {
-      if (boot.adeIcs !== lastParsedAdeIcs) {
-        const parsed = parseICS(boot.adeIcs);
+      const icsSig = hashIcsContent(boot.adeIcs);
+      if (icsSig !== lastParsedAdeIcsSig) {
+        const cached = readParsedIcsCache(icsSig);
+        const parsed = cached ?? parseICS(boot.adeIcs);
         if (parsed.length > 0) {
+          if (!cached) writeParsedIcsCache(icsSig, parsed);
           icsEvents = parsed;
-          lastParsedAdeIcs = boot.adeIcs;
+          lastParsedAdeIcsSig = icsSig;
           const inferredGroups = extractGroupsFromEvents(parsed);
           if (!merged.lyon1.group && inferredGroups.length > 0) {
             merged.lyon1.group = inferredGroups[0];
@@ -355,7 +413,8 @@ export function createCalendarStore() {
       }
     } else if (!boot.setupComplete) {
       icsEvents = [];
-      lastParsedAdeIcs = '';
+      lastParsedAdeIcsSig = '';
+      clearParsedIcsCache();
     }
 
     merged.lyon1 = {
@@ -573,7 +632,8 @@ export function createCalendarStore() {
       return;
     }
     icsEvents = [];
-    lastParsedAdeIcs = '';
+    lastParsedAdeIcsSig = '';
+    clearParsedIcsCache();
     adeExpired = false;
     hasAdeSource = false;
     adeCandidates = [];
@@ -691,7 +751,9 @@ export function createCalendarStore() {
         throw new Error('Aucun cours trouvé dans ce fichier iCalendar.');
       }
       icsEvents = parsed;
-      lastParsedAdeIcs = rawICS;
+      const icsSig = hashIcsContent(rawICS);
+      lastParsedAdeIcsSig = icsSig;
+      writeParsedIcsCache(icsSig, parsed);
       hasAdeSource = true;
       const inferredGroups = extractGroupsFromEvents(parsed);
       if (inferredGroups.length > 0) {
