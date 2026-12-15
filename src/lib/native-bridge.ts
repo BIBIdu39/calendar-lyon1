@@ -74,7 +74,7 @@ export interface GithubCheckNativeResult {
 }
 
 interface LaDouappAndroidInterface {
-  requestBootstrapState(reqId: string): void;
+  requestBootstrapState(reqId: string, scope?: string): void;
   startCasSetup(reqId: string, enableMail: boolean): void;
   saveManualConfig(reqId: string, adeUrl: string, tomussRssUrl: string): void;
   syncAll(reqId: string, force: boolean): void;
@@ -462,9 +462,11 @@ export const nativeBridge = {
     };
   },
 
-  async loadBootstrapState(): Promise<NativeBootstrapState> {
+  async loadBootstrapState(scope: 'all' | 'startup' | 'secondary' = 'all'): Promise<NativeBootstrapState> {
     if (getNative()) {
-      return callNativeAsync<NativeBootstrapState>((native, id) => native.requestBootstrapState(id));
+      return callNativeAsync<NativeBootstrapState>((native, id) =>
+        native.requestBootstrapState(id, scope === 'all' ? '' : scope)
+      );
     }
     void migrateLegacyWebSession();
     return this.getBootstrapState();

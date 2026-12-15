@@ -13,23 +13,8 @@ import androidx.security.crypto.MasterKey
  */
 class SecureVault(private val context: Context) {
 
-    private val prefs: SharedPreferences by lazy {
-        synchronized(vaultLock) {
-            val appCtx = context.applicationContext
-            val masterKey = MasterKey.Builder(appCtx)
-                .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
-                .build()
-
-            EncryptedSharedPreferences.create(
-                appCtx,
-                VAULT_FILE_NAME,
-                masterKey,
-                EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
-                EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
-            )
-        }
-
-    }
+    private val prefs: SharedPreferences
+        get() = getSharedPrefs(context)
 
     var adeIcalUrl: String?
         get() = prefs.getString(KEY_ADE_ICAL_URL, null)
@@ -215,8 +200,13 @@ class SecureVault(private val context: Context) {
 
     fun clearAll(): Boolean {
         val removed = synchronized(vaultLock) {
-            runCatching { prefs.edit().clear().commit() }.getOrDefault(false) ||
+            val cleared = runCatching { prefs.edit().clear().commit() }.getOrDefault(false)
+            if (cleared) {
+                true
+            } else {
+                cachedPrefs = null
                 runCatching { context.applicationContext.deleteSharedPreferences(VAULT_FILE_NAME) }.getOrDefault(false)
+            }
         }
         LocalCacheStore(context).clearAll()
         context.getSharedPreferences("calendar_widget", Context.MODE_PRIVATE).edit().clear().apply()
@@ -238,6 +228,29 @@ class SecureVault(private val context: Context) {
 
     companion object {
         private val vaultLock = Any()
+        @Volatile
+        private var cachedPrefs: SharedPreferences? = null
+
+        private fun getSharedPrefs(context: Context): SharedPreferences {
+            cachedPrefs?.let { return it }
+            return synchronized(vaultLock) {
+                cachedPrefs?.let { return it }
+                val appCtx = context.applicationContext
+                val masterKey = MasterKey.Builder(appCtx)
+                    .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
+                    .build()
+                val created = EncryptedSharedPreferences.create(
+                    appCtx,
+                    VAULT_FILE_NAME,
+                    masterKey,
+                    EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+                    EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
+                )
+                cachedPrefs = created
+                created
+            }
+        }
+
         private const val VAULT_FILE_NAME = "ladouapp_secure_vault"
         const val DEFAULT_MAIL_HOST = "accesbv.univ-lyon1.fr"
         const val DEFAULT_MAIL_PORT = 993

@@ -262,6 +262,8 @@ export function createCalendarStore() {
   let icsEvents = $state<CourseEvent[]>([]);
   let lastParsedAdeIcs = '';
   let hydrated = $state(false);
+  let secondaryHydrated = $state(false);
+  let bootstrapGeneration = 0;
   let loading = $state(false);
   let autoSyncing = $state(false);
   let error = $state<string | null>(null);
@@ -282,7 +284,17 @@ export function createCalendarStore() {
     return computeOverlapLayout([...icsEvents, ...customList]);
   });
 
-  function applyBootstrap(boot: NativeBootstrapState, scope: 'all' | 'ade' = 'all') {
+  function applyBootstrap(
+    boot: NativeBootstrapState,
+    scope: 'all' | 'ade' | 'startup' | 'secondary' = 'all'
+  ) {
+    if (scope === 'secondary') {
+      notesStore.hydrateFromBootstrap(boot);
+      mailStore.hydrateFromBootstrap(boot);
+      secondaryHydrated = true;
+      return;
+    }
+
     appVersion = boot.appVersion || '2.2.0';
     if (typeof boot.notificationsGranted === 'boolean') {
       notificationsGranted = boot.notificationsGranted;
@@ -309,8 +321,9 @@ export function createCalendarStore() {
       boot.lastSyncMailMs || 0
     );
 
+    const includeUiPrefs = scope === 'all' || scope === 'startup';
     let parsedUi: Partial<Preferences> = {};
-    if (scope === 'all') {
+    if (includeUiPrefs) {
       try {
         if (boot.uiPrefsJson) {
           parsedUi = JSON.parse(boot.uiPrefsJson) as Partial<Preferences>;
@@ -320,7 +333,9 @@ export function createCalendarStore() {
       }
     }
 
-    const merged = scope === 'all' ? mergePreferences(parsedUi) : { ...preferences, lyon1: { ...preferences.lyon1 } };
+    const merged = includeUiPrefs
+      ? mergePreferences(parsedUi)
+      : { ...preferences, lyon1: { ...preferences.lyon1 } };
     if (boot.adeIcs && boot.adeIcs.toUpperCase().includes('BEGIN:VCALENDAR')) {
       if (boot.adeIcs !== lastParsedAdeIcs) {
         const parsed = parseICS(boot.adeIcs);
@@ -361,6 +376,7 @@ export function createCalendarStore() {
     if (scope === 'all') {
       notesStore.hydrateFromBootstrap(boot);
       mailStore.hydrateFromBootstrap(boot);
+      secondaryHydrated = true;
     }
   }
 
@@ -369,11 +385,46 @@ export function createCalendarStore() {
   }
 
   async function loadPreferences() {
+    const gen = bootstrapGeneration;
+    let secondaryBootPromise: Promise<NativeBootstrapState | null> | null = null;
     try {
-      const boot = await nativeBridge.loadBootstrapState();
-      applyBootstrap(boot, 'all');
+      if (nativeBridge.isAndroid()) {
+        const startupBoot = await nativeBridge.loadBootstrapState('startup');
+        if (gen !== bootstrapGeneration) return;
+        applyBootstrap(startupBoot, 'startup');
+        secondaryBootPromise = nativeBridge.loadBootstrapState('secondary').catch(() => null);
+      } else {
+        const fullBoot = await nativeBridge.loadBootstrapState('all');
+        if (gen !== bootstrapGeneration) return;
+        applyBootstrap(fullBoot, 'startup');
+        secondaryBootPromise = Promise.resolve(fullBoot);
+      }
     } finally {
       hydrated = true;
+    }
+
+    if (secondaryBootPromise) {
+      const runSecondary = () => {
+        void secondaryBootPromise!
+          .then((secBoot) => {
+            if (gen !== bootstrapGeneration) return;
+            if (secBoot) {
+              applyBootstrap(secBoot, 'secondary');
+            } else {
+              secondaryHydrated = true;
+            }
+          })
+          .catch(() => {
+            if (gen === bootstrapGeneration) secondaryHydrated = true;
+          });
+      };
+      if (typeof requestAnimationFrame === 'function') {
+        requestAnimationFrame(() => setTimeout(runSecondary, 0));
+      } else {
+        setTimeout(runSecondary, 0);
+      }
+    } else {
+      secondaryHydrated = true;
     }
   }
 
@@ -416,6 +467,7 @@ export function createCalendarStore() {
     mailError?: string;
   }> {
     error = null;
+    bootstrapGeneration += 1;
     try {
       const res = await nativeBridge.startCasSetup(enableMail);
       if (res.bootstrap) {
@@ -461,6 +513,7 @@ export function createCalendarStore() {
     mailError?: string;
   }> {
     error = null;
+    bootstrapGeneration += 1;
     try {
       const res = await nativeBridge.loginWebCas(username, password, enableMail);
       if (res.bootstrap) {
@@ -494,6 +547,7 @@ export function createCalendarStore() {
   ): Promise<{ ok: boolean; error?: string }> {
     error = null;
     loading = true;
+    bootstrapGeneration += 1;
     try {
       const res = await nativeBridge.saveManualConfig(adeUrl, tomussRssUrl);
       if (res.bootstrap) {
@@ -512,6 +566,7 @@ export function createCalendarStore() {
   }
 
   async function logoutAll() {
+    bootstrapGeneration += 1;
     const res = await nativeBridge.logoutAll();
     if (!res.ok) {
       error = res.error || 'Impossible de supprimer les données locales.';
@@ -735,6 +790,9 @@ export function createCalendarStore() {
     },
     get hydrated() {
       return hydrated;
+    },
+    get secondaryHydrated() {
+      return secondaryHydrated;
     },
     get loading() {
       return loading;

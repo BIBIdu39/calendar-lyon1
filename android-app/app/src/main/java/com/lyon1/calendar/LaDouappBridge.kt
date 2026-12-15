@@ -24,6 +24,7 @@ import com.lyon1.calendar.sync.NotificationHelper
 import com.lyon1.calendar.sync.SyncEngine
 import com.lyon1.calendar.sync.NotificationJournal
 import com.lyon1.calendar.widget.NextCourseWidgetProvider
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -36,6 +37,7 @@ import java.io.File
 import java.io.FileOutputStream
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Dispatches Android messages from the local embedded SvelteKit UI.
@@ -49,6 +51,32 @@ class LaDouappBridge(
     private val vault = SecureVault(activity)
     private val cache = LocalCacheStore(activity)
     private val mailDisconnectGeneration = AtomicLong()
+    private val prewarmedStartup = AtomicReference<CompletableDeferred<String>?>(null)
+    private val prewarmedSecondary = AtomicReference<CompletableDeferred<String>?>(null)
+
+    fun prewarmStartupBootstrap() {
+        val startupDeferred = CompletableDeferred<String>()
+        val secondaryDeferred = CompletableDeferred<String>()
+        prewarmedStartup.set(startupDeferred)
+        prewarmedSecondary.set(secondaryDeferred)
+        scope.launch {
+            val startupJson = runCatching { buildBootstrapJson("startup").toString() }
+                .getOrElse { buildBootstrapJson(null).toString() }
+            startupDeferred.complete(startupJson)
+            if (prewarmedSecondary.get() === secondaryDeferred) {
+                val secondaryJson = runCatching { buildBootstrapJson("secondary").toString() }
+                    .getOrElse { buildBootstrapJson(null).toString() }
+                secondaryDeferred.complete(secondaryJson)
+            } else {
+                secondaryDeferred.cancel()
+            }
+        }
+    }
+
+    private fun invalidatePrewarm() {
+        prewarmedStartup.getAndSet(null)?.cancel()
+        prewarmedSecondary.getAndSet(null)?.cancel()
+    }
 
     fun getBootstrapState(): String = buildBootstrapJson(targetService = null).toString()
 
@@ -63,7 +91,26 @@ class LaDouappBridge(
             when (message.optString("method")) {
                 "requestBootstrapState" -> {
                     val id = text(0, 100)
-                    scope.launch { resolveCallback(id, getBootstrapState()) }
+                    val scopeName = (args.opt(1) as? String)?.takeIf { it.length <= 20 }.orEmpty()
+                    scope.launch {
+                        val payload = when (scopeName) {
+                            "startup" -> {
+                                val cached = prewarmedStartup.getAndSet(null)
+                                runCatching { cached?.await() }.getOrNull()
+                                    ?: buildBootstrapJson("startup").toString()
+                            }
+                            "secondary" -> {
+                                val cached = prewarmedSecondary.getAndSet(null)
+                                runCatching { cached?.await() }.getOrNull()
+                                    ?: buildBootstrapJson("secondary").toString()
+                            }
+                            else -> {
+                                invalidatePrewarm()
+                                getBootstrapState()
+                            }
+                        }
+                        resolveCallback(id, payload)
+                    }
                 }
                 "startCasSetup" -> startCasSetup(text(0, 100), args.getBoolean(1))
                 "saveManualConfig" -> saveManualConfig(text(0, 100), text(1, 4096), text(2, 4096))
@@ -97,10 +144,10 @@ class LaDouappBridge(
     }
 
     private fun buildBootstrapJson(targetService: String?): JSONObject {
-        val includeAde = targetService == null || targetService == "ade"
-        val includeTomuss = targetService == null || targetService == "tomuss"
-        val includeMail = targetService == null || targetService == "mail"
-        val includeUiPrefs = targetService == null
+        val includeAde = targetService == null || targetService == "ade" || targetService == "startup"
+        val includeTomuss = targetService == null || targetService == "tomuss" || targetService == "secondary"
+        val includeMail = targetService == null || targetService == "mail" || targetService == "secondary"
+        val includeUiPrefs = targetService == null || targetService == "startup"
         return try {
             JSONObject().apply {
                 put("isAndroidNative", true)
@@ -168,6 +215,7 @@ class LaDouappBridge(
     }
 
     fun startCasSetup(reqId: String, enableMail: Boolean) {
+        invalidatePrewarm()
         activity.runOnUiThread {
             activity.launchCasSetup(enableMail) { resultJson ->
                 resolveCallback(reqId, resultJson)
@@ -176,6 +224,7 @@ class LaDouappBridge(
     }
 
     fun saveManualConfig(reqId: String, rawAdeUrl: String, rawTomussRssUrl: String) {
+        invalidatePrewarm()
         scope.launch {
             val adeUrl = DomainPolicy.normalizeCalendarUrl(rawAdeUrl)
             val tomussUrl = rawTomussRssUrl.trim()
@@ -232,6 +281,7 @@ class LaDouappBridge(
     }
 
     fun syncAll(reqId: String, force: Boolean) {
+        invalidatePrewarm()
         scope.launch {
             val summary = SyncEngine.syncAll(activity, isManual = force)
             val payload = JSONObject(summary.toJson()).apply {
@@ -243,6 +293,7 @@ class LaDouappBridge(
     }
 
     fun syncService(reqId: String, service: String) {
+        invalidatePrewarm()
         scope.launch {
             val safeService = when (service) {
                 "ade", "tomuss", "mail" -> service
@@ -518,6 +569,7 @@ class LaDouappBridge(
     }
 
     fun logoutAll(reqId: String) {
+        invalidatePrewarm()
         mailDisconnectGeneration.incrementAndGet()
         scope.launch {
             val removed = SyncEngine.exclusive {
@@ -540,14 +592,17 @@ class LaDouappBridge(
     }
 
     fun saveUiPrefs(json: String) {
+        prewarmedStartup.getAndSet(null)?.cancel()
         scope.launch { cache.writeUiPrefsJson(json) }
     }
 
     fun saveNotesState(json: String) {
+        prewarmedSecondary.getAndSet(null)?.cancel()
         scope.launch { cache.writeNotesStateJson(json) }
     }
 
     fun saveLocalAdeIcs(rawIcs: String) {
+        prewarmedStartup.getAndSet(null)?.cancel()
         if (!SyncEngine.isCalendar(rawIcs)) return
         scope.launch {
             SyncEngine.exclusive {

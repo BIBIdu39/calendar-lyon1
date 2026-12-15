@@ -96,6 +96,7 @@ class LocalCacheStore(private val context: Context) {
                 previous
             }
         } catch (_: Exception) {
+            cachedSecretKey = null
             ""
         }
     }
@@ -108,11 +109,13 @@ class LocalCacheStore(private val context: Context) {
             cipher.updateAAD(name.toByteArray(Charsets.UTF_8))
             FORMAT + cipher.iv + cipher.doFinal(content.toByteArray(Charsets.UTF_8))
         } catch (_: Exception) {
+            cachedSecretKey = null
             return@synchronized false
         }
         val stream = try {
             target.startWrite()
         } catch (_: Exception) {
+            cachedSecretKey = null
             return@synchronized false
         }
         try {
@@ -129,22 +132,27 @@ class LocalCacheStore(private val context: Context) {
     }
 
     private fun cacheKey(): SecretKey {
+        cachedSecretKey?.let { return it }
         val keyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-        (keyStore.getKey(KEY_ALIAS, null) as? SecretKey)?.let { return it }
-        return KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore").run {
-            init(
-                KeyGenParameterSpec.Builder(KEY_ALIAS, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
-                    .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-                    .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-                    .setKeySize(256)
-                    .build()
-            )
-            generateKey()
-        }
+        val resolved = (keyStore.getKey(KEY_ALIAS, null) as? SecretKey)
+            ?: KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore").run {
+                init(
+                    KeyGenParameterSpec.Builder(KEY_ALIAS, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
+                        .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                        .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                        .setKeySize(256)
+                        .build()
+                )
+                generateKey()
+            }
+        cachedSecretKey = resolved
+        return resolved
     }
 
     companion object {
         private val storageLock = Any()
+        @Volatile
+        private var cachedSecretKey: SecretKey? = null
         private val FORMAT = byteArrayOf(68, 79, 85, 65, 80, 80, 1)
         private const val NONCE_BYTES = 12
         private const val KEY_ALIAS = "douapp_cache_v1"

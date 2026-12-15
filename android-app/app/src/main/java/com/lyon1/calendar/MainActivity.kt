@@ -31,7 +31,9 @@ import com.lyon1.calendar.security.SecureVault
 import com.lyon1.calendar.sync.LaDouappSyncWorker
 import com.lyon1.calendar.sync.NotificationHelper
 import com.lyon1.calendar.sync.SyncEngine
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
 
@@ -71,17 +73,12 @@ class MainActivity : AppCompatActivity() {
     }
 
     private lateinit var bridge: LaDouappBridge
+    private var skipNextResumeRefresh = false
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         WindowCompat.getInsetsController(window, window.decorView).isAppearanceLightStatusBars = true
-
-        NotificationHelper.ensureChannels(this)
-        LaDouappSyncWorker.schedule(this)
-        if (runCatching { SecureVault(this).isSetupComplete() }.getOrDefault(false)) {
-            requestPostNotificationsIfNeeded()
-        }
 
         if (!WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
             setContentView(TextView(this).apply {
@@ -211,7 +208,24 @@ class MainActivity : AppCompatActivity() {
         if (savedInstanceState != null) {
             webView.restoreState(savedInstanceState)
         } else {
+            skipNextResumeRefresh = true
             webView.loadUrl("${DomainPolicy.LOCAL_ASSET_ORIGIN}/")
+            bridge.prewarmStartupBootstrap()
+        }
+
+        // Run Keystore, WorkManager and notification channel setup off the main thread
+        // so the WebView begins loading immediately on cold start.
+        lifecycleScope.launch(Dispatchers.IO) {
+            NotificationHelper.ensureChannels(applicationContext)
+            LaDouappSyncWorker.schedule(applicationContext)
+            val setupComplete = runCatching { SecureVault(applicationContext).isSetupComplete() }.getOrDefault(false)
+            if (setupComplete) {
+                withContext(Dispatchers.Main) {
+                    if (!isFinishing && !isDestroyed) {
+                        requestPostNotificationsIfNeeded()
+                    }
+                }
+            }
         }
     }
 
@@ -271,12 +285,16 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
-        refreshNativeState()
+        if (skipNextResumeRefresh) {
+            skipNextResumeRefresh = false
+        } else {
+            refreshNativeState()
+        }
         if (NotificationHelper.hasNotificationPermission(this)) deliverPendingNotifications()
     }
 
     private fun deliverPendingNotifications() {
-        lifecycleScope.launch {
+        lifecycleScope.launch(Dispatchers.IO) {
             try {
                 SyncEngine.deliverPending(applicationContext)
             } catch (cancelled: kotlinx.coroutines.CancellationException) {

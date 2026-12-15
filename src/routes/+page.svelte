@@ -78,6 +78,16 @@
   let mainTab = $state<MainTabKey>('agenda');
   let activeTabIndex = $derived(MAIN_TABS.indexOf(mainTab));
   let agendaView = $state<'day' | 'week' | 'homework'>('day');
+  let secondaryTabsMounted = $state(false);
+
+  $effect(() => {
+    if (
+      !secondaryTabsMounted &&
+      (calendarStore.secondaryHydrated || mainTab === 'notes' || mainTab === 'mail')
+    ) {
+      secondaryTabsMounted = true;
+    }
+  });
 
   // Bottom dock swipe & sliding pill states
   let dockEl = $state<HTMLElement | null>(null);
@@ -1566,15 +1576,19 @@
             </div>
           </div>
         </header>
-        <NotesTab
-          onRequestReconfigure={() => (showLoginModal = true)}
-          openSettingsSignal={openNotesSettingsSignal}
-        />
+        {#if secondaryTabsMounted}
+          <NotesTab
+            onRequestReconfigure={() => (showLoginModal = true)}
+            openSettingsSignal={openNotesSettingsSignal}
+          />
+        {/if}
       </section>
 
       <!-- ========== PANE 2: MAILS ========== -->
       <section class="w-1/4 h-full flex flex-col overflow-hidden relative" style="transform: translateZ(0);">
-        <MailTab isActive={mainTab === 'mail'} />
+        {#if secondaryTabsMounted}
+          <MailTab isActive={mainTab === 'mail'} />
+        {/if}
       </section>
 
       <!-- ========== PANE 3: OPTIONS ========== -->
